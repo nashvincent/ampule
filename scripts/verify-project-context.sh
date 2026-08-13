@@ -57,7 +57,7 @@ git merge-base --is-ancestor "$source_commit" HEAD || {
 
 for link in $(grep -rhoE '\[[^]]+\]\([^):#]+\)' README.md CLAUDE.md docs | sed -E 's/^.*\(([^)]+)\)$/\1/' | sort -u); do
 	case "$link" in
-		docs/*|api/*|CLAUDE.md) target=$link ;;
+		docs/*|api/*|CLAUDE.md|README.md|LICENSE) target=$link ;;
 		*) target="docs/$link" ;;
 	esac
 	[ -e "$target" ] || {

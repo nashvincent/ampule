@@ -1,7 +1,7 @@
 # Current state
 
 Last updated: 2026-08-13  
-Source commit: `4274722` (`feat: add verified multi-node execution foundations`)
+Source commit: `fc9ce37` (`feat: add verified multi-node execution foundations`)
 
 This file is the only status source of truth.
 
@@ -34,7 +34,7 @@ This file is the only status source of truth.
 
 ### Portable checkpoints
 
-- Commit `69895eb` introduced full ext4, content-addressed checkpoints.
+- Commit `32c1852` introduced full ext4, content-addressed checkpoints.
 - The node publishes the compressed object before the immutable manifest.
 - The database commit is the request durability boundary.
 - Cold restore repairs a corrupt local cache from shared object storage.
@@ -47,7 +47,7 @@ The runtime proof passed with session
 
 ### Multi-node execution foundations
 
-- Commit `4274722` added exact execution profiles, node incarnations, drain and
+- Commit `fc9ce37` added exact execution profiles, node incarnations, drain and
   offline states, compatible placement, and cross-node restore.
 - A real two-Lima proof stopped node A. Node B started without node A's mutable
   workspace or cache and restored the committed object from shared MinIO.
