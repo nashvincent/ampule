@@ -1,0 +1,123 @@
+# Current state
+
+Last updated: 2026-08-13  
+Source commit: `4274722` (`feat: add verified multi-node execution foundations`)
+
+This file is the only status source of truth.
+
+## VERIFIED
+
+### Core session and microVM lifecycle
+
+- Durable `AgentSession`, `Request`, and `ExecutionAttempt` records exist in
+  PostgreSQL.
+- One request boots one Firecracker microVM on an external execution node.
+- VSOCK carries run control and native harness records.
+- SSE replays native records without a shared harness-event schema.
+- Input, cancellation, pause, and request-boundary resume work locally.
+
+### Harnesses
+
+- Raw Linux processes run inside the guest.
+- Pi 0.84.1 runs in JSON mode and resumes native state from `/workspace`.
+- Claude Code 2.1.227 runs as headless `claude -p --output-format stream-json`
+  and resumes its native session from `/workspace`.
+- Strict local model mocks prove full prior conversation history on resume.
+
+### Secretless model relay
+
+- An attempt-bound node relay serves the harness's native protocol.
+- It strips guest authority and injects a systemd credential.
+- It restricts methods, paths, models, rate, concurrency, and TAP access.
+- Real guest probes prove that direct host services and old model ports are
+  unreachable.
+
+### Portable checkpoints
+
+- Commit `69895eb` introduced full ext4, content-addressed checkpoints.
+- The node publishes the compressed object before the immutable manifest.
+- The database commit is the request durability boundary.
+- Cold restore repairs a corrupt local cache from shared object storage.
+- Checkpoint secrets are absent from guest, event, command, and workspace data.
+
+The runtime proof passed with session
+`ses_44b16deaad584987b3fb632bd7f7b19a`. It produced checkpoints
+`chk_712c1f1576cb49ceb7d240bfe10ed2da` and
+`chk_3d505f9707fc4c11b93457282e12d704` on distinct attempts.
+
+### Multi-node execution foundations
+
+- Commit `4274722` added exact execution profiles, node incarnations, drain and
+  offline states, compatible placement, and cross-node restore.
+- A real two-Lima proof stopped node A. Node B started without node A's mutable
+  workspace or cache and restored the committed object from shared MinIO.
+- The database proved distinct nodes, incarnations, attempts, the exact restore
+  pointer, one profile revision, and a newer checkpoint.
+
+The runtime proof passed with session
+`ses_2cf9090035d94e12a9049ff1b413f347`, attempts
+`att_e8191eb5709a4deaa1496e15ccb72d89` on `local-lima` and
+`att_606ce16dad784b7b862285bd5578ed7f` on `local-lima-b`, and checkpoints
+`chk_64f0a03d98484e63bd1d2efc0421a7f0` and
+`chk_bcdf9c19a7a84555a3320b7b11b6f48f`.
+
+After final fencing fixes, these gates passed:
+
+```sh
+make check
+make helm-check
+make raw-smoke
+make pi-smoke
+make claude-code-smoke
+make model-relay-smoke
+make checkpoint-smoke
+make two-node-smoke
+go test ./internal/nodeagent ./internal/controlplane ./internal/store/postgres ./internal/executionprofile
+AMPULE_TEST_DATABASE_URL=... go test ./internal/store/postgres -run 'Postgres$' -count=1 -v
+```
+
+The raw, Pi, and Claude commands prove their separate harness lifecycles. The
+relay command repeats those flows with credential and network-boundary checks.
+The checkpoint command proves object-store cold restore. The two-node command
+proves restore after node A is unavailable and node B starts without A's local
+state.
+
+The real PostgreSQL suite includes legacy migration, concurrent idempotency,
+incarnation and drain fencing, compatible placement, head-of-line scheduling,
+and portable cold restore.
+
+## IMPLEMENTED
+
+- The `ExecutionPool` CRD and operator reconcile static local infrastructure.
+- The internal node protocol works for this pre-release version, but the
+  checked-in `pkg/protocol/node/v1` package does not define the current wire
+  contract and rolling-version compatibility is not implemented.
+
+## IN PROGRESS
+
+No implementation work is claimed at this checkpoint. Claim one item in
+[contribution-map.md](contribution-map.md) before starting.
+
+## PLANNED
+
+- Node and scheduler metrics, demand aggregation, and checkpoint-cache GC.
+- Authenticated node enrollment and a private mTLS node API.
+- AWS `ExecutionPool` reconciliation against an external Auto Scaling Group.
+- Production Helm, AMI, and infrastructure-as-code packaging.
+- A Codex harness adapter and tests against a real organization gateway.
+
+See [roadmap.md](roadmap.md) for order and dependencies.
+
+## Production blockers
+
+- Internal node endpoints share the development HTTP handler and have no
+  cryptographic authentication. An incarnation is a fence, not an identity.
+- The operator does not create, scale, drain, or terminate EC2 capacity.
+- There is no EC2 enrollment, AMI pipeline, Terraform module, RDS profile, or
+  production S3/KMS policy.
+- Each node supports one active microVM. The guest IP, TAP, and VSOCK setup are
+  not a multi-slot host design.
+- Full ext4 checkpoints have no retention or cache garbage collection.
+- Local proofs use deterministic Pi and Anthropic mocks, not a real upstream.
+- Tenant identity, tenant quotas, and tenant isolation are not implemented.
+- There is no PTY, binary stream, or mid-request approval protocol.

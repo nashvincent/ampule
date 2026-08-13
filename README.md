@@ -2,6 +2,10 @@
 
 Ampule is a self-hosted execution plane for durable, interactive agent sessions. The public resource is an `AgentSession`; Firecracker microVMs are disposable execution attempts behind it.
 
+New contributors and coding agents must start with [CLAUDE.md](CLAUDE.md).
+The maintained product, architecture, status, roadmap, and work ownership
+documents are indexed in [docs/README.md](docs/README.md).
+
 The eventual product runs Claude Code, Codex, Pi, or a custom Linux process in an organization's own infrastructure. The local MVP implements raw Linux processes, Pi, and Claude Code while exercising the real control-plane and microVM boundaries.
 
 ## What works now

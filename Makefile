@@ -8,7 +8,7 @@ IMAGE_TAG ?= dev
 LIMA_INSTANCE ?= firecracker-lab
 SECOND_LIMA_INSTANCE ?= firecracker-lab-b
 
-.PHONY: fmt fmt-check test vet guest-test mock-test shell-check helm-check check build images require-local-context deploy smoke undeploy gateway-up gateway-down guest-build pi-lab-setup pi-lab-status claude-lab-setup claude-lab-status model-relay-build model-relay-lab-setup model-relay-lab-status node-build node-deploy node-status two-node-lab-setup mvp-up raw-smoke pi-smoke claude-code-smoke model-relay-smoke checkpoint-smoke two-node-smoke mvp-smoke
+.PHONY: fmt fmt-check test vet guest-test mock-test shell-check context-check helm-check check build images require-local-context deploy smoke undeploy gateway-up gateway-down guest-build pi-lab-setup pi-lab-status claude-lab-setup claude-lab-status model-relay-build model-relay-lab-setup model-relay-lab-status node-build node-deploy node-status two-node-lab-setup mvp-up raw-smoke pi-smoke claude-code-smoke model-relay-smoke checkpoint-smoke two-node-smoke mvp-smoke
 
 fmt:
 	gofmt -w $$(find cmd internal pkg -name '*.go' -type f)
@@ -37,11 +37,14 @@ shell-check:
 	sh -n deploy/lima/setup-host-only-network.sh deploy/lima/install-mock-llm.sh
 	bash -n scripts/build-guest-image.sh
 
+context-check:
+	./scripts/verify-project-context.sh
+
 helm-check:
 	"$(HELM)" --kube-context "$(KUBE_CONTEXT)" lint deploy/helm/ampule
 	"$(HELM)" --kube-context "$(KUBE_CONTEXT)" template ampule deploy/helm/ampule >/dev/null
 
-check: fmt-check test vet guest-test mock-test shell-check
+check: fmt-check test vet guest-test mock-test shell-check context-check
 
 build:
 	mkdir -p bin
