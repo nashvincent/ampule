@@ -1,0 +1,24 @@
+[Unit]
+Description=Ampule guest process supervisor
+After=workspace.mount ampule-network.service
+Requires=workspace.mount ampule-network.service
+
+[Service]
+Type=simple
+User=ampule
+Group=ampule
+ExecStartPre=+/usr/bin/chown ampule:ampule /workspace
+ExecStart=/usr/local/bin/execution-plane-supervisor
+Environment=HOME=/workspace
+StandardOutput=journal+console
+StandardError=journal+console
+Restart=always
+RestartSec=1
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/workspace
+
+[Install]
+WantedBy=multi-user.target

@@ -5,8 +5,8 @@ info:
   description: |
     Public contract for durable interactive AgentSessions. Harness records in the
     stream are native JSONL and are not translated into a platform event schema.
-    Pi is the first agent-harness adapter; raw-process remains available as the
-    low-level execution path.
+    Claude Code and Pi are the first agent-harness adapters; raw-process remains
+    available as the low-level execution path.
 servers:
   - url: /v1
 paths:
@@ -210,7 +210,7 @@ components:
       properties:
         harness:
           type: string
-          enum: [raw-process, pi]
+          enum: [raw-process, pi, claude-code]
     AgentSession:
       type: object
       required: [id, harness, state, created_at, updated_at]
@@ -231,11 +231,13 @@ components:
       properties:
         input:
           description: |
-            Adapter-native request input selected by the session's harness. Pi
-            accepts a required message plus optional provider, model and thinking.
-          oneOf:
+            Adapter-native request input selected by the session's harness. Claude
+            Code accepts a required message and optional model. Pi accepts a required
+            message plus optional provider, model and thinking.
+          anyOf:
             - $ref: '#/components/schemas/RawProcessInput'
             - $ref: '#/components/schemas/PiInput'
+            - $ref: '#/components/schemas/ClaudeCodeInput'
     RawProcessInput:
       type: object
       required: [argv]
@@ -265,6 +267,18 @@ components:
           type: string
           enum: [off, minimal, low, medium, high, xhigh, max]
           description: Optional Pi reasoning level. Uses Pi's configured default when omitted.
+    ClaudeCodeInput:
+      type: object
+      required: [message]
+      additionalProperties: false
+      properties:
+        message:
+          type: string
+          minLength: 1
+        model:
+          type: string
+          minLength: 1
+          description: Optional Claude Code model ID. Uses the node's configured default when omitted.
     AgentRequest:
       type: object
       required: [id, session_id, state, created_at, updated_at]

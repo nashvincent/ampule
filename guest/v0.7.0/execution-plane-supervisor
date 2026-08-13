@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""VSOCK supervisor for raw processes, Pi, and Claude Code."""
+
+import glob
+import json
+import os
+import selectors
+import signal
+import socket
+import subprocess
+import threading
+import uuid
+
+
+PORT = int(os.environ.get("AMPULE_VSOCK_PORT", "5000"))
+WORKSPACE = os.path.realpath(os.environ.get("AMPULE_WORKSPACE", "/workspace"))
+PI_ROOT = os.path.join(WORKSPACE, ".ampule", "pi")
+PI_CONFIG = os.path.join(PI_ROOT, "config")
+PI_SESSIONS = os.path.join(PI_ROOT, "sessions")
+CLAUDE_CONFIG = os.path.join(WORKSPACE, ".ampule", "claude")
+CLAUDE_SESSION_NAMESPACE = uuid.UUID("4f9881a6-cd20-5e2d-a52c-48763cc2ee0f")
+child = None
+
+
+def safe_cwd(requested):
+    resolved = os.path.realpath(requested)
+    if resolved != WORKSPACE and not resolved.startswith(WORKSPACE + os.sep):
+        raise ValueError("cwd must be inside /workspace")
+    return resolved
+
+
+def atomic_json(path, value):
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as output:
+        json.dump(value, output, separators=(",", ":"))
+        output.flush()
+        os.fsync(output.fileno())
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+
+
+def claude_session_uuid(session_id):
+    if not isinstance(session_id, str) or not session_id:
+        raise ValueError("invalid Claude Code session identity")
+    return str(uuid.uuid5(CLAUDE_SESSION_NAMESPACE, session_id))
+
+
+def claude_session_exists(session_uuid):
+    pattern = os.path.join(CLAUDE_CONFIG, "projects", "**", f"{session_uuid}.jsonl")
+    return any(os.path.isfile(path) for path in glob.iglob(pattern, recursive=True))
+
+
+def build_claude_command(request, native_input):
+    message = native_input.get("message")
+    if not isinstance(message, str) or not message.strip():
+        raise ValueError("Claude Code requires a non-empty message")
+
+    config = request.get("claude_config")
+    if not isinstance(config, dict):
+        raise ValueError("Claude Code configuration must be an object")
+    base_url = config.get("base_url")
+    api_key = config.get("api_key")
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("Claude Code base_url must be a non-empty string")
+    if not isinstance(api_key, str) or not api_key:
+        raise ValueError("Claude Code api_key must be a non-empty string")
+
+    model = native_input.get("model")
+    if model is None:
+        model = config.get("default_model", config.get("model"))
+    if model is not None and (not isinstance(model, str) or not model.strip()):
+        raise ValueError("Claude Code model must be a non-empty string")
+
+    session_uuid = claude_session_uuid(request.get("session_id"))
+    os.makedirs(CLAUDE_CONFIG, mode=0o700, exist_ok=True)
+    argv = [
+        "/usr/local/bin/claude",
+        "--print",
+        "--output-format", "stream-json",
+        "--verbose",
+        "--permission-mode", "bypassPermissions",
+    ]
+    if claude_session_exists(session_uuid):
+        argv.extend(("--resume", session_uuid))
+    else:
+        argv.extend(("--session-id", session_uuid))
+    if model is not None:
+        argv.extend(("--model", model))
+    # Claude's positional prompt can itself look like an option. Terminate
+    # option parsing so values such as "--version" are sent to the model
+    # instead of being interpreted by the CLI.
+    argv.extend(("--", message))
+
+    environment = os.environ.copy()
+    environment.update({
+        "HOME": WORKSPACE,
+        "CLAUDE_CONFIG_DIR": CLAUDE_CONFIG,
+        "ANTHROPIC_BASE_URL": base_url,
+        "ANTHROPIC_API_KEY": api_key,
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "DISABLE_AUTOUPDATER": "1",
+        "DISABLE_UPDATES": "1",
+        "DISABLE_BUG_COMMAND": "1",
+        "DISABLE_ERROR_REPORTING": "1",
+        "DISABLE_TELEMETRY": "1",
+    })
+    return argv, WORKSPACE, environment, True
+
+
+def build_command(request):
+    harness = request.get("harness")
+    native_input = request.get("input")
+    if not isinstance(native_input, dict):
+        raise ValueError("input must be an object")
+    if harness == "raw-process":
+        argv = native_input.get("argv")
+        if not isinstance(argv, list) or not argv or not all(isinstance(value, str) for value in argv):
+            raise ValueError("argv must be a non-empty string array")
+        return argv, safe_cwd(native_input.get("cwd", WORKSPACE)), os.environ.copy(), False
+    if harness == "claude-code":
+        return build_claude_command(request, native_input)
+    if harness != "pi":
+        raise ValueError("unsupported harness")
+
+    message = native_input.get("message")
+    if not isinstance(message, str) or not message.strip():
+        raise ValueError("Pi requires a non-empty message")
+    session_id = request.get("session_id")
+    allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+    if not isinstance(session_id, str) or not session_id or any(ch not in allowed for ch in session_id):
+        raise ValueError("invalid Pi session identity")
+
+    os.makedirs(PI_CONFIG, mode=0o700, exist_ok=True)
+    os.makedirs(PI_SESSIONS, mode=0o700, exist_ok=True)
+    models = request.get("pi_models")
+    if models is not None:
+        if not isinstance(models, dict):
+            raise ValueError("Pi models configuration must be an object")
+        atomic_json(os.path.join(PI_CONFIG, "models.json"), models)
+
+    argv = [
+        "/usr/local/bin/pi",
+        "--mode", "json",
+        "--print",
+        "--approve",
+        "--offline",
+        "--session-id", session_id,
+        "--session-dir", PI_SESSIONS,
+    ]
+    for field, flag in (("provider", "--provider"), ("model", "--model"), ("thinking", "--thinking")):
+        value = native_input.get(field)
+        if value:
+            if not isinstance(value, str):
+                raise ValueError(f"Pi {field} must be a string")
+            argv.extend((flag, value))
+    argv.append(message)
+
+    environment = os.environ.copy()
+    environment.update({
+        "HOME": WORKSPACE,
+        "PI_CODING_AGENT_DIR": PI_CONFIG,
+        "PI_CODING_AGENT_SESSION_DIR": PI_SESSIONS,
+        "PI_OFFLINE": "1",
+        "PI_TELEMETRY": "0",
+    })
+    return argv, WORKSPACE, environment, True
+
+
+def handle_connection(connection):
+    global child
+    reader = connection.makefile("rb")
+    writer = connection.makefile("wb")
+    sequence = 0
+    write_lock = threading.Lock()
+
+    def send_bytes(message):
+        with write_lock:
+            writer.write(message + b"\n")
+            writer.flush()
+
+    def emit(event_type, **fields):
+        nonlocal sequence
+        sequence += 1
+        message = {"sequence": sequence, "event": event_type, **fields}
+        send_bytes(json.dumps(message, separators=(",", ":")).encode())
+
+    def emit_native(raw_payload):
+        nonlocal sequence
+        sequence += 1
+        prefix = json.dumps({"sequence": sequence, "event": "harness.native"}, separators=(",", ":"))[:-1]
+        send_bytes(prefix.encode() + b',"payload":' + raw_payload + b"}")
+
+    first_line = reader.readline()
+    if not first_line:
+        return
+    try:
+        request = json.loads(first_line)
+        if request.get("type") != "run.start":
+            raise ValueError("first message must be run.start")
+        run_id = request["run_id"]
+        if not isinstance(run_id, str) or not run_id:
+            raise ValueError("run_id must be a non-empty string")
+        argv, cwd, environment, native_jsonl = build_command(request)
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+        emit("run.rejected", reason=str(error))
+        return
+
+    emit("run.accepted", run_id=run_id)
+    try:
+        child = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=environment,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError as error:
+        emit("run.rejected", reason=str(error))
+        return
+    started = {"run_id": run_id, "pid": child.pid, "harness": request.get("harness"), "cwd": cwd}
+    if not native_jsonl:
+        started["argv"] = argv
+    emit("run.started", **started)
+
+    # Print-mode harnesses receive the durable Request message in argv and
+    # wait for stdin EOF before starting. Additional user messages are new
+    # Requests, so holding this generic control pipe open would deadlock them.
+    if native_jsonl and child.stdin is not None:
+        child.stdin.close()
+
+    def receive_controls():
+        for raw_line in reader:
+            try:
+                message = json.loads(raw_line)
+                if message.get("run_id") != run_id:
+                    continue
+                message_type = message.get("type")
+                if message_type == "run.input" and child.stdin is not None and not child.stdin.closed:
+                    child.stdin.write(message.get("data_utf8", "").encode())
+                    child.stdin.flush()
+                elif message_type == "run.input_eof" and child.stdin is not None and not child.stdin.closed:
+                    child.stdin.close()
+                elif message_type == "run.stop" and child.poll() is None:
+                    os.killpg(child.pid, signal.SIGTERM)
+            except (BrokenPipeError, OSError, TypeError, ValueError, json.JSONDecodeError):
+                return
+
+    threading.Thread(target=receive_controls, name="run-controls", daemon=True).start()
+
+    selector = selectors.DefaultSelector()
+    buffers = {}
+    for stream_name, stream in (("stdout", child.stdout), ("stderr", child.stderr)):
+        os.set_blocking(stream.fileno(), False)
+        selector.register(stream, selectors.EVENT_READ, stream_name)
+        buffers[stream_name] = b""
+    while selector.get_map():
+        for key, _mask in selector.select():
+            chunk = os.read(key.fileobj.fileno(), 65536)
+            stream_name = key.data
+            if chunk:
+                if native_jsonl and stream_name == "stdout":
+                    buffers[stream_name] += chunk
+                    while b"\n" in buffers[stream_name]:
+                        line, buffers[stream_name] = buffers[stream_name].split(b"\n", 1)
+                        line = line.removesuffix(b"\r")
+                        try:
+                            json.loads(line)
+                            emit_native(line)
+                        except json.JSONDecodeError:
+                            emit("harness.protocol_error", stream="stdout", data_utf8=line.decode("utf-8", errors="replace"))
+                else:
+                    emit("process.output", run_id=run_id, stream=stream_name, data_utf8=chunk.decode("utf-8", errors="replace"))
+            else:
+                pending = buffers.get(stream_name, b"")
+                if pending:
+                    emit("harness.protocol_error", stream=stream_name, data_utf8=pending.decode("utf-8", errors="replace"))
+                selector.unregister(key.fileobj)
+                key.fileobj.close()
+
+    exit_code = child.wait()
+    os.sync()
+    emit("run.exited", run_id=run_id, exit_code=exit_code)
+    child = None
+
+
+def main():
+    os.makedirs(WORKSPACE, mode=0o755, exist_ok=True)
+    listener = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+    listener.bind((socket.VMADDR_CID_ANY, PORT))
+    listener.listen(8)
+    print(json.dumps({"event": "supervisor.ready", "vsock_port": PORT}), flush=True)
+    while True:
+        connection, _peer = listener.accept()
+        try:
+            handle_connection(connection)
+        except (BrokenPipeError, ConnectionResetError, OSError) as error:
+            print(json.dumps({"event": "connection.closed", "reason": str(error)}), flush=True)
+        finally:
+            connection.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -54,6 +54,34 @@ create_pi_request() {
 		--data "$body"
 }
 
+verify_guest_host_firewall() {
+	limactl shell "$lima_instance" -- python3 -c \
+		'import socket; socket.create_connection(("172.16.0.1", 22), 2).close()'
+	probe_session_json=$(curl -fsS -X POST "$api_url/v1/sessions" \
+		-H 'Content-Type: application/json' \
+		-H "Idempotency-Key: $run_token-firewall-session" \
+		--data '{"harness":"raw-process"}')
+	probe_session=$(printf '%s' "$probe_session_json" | jq -er .id)
+	probe_code='import socket,sys; allowed=socket.create_connection(("172.16.0.1",18081),2); allowed.close(); print("ampule-firewall-allowed:18081"); connection=socket.socket(); connection.settimeout(2); result=connection.connect_ex(("172.16.0.1",22)); connection.close(); print(f"ampule-firewall-blocked:{result}"); sys.exit(1 if result == 0 else 0)'
+	probe_body=$(jq -nc --arg code "$probe_code" \
+		'{input:{argv:["/usr/bin/python3","-c",$code],cwd:"/workspace"}}')
+	probe_json=$(curl -fsS -X POST "$api_url/v1/sessions/$probe_session/requests" \
+		-H 'Content-Type: application/json' \
+		-H "Idempotency-Key: $run_token-firewall-request" \
+		--data "$probe_body")
+	probe_request=$(printf '%s' "$probe_json" | jq -er .id)
+	wait_for_request_state "$probe_session" "$probe_request" completed 120
+	probe_stream=$(curl -sS --max-time 3 "$api_url/v1/sessions/$probe_session/stream?cursor=0" 2>/dev/null || true)
+	printf '%s' "$probe_stream" | grep -F 'ampule-firewall-allowed:18081' >/dev/null || {
+		echo "guest could not reach the allowed Pi model endpoint" >&2
+		exit 1
+	}
+	printf '%s' "$probe_stream" | grep -F 'ampule-firewall-blocked:' >/dev/null || {
+		echo "guest did not prove that the listening host SSH port was blocked" >&2
+		exit 1
+	}
+}
+
 reset_mock_scenario() {
 	limactl shell "$lima_instance" -- sh -ec '
 		curl -fsS -X DELETE http://172.16.0.1:18081/config >/dev/null
@@ -63,11 +91,12 @@ reset_mock_scenario() {
 	'
 }
 
-echo "[1/5] checking the isolated Lima model endpoint"
+echo "[1/5] checking the isolated Lima model endpoint and guest-to-host firewall"
 reset_mock_scenario
 limactl shell "$lima_instance" -- sh -ec \
 	'test "$(cat /proc/sys/net/ipv4/ip_forward)" = 0; ip -4 addr show dev ampule-tap0 | grep -q "172.16.0.1/30"; ! ip -4 route show dev ampule-tap0 | grep -q "^default "; curl -fsS http://172.16.0.1:18081/health; curl -fsS http://172.16.0.1:18081/ready; curl -fsS http://172.16.0.1:18081/v1/models' \
 	| jq -se '.[0].status == "healthy" and .[1].status == "ready" and .[2].data[0].id == "ampule-pi-mock"' >/dev/null
+verify_guest_host_firewall
 
 negative_token="AMPULE_PI_NEGATIVE_${run_token}"
 first_probe=$(jq -nc --arg token "$negative_token" --arg model "$model" \

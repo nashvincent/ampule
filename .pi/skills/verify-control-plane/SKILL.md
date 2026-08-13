@@ -23,8 +23,9 @@ normalizing them.
 3. For migration, scheduling, state-transition, SSE, input, cancellation, or
    pause/resume changes, deploy locally with `make deploy IMAGE_TAG=verify` and
    run `make smoke`.
-4. Run `make raw-smoke` for raw-process lifecycle changes and `make pi-smoke`
-   for Pi validation, scheduling, or native-event channel changes.
+4. Run `make raw-smoke` for raw-process lifecycle changes, `make pi-smoke`
+   for Pi changes, and `make claude-code-smoke` for Claude Code validation,
+   scheduling, or native-event channel changes.
 5. Run `make mvp-smoke` for shared request/attempt/workspace behavior. It runs
    both real-Firecracker suites sequentially.
 
@@ -34,7 +35,7 @@ normalizing them.
 - `/healthz` identifies Ampule and `/readyz` confirms PostgreSQL readiness.
 - Requests reach their intended terminal states; no accepted request is left
   behind because a node heartbeat or lease was rolled back.
-- Pi output is replayed as native `event: harness` payloads while Ampule-owned
+- Pi and Claude Code output is replayed as native `event: harness` payloads while Ampule-owned
   attempt state remains on `event: lifecycle`.
 - The OpenAPI file describes the implemented MVP, not aspirational endpoints.
 

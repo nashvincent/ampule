@@ -5,11 +5,12 @@ set -euo pipefail
 # writable; Ampule always builds a versioned copy.
 lab_root="${MICROVM_LAB_ROOT:-$HOME/microvm-lab}"
 source_image="$lab_root/artifacts/ubuntu-24.04.ext4"
-target_image="$lab_root/images/execution-plane-ubuntu-v0.6.2.ext4"
-guest_source="${AMPULE_GUEST_SOURCE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/guest/v0.6.2}"
+target_image="$lab_root/images/execution-plane-ubuntu-v0.7.0.ext4"
+guest_source="${AMPULE_GUEST_SOURCE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/guest/v0.7.0}"
 download_dir="$lab_root/downloads"
-mount_dir=/mnt/ampule-guest-v0.6.2-build
+mount_dir=/mnt/ampule-guest-v0.7.0-build
 expected_base_sha256=45d1f6563924279cd2b074c0e0a7b3134d11800c24e72a92c8d40b4c3c142c41
+target_image_size=2G
 node_version=22.23.2
 node_archive="node-v${node_version}-linux-arm64.tar.xz"
 node_url="https://nodejs.org/dist/v${node_version}/${node_archive}"
@@ -19,11 +20,26 @@ pi_package=@earendil-works/pi-coding-agent
 pi_archive="pi-coding-agent-${pi_version}.tgz"
 pi_url="https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/${pi_archive}"
 pi_sha512=9dc02a16b1be8b26ee3c63a1322668107904cd3a49833de0b980f7da90fe33bb9c73459e1e66ae3fac1aeeac0ff15fca5afb190d535ae571ac759edf902ef0ec
+claude_version=2.1.227
+claude_platform=linux-arm64
+claude_release_root="https://downloads.claude.ai/claude-code-releases/${claude_version}"
+claude_manifest="claude-code-${claude_version}-manifest.json"
+claude_manifest_url="${claude_release_root}/manifest.json"
+claude_manifest_sha256=c2dd1acacfebef127fb433117aa9b6a52fbe7e378ac494740a3c274eb35f8132
+claude_binary="claude-code-${claude_version}-${claude_platform}"
+claude_binary_url="${claude_release_root}/${claude_platform}/claude"
+claude_binary_sha256=db47335532cbcab67a4b3ab16d8f3f77976bf85d53c7d79f8296538aa22bfce6
+ampule_uid=10001
+ampule_gid=10001
 mounted=false
 created=false
+claude_version_probe=
 
 cleanup() {
 	exit_code=$?
+	if [ -n "$claude_version_probe" ]; then
+		rm -f "$claude_version_probe"
+	fi
 	if [ "$mounted" = true ]; then
 		sudo umount "$mount_dir" 2>/dev/null || true
 	fi
@@ -74,21 +90,62 @@ download_and_verify() {
 
 download_and_verify "$node_url" "$download_dir/$node_archive" sha256sum "$node_sha256"
 download_and_verify "$pi_url" "$download_dir/$pi_archive" sha512sum "$pi_sha512"
+download_and_verify "$claude_manifest_url" "$download_dir/$claude_manifest" sha256sum "$claude_manifest_sha256"
+
+# The manifest is itself pinned above, and must agree with the separately
+# pinned release, platform, binary filename, and checksum before downloading
+# the 300 MB executable. This catches URL/layout drift as well as corruption.
+manifest_values=$(python3 -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    manifest = json.load(source)
+platform = manifest["platforms"][sys.argv[2]]
+print(manifest["version"], platform["binary"], platform["checksum"])
+' "$download_dir/$claude_manifest" "$claude_platform")
+[ "$manifest_values" = "$claude_version claude $claude_binary_sha256" ] || {
+	echo "Claude Code manifest contents mismatch: $manifest_values" >&2
+	exit 1
+}
+download_and_verify "$claude_binary_url" "$download_dir/$claude_binary" sha256sum "$claude_binary_sha256"
+
+# The downloaded artifact is deliberately cached without executable mode.
+# Run a short-lived executable copy on the outer Linux host to verify the
+# release identity. Runtime validation happens in the real Firecracker smoke;
+# an incomplete filesystem chroot is not representative of a booted guest.
+claude_version_probe=$(mktemp "$download_dir/.claude-version-probe.XXXXXX")
+install -m 0755 "$download_dir/$claude_binary" "$claude_version_probe"
+actual_claude_version=$("$claude_version_probe" --version)
+[ "$actual_claude_version" = "$claude_version (Claude Code)" ] || {
+	echo "Claude Code version mismatch: $actual_claude_version" >&2
+	exit 1
+}
+rm -f "$claude_version_probe"
+claude_version_probe=
 
 cp --reflink=auto --sparse=always "$source_image" "$target_image"
 created=true
+truncate --size "$target_image_size" "$target_image"
 set +e
 sudo e2fsck -f -y "$target_image"
 fsck_exit=$?
 set -e
 [ "$fsck_exit" -le 1 ] || exit "$fsck_exit"
-sudo tune2fs -U random -L ampule-v0.6.2 "$target_image"
+sudo resize2fs "$target_image"
+sudo tune2fs -U random -L ampule-v0.7.0 "$target_image"
 sudo mkdir -p "$mount_dir"
 sudo mount -t ext4 -o loop,rw "$target_image" "$mount_dir"
 mounted=true
 
 sudo install -d -m 0755 "$mount_dir/etc/ampule" "$mount_dir/usr/local" "$mount_dir/workspace"
 sudo tar -xJf "$download_dir/$node_archive" --strip-components=1 -C "$mount_dir/usr/local"
+sudo install -m 0755 "$download_dir/$claude_binary" "$mount_dir/usr/local/bin/claude"
+
+# A fixed UID/GID keeps workspace ownership valid across disposable microVMs
+# and future guest image versions. Agent workloads never run as root.
+sudo chroot "$mount_dir" /usr/sbin/groupadd --gid "$ampule_gid" ampule
+sudo chroot "$mount_dir" /usr/sbin/useradd \
+	--uid "$ampule_uid" --gid "$ampule_gid" --no-create-home \
+	--home-dir /workspace --shell /usr/sbin/nologin ampule
 
 # Run the npm bundled with the pinned Node distribution. The package tarball and
 # its checksum are pinned above; npm-shrinkwrap.json pins Pi's dependency graph.
@@ -129,6 +186,12 @@ actual_pi_version=$(sudo chroot "$mount_dir" /usr/local/bin/node -p \
 	exit 1
 }
 sudo chroot "$mount_dir" /usr/local/bin/pi --version | grep -Fx "$pi_version"
+printf '%s  %s\n' "$claude_binary_sha256" "$mount_dir/usr/local/bin/claude" | sha256sum -c -
+actual_ampule_identity=$(sudo chroot "$mount_dir" /usr/bin/id -u ampule):$(sudo chroot "$mount_dir" /usr/bin/id -g ampule)
+[ "$actual_ampule_identity" = "$ampule_uid:$ampule_gid" ] || {
+	echo "Ampule guest user identity mismatch: $actual_ampule_identity" >&2
+	exit 1
+}
 sync
 sudo umount "$mount_dir"
 mounted=false

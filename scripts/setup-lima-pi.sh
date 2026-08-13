@@ -33,15 +33,26 @@ for unit in ampule-host-only-network.service ampule-pi-mock.service; do
 done
 limactl shell "$lima_instance" -- sudo systemctl daemon-reload
 limactl shell "$lima_instance" -- sudo systemctl enable ampule-host-only-network.service ampule-pi-mock.service
-limactl shell "$lima_instance" -- sudo systemctl restart ampule-host-only-network.service
+limactl shell "$lima_instance" -- sudo /usr/local/libexec/ampule/setup-host-only-network
+limactl shell "$lima_instance" -- sudo systemctl start ampule-host-only-network.service
+limactl shell "$lima_instance" -- sudo systemctl reset-failed ampule-pi-mock.service
 limactl shell "$lima_instance" -- sudo systemctl restart ampule-pi-mock.service
 
 limactl shell "$lima_instance" -- sudo systemctl is-active --quiet ampule-host-only-network.service
 limactl shell "$lima_instance" -- sudo systemctl is-active --quiet ampule-pi-mock.service
 limactl shell "$lima_instance" -- sh -ec '
-	curl -fsS http://172.16.0.1:18081/health | grep -q '\''"status":"healthy"'\''
-	curl -fsS http://172.16.0.1:18081/ready | grep -q '\''"status":"ready"'\''
-	curl -fsS http://172.16.0.1:18081/v1/models | grep -q '\''"id":"ampule-pi-mock"'\''
+	check=1
+	while [ "$check" -le 40 ]; do
+		if curl -fsS http://172.16.0.1:18081/health 2>/dev/null | grep -q '\''"status":"healthy"'\'' &&
+			curl -fsS http://172.16.0.1:18081/ready 2>/dev/null | grep -q '\''"status":"ready"'\'' &&
+			curl -fsS http://172.16.0.1:18081/v1/models 2>/dev/null | grep -q '\''"id":"ampule-pi-mock"'\''; then
+			exit 0
+		fi
+		sleep 0.25
+		check=$((check + 1))
+	done
+	echo "Pi mock did not become ready after 10 seconds" >&2
+	exit 1
 '
 
 echo "Ampule's host-only Pi lab is ready in Lima instance $lima_instance"

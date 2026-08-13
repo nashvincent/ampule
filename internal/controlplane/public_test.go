@@ -3,6 +3,7 @@ package controlplane
 import (
 	"bytes"
 	"encoding/json"
+	"net/http/httptest"
 	"testing"
 )
 
@@ -89,4 +90,61 @@ func TestValidatePiInput(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateClaudeCodeInput(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantErr bool
+	}{
+		{"message only", `{"message":"inspect the repository"}`, false},
+		{"optional model", `{"message":"continue","model":"claude-sonnet-4-5"}`, false},
+		{"missing message", `{"model":"claude-sonnet-4-5"}`, true},
+		{"blank message", `{"message":"  "}`, true},
+		{"unknown field", `{"message":"continue","permission_mode":"bypassPermissions"}`, true},
+		{"not an object", `["continue"]`, true},
+		{"null", `null`, true},
+		{"wrong model type", `{"message":"continue","model":7}`, true},
+		{"null model", `{"message":"continue","model":null}`, true},
+		{"blank optional model", `{"message":"continue","model":"  "}`, true},
+		{"message NUL", `{"message":"continue\u0000now"}`, true},
+		{"model NUL", `{"message":"continue","model":"claude\u0000model"}`, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateClaudeCodeInput(json.RawMessage(tt.input))
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("validateClaudeCodeInput() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestListHarnessesAdvertisesClaudeCodeNativeDurableSessions(t *testing.T) {
+	response := httptest.NewRecorder()
+	(&Server{}).listHarnesses(response, httptest.NewRequest("GET", "/v1/harnesses", nil))
+	if response.Code != 200 {
+		t.Fatalf("status = %d, want 200", response.Code)
+	}
+	var body struct {
+		Items []struct {
+			ID             string `json:"id"`
+			Available      bool   `json:"available"`
+			NativeStream   string `json:"native_stream"`
+			DurableSession bool   `json:"durable_session"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	for _, harness := range body.Items {
+		if harness.ID == "claude-code" {
+			if !harness.Available || harness.NativeStream != "jsonl" || !harness.DurableSession {
+				t.Fatalf("Claude Code metadata = %#v", harness)
+			}
+			return
+		}
+	}
+	t.Fatal("Claude Code harness is missing")
 }

@@ -1,8 +1,8 @@
 [Unit]
 Description=Ampule local Firecracker execution node
-After=network-online.target ampule-host-only-network.service ampule-pi-mock.service
+After=network-online.target ampule-host-only-network.service ampule-pi-mock.service ampule-claude-mock.service
 Wants=network-online.target
-Requires=ampule-host-only-network.service ampule-pi-mock.service
+Requires=ampule-host-only-network.service ampule-pi-mock.service ampule-claude-mock.service
 
 [Service]
 Type=simple
@@ -15,6 +15,8 @@ Environment=AMPULE_LAB_ROOT=/home/nashvincent.guest/microvm-lab
 Environment=AMPULE_DATA_DIR=/var/lib/ampule
 Environment=AMPULE_NETWORK_TAP=ampule-tap0
 Environment=AMPULE_PI_MODELS_PATH=/etc/ampule/pi-models.json
+Environment=AMPULE_CLAUDE_BASE_URL=http://172.16.0.1:18082
+Environment=AMPULE_CLAUDE_API_KEY=ampule-local-development-only
 ExecStart=/usr/local/bin/ampule-node-agent
 Restart=always
 RestartSec=2

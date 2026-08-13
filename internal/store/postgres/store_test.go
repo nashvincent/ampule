@@ -86,3 +86,26 @@ func TestMarshalAttemptStartIncludesPiHarnessAndNativeInput(t *testing.T) {
 		t.Fatalf("native Pi input changed: %s", command.Input)
 	}
 }
+
+func TestMarshalAttemptStartIncludesClaudeCodeHarnessAndNativeInput(t *testing.T) {
+	payload, err := marshalAttemptStart(
+		"att_2", "ses_2", "req_2", 3, "claude-code",
+		json.RawMessage(`{"message":"continue the implementation","model":"claude-sonnet-4-5"}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var command struct {
+		Harness string          `json:"harness"`
+		Input   json.RawMessage `json:"input"`
+	}
+	if err := json.Unmarshal(payload, &command); err != nil {
+		t.Fatal(err)
+	}
+	if command.Harness != "claude-code" {
+		t.Fatalf("harness = %q, want claude-code", command.Harness)
+	}
+	if !sameJSON(command.Input, []byte(`{"message":"continue the implementation","model":"claude-sonnet-4-5"}`)) {
+		t.Fatalf("native Claude Code input changed: %s", command.Input)
+	}
+}

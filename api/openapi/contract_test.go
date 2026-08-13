@@ -40,15 +40,17 @@ func TestRemovedGenericSandboxSurfaceDoesNotReturn(t *testing.T) {
 	}
 }
 
-func TestPiHarnessAndNativeStreamChannelsAreDocumented(t *testing.T) {
+func TestAgentHarnessesAndNativeStreamChannelsAreDocumented(t *testing.T) {
 	contents, err := os.ReadFile("v1.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
 	contract := string(contents)
 	required := []string{
-		"enum: [raw-process, pi]",
+		"enum: [raw-process, pi, claude-code]",
+		"anyOf:",
 		"PiInput:",
+		"ClaudeCodeInput:",
 		"required: [message]",
 		"provider:",
 		"model:",
@@ -58,7 +60,7 @@ func TestPiHarnessAndNativeStreamChannelsAreDocumented(t *testing.T) {
 	}
 	for _, marker := range required {
 		if !strings.Contains(contract, marker) {
-			t.Errorf("Pi contract is missing %s", marker)
+			t.Errorf("agent harness contract is missing %s", marker)
 		}
 	}
 }

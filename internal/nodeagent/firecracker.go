@@ -42,6 +42,11 @@ type PiInput struct {
 	Thinking string `json:"thinking,omitempty"`
 }
 
+type ClaudeCodeInput struct {
+	Message string `json:"message"`
+	Model   string `json:"model,omitempty"`
+}
+
 type Manager struct {
 	config   Config
 	logger   *slog.Logger
@@ -91,26 +96,9 @@ func (m *Manager) Start(ctx context.Context, payload StartPayload) error {
 	if payload.AttemptID == "" || payload.SessionID == "" || payload.RequestID == "" {
 		return fmt.Errorf("start payload is missing identity")
 	}
-	startMessage := map[string]any{
-		"type": "run.start", "run_id": payload.RequestID, "session_id": payload.SessionID,
-		"harness": payload.Harness, "input": json.RawMessage(payload.Input),
-	}
-	switch payload.Harness {
-	case "raw-process":
-		var input RawProcessInput
-		if err := json.Unmarshal(payload.Input, &input); err != nil || len(input.Argv) == 0 {
-			return fmt.Errorf("invalid raw-process input")
-		}
-	case "pi":
-		var input PiInput
-		if err := json.Unmarshal(payload.Input, &input); err != nil || strings.TrimSpace(input.Message) == "" {
-			return fmt.Errorf("invalid pi input")
-		}
-		if len(m.config.PiModelsJSON) > 0 {
-			startMessage["pi_models"] = json.RawMessage(m.config.PiModelsJSON)
-		}
-	default:
-		return fmt.Errorf("unsupported harness %q", payload.Harness)
+	startMessage, err := m.buildStartMessage(payload)
+	if err != nil {
+		return err
 	}
 
 	run := &microVMRun{
@@ -141,6 +129,78 @@ func (m *Manager) Start(ctx context.Context, payload StartPayload) error {
 		return fmt.Errorf("start guest process: %w", err)
 	}
 	go m.readEvents(run)
+	return nil
+}
+
+func (m *Manager) buildStartMessage(payload StartPayload) (map[string]any, error) {
+	startMessage := map[string]any{
+		"type": "run.start", "run_id": payload.RequestID, "session_id": payload.SessionID,
+		"harness": payload.Harness, "input": json.RawMessage(payload.Input),
+	}
+	switch payload.Harness {
+	case "raw-process":
+		var input RawProcessInput
+		if err := json.Unmarshal(payload.Input, &input); err != nil || len(input.Argv) == 0 {
+			return nil, fmt.Errorf("invalid raw-process input")
+		}
+	case "pi":
+		var input PiInput
+		if err := json.Unmarshal(payload.Input, &input); err != nil || strings.TrimSpace(input.Message) == "" {
+			return nil, fmt.Errorf("invalid pi input")
+		}
+		if len(m.config.PiModelsJSON) > 0 {
+			startMessage["pi_models"] = json.RawMessage(m.config.PiModelsJSON)
+		}
+	case "claude-code":
+		if err := validateClaudeCodeInput(payload.Input); err != nil {
+			return nil, err
+		}
+		if m.config.ClaudeBaseURL == "" || m.config.ClaudeAPIKey == "" {
+			return nil, fmt.Errorf("Claude Code provider configuration is incomplete")
+		}
+		provider := map[string]string{
+			"base_url": m.config.ClaudeBaseURL,
+			"api_key":  m.config.ClaudeAPIKey,
+		}
+		if m.config.ClaudeModel != "" {
+			provider["default_model"] = m.config.ClaudeModel
+		}
+		startMessage["claude_config"] = provider
+	default:
+		return nil, fmt.Errorf("unsupported harness %q", payload.Harness)
+	}
+	return startMessage, nil
+}
+
+func validateClaudeCodeInput(raw json.RawMessage) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return fmt.Errorf("invalid claude-code input: expected an object")
+	}
+	for name := range fields {
+		if name != "message" && name != "model" {
+			return fmt.Errorf("invalid claude-code input: unknown field %q", name)
+		}
+	}
+	var input ClaudeCodeInput
+	if err := json.Unmarshal(raw, &input); err != nil {
+		return fmt.Errorf("invalid claude-code input: expected string message and model fields")
+	}
+	if strings.TrimSpace(input.Message) == "" || strings.IndexByte(input.Message, 0) >= 0 {
+		return fmt.Errorf("invalid claude-code input: message must be non-empty and contain no NUL bytes")
+	}
+	if encodedModel, provided := fields["model"]; provided {
+		var modelValue any
+		if err := json.Unmarshal(encodedModel, &modelValue); err != nil {
+			return fmt.Errorf("invalid claude-code input: model must be a string")
+		}
+		if _, ok := modelValue.(string); !ok {
+			return fmt.Errorf("invalid claude-code input: model must be a string")
+		}
+		if strings.TrimSpace(input.Model) == "" || strings.IndexByte(input.Model, 0) >= 0 {
+			return fmt.Errorf("invalid claude-code input: model must be non-empty and contain no NUL bytes when provided")
+		}
+	}
 	return nil
 }
 

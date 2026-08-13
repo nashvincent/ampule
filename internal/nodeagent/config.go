@@ -22,6 +22,9 @@ type Config struct {
 	NetworkTap      string
 	PiModelsPath    string
 	PiModelsJSON    []byte
+	ClaudeBaseURL   string
+	ClaudeAPIKey    string
+	ClaudeModel     string
 }
 
 func LoadConfig() (Config, error) {
@@ -39,9 +42,12 @@ func LoadConfig() (Config, error) {
 		DataDir:         envOr("AMPULE_DATA_DIR", filepath.Join(home, ".local", "share", "ampule")),
 		FirecrackerPath: envOr("AMPULE_FIRECRACKER_PATH", filepath.Join(labRoot, "bin", "firecracker")),
 		KernelPath:      envOr("AMPULE_KERNEL_PATH", filepath.Join(labRoot, "artifacts", "vmlinux-6.1.155")),
-		GuestImagePath:  envOr("AMPULE_GUEST_IMAGE_PATH", filepath.Join(labRoot, "images", "execution-plane-ubuntu-v0.6.2.ext4")),
+		GuestImagePath:  envOr("AMPULE_GUEST_IMAGE_PATH", filepath.Join(labRoot, "images", "execution-plane-ubuntu-v0.7.0.ext4")),
 		NetworkTap:      envOr("AMPULE_NETWORK_TAP", "ampule-tap0"),
 		PiModelsPath:    os.Getenv("AMPULE_PI_MODELS_PATH"),
+		ClaudeBaseURL:   envOr("AMPULE_CLAUDE_BASE_URL", "http://172.16.0.1:18082"),
+		ClaudeAPIKey:    envOr("AMPULE_CLAUDE_API_KEY", "ampule-local-development-only"),
+		ClaudeModel:     os.Getenv("AMPULE_CLAUDE_MODEL"),
 	}
 	if config.PiModelsPath != "" {
 		contents, err := os.ReadFile(config.PiModelsPath)
@@ -69,6 +75,12 @@ func (c Config) Validate() error {
 	parsed, err := url.Parse(c.ControlPlaneURL)
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return fmt.Errorf("invalid control-plane URL %q", c.ControlPlaneURL)
+	}
+	if c.ClaudeBaseURL != "" {
+		parsed, err := url.Parse(c.ClaudeBaseURL)
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+			return fmt.Errorf("invalid Claude base URL %q", c.ClaudeBaseURL)
+		}
 	}
 	for label, path := range map[string]string{
 		"lab root": c.LabRoot, "data directory": c.DataDir, "Firecracker": c.FirecrackerPath,

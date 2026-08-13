@@ -55,7 +55,7 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listHarnesses(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": []map[string]any{
 		{"id": "raw-process", "display_name": "Raw Linux process", "available": true},
-		{"id": "claude-code", "display_name": "Claude Code", "available": false, "planned_milestone": "M2"},
+		{"id": "claude-code", "display_name": "Claude Code", "available": true, "native_stream": "jsonl", "durable_session": true},
 		{"id": "codex", "display_name": "Codex", "available": false, "planned_milestone": "M2"},
 		{"id": "pi", "display_name": "Pi coding agent", "available": true, "native_stream": "jsonl", "durable_session": true},
 	}})

@@ -24,8 +24,8 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	if body.Harness != "raw-process" && body.Harness != "pi" {
-		writeProblem(w, http.StatusUnprocessableEntity, "Unsupported harness", "supported harnesses are raw-process and pi")
+	if body.Harness != "raw-process" && body.Harness != "pi" && body.Harness != "claude-code" {
+		writeProblem(w, http.StatusUnprocessableEntity, "Unsupported harness", "supported harnesses are raw-process, pi, and claude-code")
 		return
 	}
 	id, err := identity.New("ses")
@@ -89,9 +89,55 @@ func validateHarnessInput(harness string, raw json.RawMessage) error {
 		return validateRawProcessInput(raw)
 	case "pi":
 		return validatePiInput(raw)
+	case "claude-code":
+		return validateClaudeCodeInput(raw)
 	default:
 		return fmt.Errorf("unsupported harness %q", harness)
 	}
+}
+
+func validateClaudeCodeInput(raw json.RawMessage) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return errors.New("Claude Code input must be an object")
+	}
+	for name := range fields {
+		switch name {
+		case "message", "model":
+		default:
+			return fmt.Errorf("Claude Code input contains unknown field %q", name)
+		}
+	}
+
+	var input struct {
+		Message string `json:"message"`
+		Model   string `json:"model"`
+	}
+	if err := json.Unmarshal(raw, &input); err != nil {
+		return errors.New("Claude Code input must be an object")
+	}
+	if strings.TrimSpace(input.Message) == "" {
+		return errors.New("Claude Code input requires a non-empty message")
+	}
+	if strings.IndexByte(input.Message, 0) >= 0 {
+		return errors.New("message must not contain NUL bytes")
+	}
+	if encodedModel, provided := fields["model"]; provided {
+		var modelValue any
+		if err := json.Unmarshal(encodedModel, &modelValue); err != nil {
+			return errors.New("model must be a string")
+		}
+		if _, ok := modelValue.(string); !ok {
+			return errors.New("model must be a string")
+		}
+		if strings.TrimSpace(input.Model) == "" {
+			return errors.New("model must be non-empty when provided")
+		}
+		if strings.IndexByte(input.Model, 0) >= 0 {
+			return errors.New("model must not contain NUL bytes")
+		}
+	}
+	return nil
 }
 
 func validatePiInput(raw json.RawMessage) error {

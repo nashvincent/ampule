@@ -50,6 +50,8 @@ create_request() {
 echo "[1/7] checking the local API"
 curl -fsS "$api_url/healthz" | jq -e '.product == "ampule" and .status == "ok"' >/dev/null
 curl -fsS "$api_url/readyz" | jq -e '.status == "ready"' >/dev/null
+limactl shell "$lima_instance" -- python3 -c \
+	'import socket; socket.create_connection(("172.16.0.1", 22), 2).close()'
 
 echo "[2/7] creating a raw-process AgentSession"
 session_json=$(curl -fsS -X POST "$api_url/v1/sessions" \
@@ -59,7 +61,9 @@ session_json=$(curl -fsS -X POST "$api_url/v1/sessions" \
 session_id=$(printf '%s' "$session_json" | jq -er .id)
 
 echo "[3/7] writing the workspace in microVM attempt one"
-first_body=$(jq -nc --arg marker "$marker" '{input:{argv:["/bin/sh","-lc",("printf %s " + ($marker|@sh) + " > /workspace/persisted.txt; cat /workspace/persisted.txt")],cwd:"/workspace"}}')
+firewall_probe='import socket,sys; allowed=socket.create_connection(("172.16.0.1",18082),2); allowed.close(); print("ampule-firewall-allowed:18082"); connection=socket.socket(); connection.settimeout(2); result=connection.connect_ex(("172.16.0.1",22)); connection.close(); print(f"ampule-firewall-blocked:{result}"); sys.exit(1 if result == 0 else 0)'
+first_body=$(jq -nc --arg marker "$marker" --arg probe "$firewall_probe" \
+	'{input:{argv:["/bin/sh","-lc",("/usr/bin/python3 -c " + ($probe|@sh) + " && printf %s " + ($marker|@sh) + " > /workspace/persisted.txt; cat /workspace/persisted.txt")],cwd:"/workspace"}}')
 first_json=$(create_request "$session_id" "$run_token-request-1" "$first_body")
 first_request=$(printf '%s' "$first_json" | jq -er .id)
 wait_for_request_state "$session_id" "$first_request" completed 90
@@ -109,6 +113,8 @@ curl -fsS -X POST "$api_url/v1/sessions/$session_id/requests/$cancel_request/can
 echo "[7/7] checking replay, pause/resume, and teardown"
 stream=$(curl -sS --max-time 3 "$api_url/v1/sessions/$session_id/stream?cursor=0" 2>/dev/null || true)
 printf '%s' "$stream" | grep -F "$marker" >/dev/null
+printf '%s' "$stream" | grep -F 'ampule-firewall-allowed:18082' >/dev/null
+printf '%s' "$stream" | grep -F 'ampule-firewall-blocked:' >/dev/null
 printf '%s' "$stream" | grep -F 'got:hello-from-input' >/dev/null
 if printf '%s' "$stream" | grep -F 'run.changed_files' >/dev/null; then
 	echo "guest unexpectedly emitted removed changed-file tracking" >&2

@@ -7,7 +7,7 @@ NAMESPACE ?= ampule-system
 IMAGE_TAG ?= dev
 LIMA_INSTANCE ?= firecracker-lab
 
-.PHONY: fmt fmt-check test vet guest-test shell-check check build images require-local-context deploy smoke undeploy gateway-up gateway-down guest-build pi-lab-setup pi-lab-status node-build node-deploy node-status mvp-up raw-smoke pi-smoke mvp-smoke
+.PHONY: fmt fmt-check test vet guest-test mock-test shell-check check build images require-local-context deploy smoke undeploy gateway-up gateway-down guest-build pi-lab-setup pi-lab-status claude-lab-setup claude-lab-status node-build node-deploy node-status mvp-up raw-smoke pi-smoke claude-code-smoke mvp-smoke
 
 fmt:
 	gofmt -w $$(find cmd internal pkg -name '*.go' -type f)
@@ -23,15 +23,19 @@ vet:
 	go vet ./...
 
 guest-test:
-	python3 -m unittest discover -s guest/v0.6.2 -p 'test_*.py'
+	python3 -m unittest discover -s guest/v0.7.0 -p 'test_*.py'
+
+mock-test:
+	python3 -m unittest -v deploy/lima/test_anthropic_mock.py
 
 shell-check:
 	sh -n scripts/require-local-context.sh scripts/start-local-gateway.sh scripts/stop-local-gateway.sh
-	sh -n scripts/setup-lima-pi.sh scripts/verify-local-mvp.sh scripts/verify-pi-harness.sh
+	sh -n scripts/setup-lima-pi.sh scripts/setup-lima-claude.sh
+	sh -n scripts/verify-local-mvp.sh scripts/verify-pi-harness.sh scripts/verify-claude-code-harness.sh
 	sh -n deploy/lima/setup-host-only-network.sh deploy/lima/install-mock-llm.sh
 	bash -n scripts/build-guest-image.sh
 
-check: fmt-check test vet guest-test shell-check
+check: fmt-check test vet guest-test mock-test shell-check
 
 build:
 	mkdir -p bin
@@ -45,15 +49,15 @@ node-build:
 
 guest-build:
 	limactl start "$(LIMA_INSTANCE)"
-	limactl shell "$(LIMA_INSTANCE)" -- mkdir -p /tmp/ampule-guest-v0.6.2
-	limactl copy guest/v0.6.2/execution-plane-supervisor "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.6.2/execution-plane-supervisor"
-	limactl copy guest/v0.6.2/execution-plane-supervisor.service "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.6.2/execution-plane-supervisor.service"
-	limactl copy guest/v0.6.2/ampule-network-setup "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.6.2/ampule-network-setup"
-	limactl copy guest/v0.6.2/ampule-network.service "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.6.2/ampule-network.service"
-	limactl copy guest/v0.6.2/workspace.mount "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.6.2/workspace.mount"
-	limactl copy guest/v0.6.2/image-manifest.json "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.6.2/image-manifest.json"
+	limactl shell "$(LIMA_INSTANCE)" -- mkdir -p /tmp/ampule-guest-v0.7.0
+	limactl copy guest/v0.7.0/execution-plane-supervisor "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.0/execution-plane-supervisor"
+	limactl copy guest/v0.7.0/execution-plane-supervisor.service "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.0/execution-plane-supervisor.service"
+	limactl copy guest/v0.7.0/ampule-network-setup "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.0/ampule-network-setup"
+	limactl copy guest/v0.7.0/ampule-network.service "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.0/ampule-network.service"
+	limactl copy guest/v0.7.0/workspace.mount "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.0/workspace.mount"
+	limactl copy guest/v0.7.0/image-manifest.json "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.0/image-manifest.json"
 	limactl copy scripts/build-guest-image.sh "$(LIMA_INSTANCE):/tmp/ampule-build-guest-image.sh"
-	limactl shell "$(LIMA_INSTANCE)" -- env AMPULE_GUEST_SOURCE=/tmp/ampule-guest-v0.6.2 bash /tmp/ampule-build-guest-image.sh
+	limactl shell "$(LIMA_INSTANCE)" -- env AMPULE_GUEST_SOURCE=/tmp/ampule-guest-v0.7.0 bash /tmp/ampule-build-guest-image.sh
 
 pi-lab-setup:
 	limactl start "$(LIMA_INSTANCE)"
@@ -61,6 +65,13 @@ pi-lab-setup:
 
 pi-lab-status:
 	limactl shell "$(LIMA_INSTANCE)" -- systemctl --no-pager --full status ampule-host-only-network.service ampule-pi-mock.service
+
+claude-lab-setup:
+	limactl start "$(LIMA_INSTANCE)"
+	./scripts/setup-lima-claude.sh
+
+claude-lab-status:
+	limactl shell "$(LIMA_INSTANCE)" -- systemctl --no-pager --full status ampule-host-only-network.service ampule-claude-mock.service
 
 images:
 	docker build --build-arg COMMAND=session-api -t ampule/session-api:$(IMAGE_TAG) .
@@ -89,6 +100,7 @@ gateway-down:
 node-deploy: node-build
 	$(MAKE) gateway-up
 	$(MAKE) pi-lab-setup
+	$(MAKE) claude-lab-setup
 	limactl start "$(LIMA_INSTANCE)"
 	limactl copy bin/node-agent-linux-arm64 "$(LIMA_INSTANCE):/tmp/ampule-node-agent"
 	limactl copy deploy/lima/ampule-node-agent.service "$(LIMA_INSTANCE):/tmp/ampule-node-agent.service"
@@ -113,9 +125,13 @@ raw-smoke: require-local-context
 pi-smoke: require-local-context
 	./scripts/verify-pi-harness.sh
 
+claude-code-smoke: require-local-context
+	./scripts/verify-claude-code-harness.sh
+
 mvp-smoke: require-local-context
 	./scripts/verify-local-mvp.sh
 	./scripts/verify-pi-harness.sh
+	./scripts/verify-claude-code-harness.sh
 
 undeploy: require-local-context
 	"$(HELM)" --kube-context "$(KUBE_CONTEXT)" uninstall ampule --namespace "$(NAMESPACE)" --ignore-not-found
