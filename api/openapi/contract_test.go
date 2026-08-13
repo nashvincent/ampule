@@ -18,8 +18,6 @@ func TestPublicContractContainsFrozenResources(t *testing.T) {
 		"/sessions/{session_id}/stream:",
 		"/sessions/{session_id}/pause:",
 		"/sessions/{session_id}/resume:",
-		"/sessions/{session_id}/close:",
-		"/operations/{operation_id}:",
 	}
 	for _, marker := range required {
 		if !strings.Contains(contract, marker) {
@@ -38,6 +36,29 @@ func TestRemovedGenericSandboxSurfaceDoesNotReturn(t *testing.T) {
 	for _, marker := range forbidden {
 		if strings.Contains(contract, marker) {
 			t.Errorf("contract unexpectedly contains removed surface %s", marker)
+		}
+	}
+}
+
+func TestPiHarnessAndNativeStreamChannelsAreDocumented(t *testing.T) {
+	contents, err := os.ReadFile("v1.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contract := string(contents)
+	required := []string{
+		"enum: [raw-process, pi]",
+		"PiInput:",
+		"required: [message]",
+		"provider:",
+		"model:",
+		"thinking:",
+		"`event: harness`",
+		"`event: lifecycle`",
+	}
+	for _, marker := range required {
+		if !strings.Contains(contract, marker) {
+			t.Errorf("Pi contract is missing %s", marker)
 		}
 	}
 }

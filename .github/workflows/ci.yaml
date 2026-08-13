@@ -17,9 +17,5 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Format
-        run: test -z "$(gofmt -l $(find cmd internal pkg -name '*.go' -type f))"
-      - name: Test
-        run: go test ./...
-      - name: Vet
-        run: go vet ./...
+      - name: Check
+        run: make check

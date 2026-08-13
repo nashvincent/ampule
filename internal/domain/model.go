@@ -1,6 +1,9 @@
 package domain
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 type SessionState string
 
@@ -47,15 +50,15 @@ type AgentSession struct {
 }
 
 type Request struct {
-	ID              string       `json:"id"`
-	SessionID       string       `json:"session_id"`
-	ClientToken     string       `json:"client_token"`
-	State           RequestState `json:"state"`
-	NativeInput     []byte       `json:"native_input"`
-	AttemptID       string       `json:"attempt_id,omitempty"`
-	NativeStreamKey string       `json:"native_stream_key,omitempty"`
-	CreatedAt       time.Time    `json:"created_at"`
-	UpdatedAt       time.Time    `json:"updated_at"`
+	ID              string          `json:"id"`
+	SessionID       string          `json:"session_id"`
+	ClientToken     string          `json:"-"`
+	State           RequestState    `json:"state"`
+	NativeInput     json.RawMessage `json:"native_input"`
+	AttemptID       string          `json:"attempt_id,omitempty"`
+	NativeStreamKey string          `json:"native_stream_key,omitempty"`
+	CreatedAt       time.Time       `json:"created_at"`
+	UpdatedAt       time.Time       `json:"updated_at"`
 }
 
 type ExecutionAttempt struct {

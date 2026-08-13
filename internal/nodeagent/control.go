@@ -1,0 +1,102 @@
+package nodeagent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type ControlClient struct {
+	baseURL string
+	client  *http.Client
+}
+
+type Command struct {
+	ID        int64           `json:"id"`
+	NodeID    string          `json:"node_id"`
+	AttemptID string          `json:"attempt_id"`
+	Kind      string          `json:"kind"`
+	Payload   json.RawMessage `json:"payload"`
+}
+
+func NewControlClient(baseURL string) *ControlClient {
+	return &ControlClient{
+		baseURL: strings.TrimRight(baseURL, "/"),
+		client:  &http.Client{Timeout: 30 * time.Second},
+	}
+}
+
+func (c *ControlClient) Register(ctx context.Context, config Config) error {
+	return c.doJSON(ctx, http.MethodPost, "/internal/v1/nodes/register", map[string]any{
+		"node_id": config.NodeID, "pool": config.Pool, "architecture": config.Architecture,
+		"capacity": map[string]any{"vcpus": 1, "memory_bytes": 256 << 20, "max_microvms": 1},
+	}, nil, http.StatusOK)
+}
+
+func (c *ControlClient) PollCommand(ctx context.Context, nodeID string) (Command, bool, error) {
+	var command Command
+	err := c.doJSON(ctx, http.MethodGet, "/internal/v1/nodes/"+url.PathEscape(nodeID)+"/commands", nil, &command, http.StatusOK, http.StatusNoContent)
+	if err != nil {
+		return Command{}, false, err
+	}
+	if command.ID == 0 {
+		return Command{}, false, nil
+	}
+	return command, true, nil
+}
+
+func (c *ControlClient) AckCommand(ctx context.Context, nodeID string, commandID int64, commandErr error) error {
+	errorText := ""
+	if commandErr != nil {
+		errorText = commandErr.Error()
+	}
+	path := "/internal/v1/nodes/" + url.PathEscape(nodeID) + "/commands/" + strconv.FormatInt(commandID, 10) + "/ack"
+	return c.doJSON(ctx, http.MethodPost, path, map[string]string{"error": errorText}, nil, http.StatusNoContent)
+}
+
+func (c *ControlClient) PostEvent(ctx context.Context, nodeID, attemptID string, payload json.RawMessage) error {
+	path := "/internal/v1/nodes/" + url.PathEscape(nodeID) + "/attempts/" + url.PathEscape(attemptID) + "/events"
+	return c.doJSON(ctx, http.MethodPost, path, payload, nil, http.StatusAccepted)
+}
+
+func (c *ControlClient) doJSON(ctx context.Context, method, path string, requestValue, responseValue any, accepted ...int) error {
+	var body io.Reader
+	if requestValue != nil {
+		encoded, err := json.Marshal(requestValue)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(encoded)
+	}
+	request, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
+	if err != nil {
+		return err
+	}
+	if requestValue != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	response, err := c.client.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	for _, status := range accepted {
+		if response.StatusCode == status {
+			if responseValue != nil && status != http.StatusNoContent {
+				if err := json.NewDecoder(response.Body).Decode(responseValue); err != nil {
+					return fmt.Errorf("decode %s %s response: %w", method, path, err)
+				}
+			}
+			return nil
+		}
+	}
+	contents, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+	return fmt.Errorf("%s %s returned %s: %s", method, path, response.Status, contents)
+}

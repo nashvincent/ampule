@@ -1,0 +1,34 @@
+[Unit]
+Description=Ampule local Firecracker execution node
+After=network-online.target ampule-host-only-network.service ampule-pi-mock.service
+Wants=network-online.target
+Requires=ampule-host-only-network.service ampule-pi-mock.service
+
+[Service]
+Type=simple
+User=nashvincent
+SupplementaryGroups=kvm
+Environment=AMPULE_NODE_ID=local-lima
+Environment=AMPULE_POOL=local
+Environment=AMPULE_CONTROL_PLANE_URL=http://host.lima.internal:18080
+Environment=AMPULE_LAB_ROOT=/home/nashvincent.guest/microvm-lab
+Environment=AMPULE_DATA_DIR=/var/lib/ampule
+Environment=AMPULE_NETWORK_TAP=ampule-tap0
+Environment=AMPULE_PI_MODELS_PATH=/etc/ampule/pi-models.json
+ExecStart=/usr/local/bin/ampule-node-agent
+Restart=always
+RestartSec=2
+StateDirectory=ampule
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=false
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

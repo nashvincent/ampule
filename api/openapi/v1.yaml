@@ -1,10 +1,12 @@
 openapi: 3.1.0
 info:
   title: Ampule API
-  version: 0.1.0-m0
+  version: 0.2.0-local-mvp
   description: |
     Public contract for durable interactive AgentSessions. Harness records in the
     stream are native JSONL and are not translated into a platform event schema.
+    Pi is the first agent-harness adapter; raw-process remains available as the
+    low-level execution path.
 servers:
   - url: /v1
 paths:
@@ -19,11 +21,11 @@ paths:
           application/json:
             schema: { $ref: '#/components/schemas/CreateSession' }
       responses:
-        '202':
-          description: Session creation accepted
+        '201':
+          description: Session created
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/OperationAccepted' }
+              schema: { $ref: '#/components/schemas/AgentSession' }
         default: { $ref: '#/components/responses/Problem' }
   /sessions/{session_id}:
     parameters:
@@ -36,15 +38,6 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/AgentSession' }
-        default: { $ref: '#/components/responses/Problem' }
-    delete:
-      operationId: deleteSession
-      responses:
-        '202':
-          description: Retained session data deletion accepted
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/OperationAccepted' }
         default: { $ref: '#/components/responses/Problem' }
   /sessions/{session_id}/requests:
     parameters:
@@ -107,9 +100,9 @@ paths:
           application/json:
             schema:
               type: object
-              required: [input]
               properties:
-                input: {}
+                data_utf8: { type: string }
+                eof: { type: boolean, default: false }
       responses:
         '202': { description: Input accepted }
         default: { $ref: '#/components/responses/Problem' }
@@ -122,11 +115,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       responses:
-        '202':
-          description: Cancellation accepted
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/OperationAccepted' }
+        '202': { description: Cancellation accepted }
         default: { $ref: '#/components/responses/Problem' }
   /sessions/{session_id}/stream:
     parameters:
@@ -136,13 +125,15 @@ paths:
       parameters:
         - name: cursor
           in: query
-          schema: { type: string }
-          description: Opaque replay cursor.
+          schema: { type: integer, format: int64, minimum: 0 }
+          description: Last persisted event sequence already received.
       responses:
         '200':
           description: |
-            Server-sent stream containing native harness JSONL records and a
-            separate, minimal platform lifecycle channel.
+            Replayable server-sent stream. `event: harness` carries one native
+            harness JSON record unchanged in `data`. `event: lifecycle` carries
+            an Ampule-owned run lifecycle record. SSE `id` is the durable integer
+            cursor and can be supplied through `cursor` or `Last-Event-ID`.
           content:
             text/event-stream:
               schema: { type: string }
@@ -154,11 +145,11 @@ paths:
         - $ref: '#/components/parameters/SessionID'
         - $ref: '#/components/parameters/IdempotencyKey'
       responses:
-        '202':
-          description: Checkpoint and compute release accepted
+        '200':
+          description: Session paused at a request boundary
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/OperationAccepted' }
+              schema: { $ref: '#/components/schemas/AgentSession' }
         default: { $ref: '#/components/responses/Problem' }
   /sessions/{session_id}/resume:
     post:
@@ -167,24 +158,11 @@ paths:
         - $ref: '#/components/parameters/SessionID'
         - $ref: '#/components/parameters/IdempotencyKey'
       responses:
-        '202':
-          description: Restore into a new attempt accepted
+        '200':
+          description: Session made eligible for a new request and attempt
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/OperationAccepted' }
-        default: { $ref: '#/components/responses/Problem' }
-  /sessions/{session_id}/close:
-    post:
-      operationId: closeSession
-      parameters:
-        - $ref: '#/components/parameters/SessionID'
-        - $ref: '#/components/parameters/IdempotencyKey'
-      responses:
-        '202':
-          description: Terminal close accepted; retention policy still applies
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/OperationAccepted' }
+              schema: { $ref: '#/components/schemas/AgentSession' }
         default: { $ref: '#/components/responses/Problem' }
   /harnesses:
     get:
@@ -192,21 +170,15 @@ paths:
       responses:
         '200':
           description: Installed harness adapters and capabilities
-  /operations/{operation_id}:
-    get:
-      operationId: getOperation
-      parameters:
-        - name: operation_id
-          in: path
-          required: true
-          schema: { type: string }
-      responses:
-        '200':
-          description: Long-running operation
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Operation' }
-        default: { $ref: '#/components/responses/Problem' }
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Harness' }
 components:
   parameters:
     SessionID:
@@ -234,11 +206,11 @@ components:
     CreateSession:
       type: object
       required: [harness]
+      additionalProperties: false
       properties:
-        harness: { type: string }
-        labels:
-          type: object
-          additionalProperties: { type: string }
+        harness:
+          type: string
+          enum: [raw-process, pi]
     AgentSession:
       type: object
       required: [id, harness, state, created_at, updated_at]
@@ -255,9 +227,44 @@ components:
     CreateRequest:
       type: object
       required: [input]
+      additionalProperties: false
       properties:
         input:
-          description: Adapter-native request input; the platform does not normalize it.
+          description: |
+            Adapter-native request input selected by the session's harness. Pi
+            accepts a required message plus optional provider, model and thinking.
+          oneOf:
+            - $ref: '#/components/schemas/RawProcessInput'
+            - $ref: '#/components/schemas/PiInput'
+    RawProcessInput:
+      type: object
+      required: [argv]
+      properties:
+        argv:
+          type: array
+          minItems: 1
+          items: { type: string }
+        cwd:
+          type: string
+          description: Absolute path at or below /workspace; defaults to /workspace.
+    PiInput:
+      type: object
+      required: [message]
+      additionalProperties: false
+      properties:
+        message:
+          type: string
+          minLength: 1
+        provider:
+          type: string
+          description: Optional Pi provider name. Uses Pi's configured default when omitted.
+        model:
+          type: string
+          description: Optional Pi model ID. Uses Pi's configured default when omitted.
+        thinking:
+          type: string
+          enum: [off, minimal, low, medium, high, xhigh, max]
+          description: Optional Pi reasoning level. Uses Pi's configured default when omitted.
     AgentRequest:
       type: object
       required: [id, session_id, state, created_at, updated_at]
@@ -268,21 +275,20 @@ components:
           type: string
           enum: [accepted, running, waiting_input, completed, cancelled, failed]
         attempt_id: { type: [string, 'null'] }
+        native_input:
+          description: Adapter-native request input as originally accepted.
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
-    OperationAccepted:
+    Harness:
       type: object
-      required: [operation_id]
-      properties:
-        operation_id: { type: string }
-    Operation:
-      type: object
-      required: [id, kind, state]
+      required: [id, display_name, available]
       properties:
         id: { type: string }
-        kind: { type: string }
-        state: { type: string, enum: [pending, running, succeeded, failed] }
-        error: { $ref: '#/components/schemas/Problem' }
+        display_name: { type: string }
+        available: { type: boolean }
+        native_stream: { type: string, enum: [jsonl] }
+        durable_session: { type: boolean }
+        planned_milestone: { type: string }
     Problem:
       type: object
       required: [type, title, status]

@@ -1,0 +1,16 @@
+{
+  "image_version": "0.5.0",
+  "guest_protocol": "vsock-jsonl-demo-v1",
+  "supervisor_version": "prototype-v0.5",
+  "workspace": {
+    "mountpoint": "/workspace",
+    "filesystem_label": "exec-workspace"
+  },
+  "native_events": [
+    "run.accepted",
+    "run.started",
+    "process.output",
+    "run.exited",
+    "run.rejected"
+  ]
+}

@@ -1,0 +1,11 @@
+[Unit]
+Description=Ampule host-only guest network
+Before=execution-plane-supervisor.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ampule-network-setup
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

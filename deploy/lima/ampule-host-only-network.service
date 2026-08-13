@@ -1,0 +1,15 @@
+[Unit]
+Description=Ampule host-only Firecracker TAP
+Before=ampule-pi-mock.service ampule-node-agent.service
+
+[Service]
+Type=oneshot
+Environment=AMPULE_NETWORK_TAP=ampule-tap0
+Environment=AMPULE_TAP_OWNER=nashvincent
+Environment=AMPULE_TAP_HOST_CIDR=172.16.0.1/30
+ExecStart=/usr/local/libexec/ampule/setup-host-only-network
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+

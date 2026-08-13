@@ -23,3 +23,10 @@ operator:
     limits:
       cpu: 250m
       memory: 128Mi
+
+postgres:
+  image: postgres:17-alpine
+  database: ampule
+  username: ampule
+  password: ampule-local-only
+  storage: 1Gi

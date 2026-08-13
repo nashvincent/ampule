@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Minimal VSOCK process supervisor for the Ampule local MVP."""
+
+import json
+import os
+import selectors
+import signal
+import socket
+import subprocess
+import threading
+
+
+PORT = int(os.environ.get("AMPULE_VSOCK_PORT", "5000"))
+WORKSPACE = os.path.realpath(os.environ.get("AMPULE_WORKSPACE", "/workspace"))
+child = None
+
+
+def safe_cwd(requested):
+    resolved = os.path.realpath(requested)
+    if resolved != WORKSPACE and not resolved.startswith(WORKSPACE + os.sep):
+        raise ValueError("cwd must be inside /workspace")
+    return resolved
+
+
+def handle_connection(connection):
+    global child
+    reader = connection.makefile("rb")
+    writer = connection.makefile("wb")
+    sequence = 0
+
+    def emit(event_type, **fields):
+        nonlocal sequence
+        sequence += 1
+        message = {"sequence": sequence, "event": event_type, **fields}
+        writer.write(json.dumps(message, separators=(",", ":")).encode() + b"\n")
+        writer.flush()
+
+    first_line = reader.readline()
+    if not first_line:
+        return
+    try:
+        request = json.loads(first_line)
+        if request.get("type") != "run.start":
+            raise ValueError("first message must be run.start")
+        run_id = request["run_id"]
+        argv = request["argv"]
+        if not isinstance(run_id, str) or not run_id:
+            raise ValueError("run_id must be a non-empty string")
+        if not isinstance(argv, list) or not argv or not all(isinstance(value, str) for value in argv):
+            raise ValueError("argv must be a non-empty string array")
+        cwd = safe_cwd(request.get("cwd", WORKSPACE))
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+        emit("run.rejected", reason=str(error))
+        return
+
+    emit("run.accepted", run_id=run_id)
+    child = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    emit("run.started", run_id=run_id, pid=child.pid, argv=argv, cwd=cwd)
+
+    def receive_controls():
+        for raw_line in reader:
+            try:
+                message = json.loads(raw_line)
+                if message.get("run_id") != run_id:
+                    continue
+                message_type = message.get("type")
+                if message_type == "run.input" and child.stdin is not None and not child.stdin.closed:
+                    child.stdin.write(message.get("data_utf8", "").encode())
+                    child.stdin.flush()
+                elif message_type == "run.input_eof" and child.stdin is not None and not child.stdin.closed:
+                    child.stdin.close()
+                elif message_type == "run.stop" and child.poll() is None:
+                    os.killpg(child.pid, signal.SIGTERM)
+            except (BrokenPipeError, OSError, TypeError, ValueError, json.JSONDecodeError):
+                return
+
+    threading.Thread(target=receive_controls, name="run-controls", daemon=True).start()
+
+    selector = selectors.DefaultSelector()
+    for stream_name, stream in (("stdout", child.stdout), ("stderr", child.stderr)):
+        os.set_blocking(stream.fileno(), False)
+        selector.register(stream, selectors.EVENT_READ, stream_name)
+    while selector.get_map():
+        for key, _mask in selector.select():
+            chunk = os.read(key.fileobj.fileno(), 4096)
+            if chunk:
+                emit(
+                    "process.output",
+                    run_id=run_id,
+                    stream=key.data,
+                    data_utf8=chunk.decode("utf-8", errors="replace"),
+                )
+            else:
+                selector.unregister(key.fileobj)
+                key.fileobj.close()
+
+    exit_code = child.wait()
+    # run.exited is Ampule's request-boundary durability signal. Flush the
+    # workspace filesystem before the host is allowed to tear this VM down.
+    os.sync()
+    emit("run.exited", run_id=run_id, exit_code=exit_code)
+    child = None
+
+
+def main():
+    os.makedirs(WORKSPACE, mode=0o755, exist_ok=True)
+    listener = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+    listener.bind((socket.VMADDR_CID_ANY, PORT))
+    listener.listen(8)
+    print(json.dumps({"event": "supervisor.ready", "vsock_port": PORT}), flush=True)
+    while True:
+        connection, _peer = listener.accept()
+        try:
+            handle_connection(connection)
+        except (BrokenPipeError, ConnectionResetError, OSError) as error:
+            print(json.dumps({"event": "connection.closed", "reason": str(error)}), flush=True)
+        finally:
+            connection.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

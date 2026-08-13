@@ -1,0 +1,62 @@
+package controlplane
+
+import (
+	"log/slog"
+	"net/http"
+
+	"github.com/ampule-project/ampule/internal/store/postgres"
+)
+
+const maxBodyBytes = 1 << 20
+
+type Server struct {
+	store  *postgres.Store
+	logger *slog.Logger
+}
+
+func New(store *postgres.Store, logger *slog.Logger) *Server {
+	return &Server{store: store, logger: logger}
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.health)
+	mux.HandleFunc("GET /readyz", s.ready)
+	mux.HandleFunc("GET /v1/harnesses", s.listHarnesses)
+	mux.HandleFunc("POST /v1/sessions", s.createSession)
+	mux.HandleFunc("GET /v1/sessions/{session_id}", s.getSession)
+	mux.HandleFunc("POST /v1/sessions/{session_id}/requests", s.createRequest)
+	mux.HandleFunc("GET /v1/sessions/{session_id}/requests", s.listRequests)
+	mux.HandleFunc("GET /v1/sessions/{session_id}/requests/{request_id}", s.getRequest)
+	mux.HandleFunc("POST /v1/sessions/{session_id}/requests/{request_id}/input", s.sendInput)
+	mux.HandleFunc("POST /v1/sessions/{session_id}/requests/{request_id}/cancel", s.cancelRequest)
+	mux.HandleFunc("GET /v1/sessions/{session_id}/stream", s.streamSession)
+	mux.HandleFunc("POST /v1/sessions/{session_id}/pause", s.pauseSession)
+	mux.HandleFunc("POST /v1/sessions/{session_id}/resume", s.resumeSession)
+	mux.HandleFunc("POST /internal/v1/nodes/register", s.registerNode)
+	mux.HandleFunc("GET /internal/v1/nodes/{node_id}/commands", s.claimCommand)
+	mux.HandleFunc("POST /internal/v1/nodes/{node_id}/commands/{command_id}/ack", s.ackCommand)
+	mux.HandleFunc("POST /internal/v1/nodes/{node_id}/attempts/{attempt_id}/events", s.appendEvent)
+	return requestLogger(s.logger, mux)
+}
+
+func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "product": "ampule"})
+}
+
+func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.Ready(r.Context()); err != nil {
+		writeProblem(w, http.StatusServiceUnavailable, "PostgreSQL is unavailable", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+}
+
+func (s *Server) listHarnesses(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"items": []map[string]any{
+		{"id": "raw-process", "display_name": "Raw Linux process", "available": true},
+		{"id": "claude-code", "display_name": "Claude Code", "available": false, "planned_milestone": "M2"},
+		{"id": "codex", "display_name": "Codex", "available": false, "planned_milestone": "M2"},
+		{"id": "pi", "display_name": "Pi coding agent", "available": true, "native_stream": "jsonl", "durable_session": true},
+	}})
+}

@@ -1,6 +1,6 @@
 # ADR 0003: Cold resume begins with durable disks
 
-- Status: Accepted
+- Status: Superseded by ADR 0005
 - Date: 2026-08-10
 
 ## Decision

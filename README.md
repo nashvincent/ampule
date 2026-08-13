@@ -1,77 +1,108 @@
 # Ampule
 
-> Ampule is the current project name. The product boundary is stable even if the brand evolves.
+Ampule is a self-hosted execution plane for durable, interactive agent sessions. The public resource is an `AgentSession`; Firecracker microVMs are disposable execution attempts behind it.
 
-Ampule is a self-hosted execution plane for durable, interactive agent sessions. It will run Claude Code, Codex, Pi, or a custom Linux process in disposable Firecracker microVMs while preserving workspace and harness state across attempts.
+The eventual product runs Claude Code, Codex, Pi, or a custom Linux process in an organization's own infrastructure. The local MVP implements both raw Linux processes and Pi while exercising the real control-plane and microVM boundaries.
 
-## Current milestone: M0
+## What works now
 
-M0 is a deliberately small walking skeleton:
+- Create and inspect a durable session in PostgreSQL.
+- Submit multiple raw Linux-process or Pi requests to that session.
+- Schedule each request onto an execution node outside Kubernetes.
+- Boot a fresh Firecracker microVM per request and communicate over VSOCK.
+- Replay the guest's native JSON records over SSE without normalization.
+- Send UTF-8 stdin, EOF, or cancellation to a running request.
+- Preserve the session's ext4 `/workspace` across disposable microVMs.
+- Pause and resume at request boundaries.
+- Run Pi 0.84.1 from the immutable guest image and preserve its native session files under `/workspace/.ampule/pi`.
+- Continue the same Pi conversation in a replacement microVM and replay Pi's native JSONL as `event: harness` records.
+- Give Pi deterministic local model access through a pinned `dwmkerr/mock-llm` service reachable only over a host-only TAP.
 
-- a session API process with health, readiness, and harness-discovery endpoints;
-- an actual Kubernetes operator for a single slow-moving `ExecutionPool` resource;
-- versioned Go contracts for the public domain, node protocol, and guest protocol;
-- the initial PostgreSQL schema;
-- a Helm chart and a local-only deployment workflow;
-- hard guards that refuse to target an EKS context.
-
-M0 does **not** launch Firecracker or claim durable session behavior. That first vertical slice is M1.
+The guest calls `sync()` before `run.exited`. That terminal event therefore means the workspace boundary is durable on the local execution node before Firecracker is torn down.
 
 ## Local topology
 
 ```text
 Rancher Desktop Kubernetes
-├── session-api
+├── session-api ── PostgreSQL
 └── execution-pool-operator ── watches ExecutionPool
-
-Lima firecracker-lab (M1)
-└── node-agent ── outbound connection ──> session-api
-    └── Firecracker ──> one AgentSession microVM
+          ↑ outbound HTTP polling
+Lima firecracker-lab (not a Kubernetes node)
+├── pinned mock-llm 0.1.29 on 172.16.0.1:18081
+└── ampule-node-agent + host-only TAP 172.16.0.0/30
+    └── Firecracker → one request microVM at a time
+        ├── immutable Ampule guest image
+        ├── VSOCK guest supervisor
+        ├── persistent per-session /workspace disk
+        └── raw process or Pi → host-only model endpoint
 ```
 
-Execution nodes deliberately do not join Kubernetes.
-
-The frozen decisions behind this shape live in [`docs/adr`](docs/adr).
+Kubernetes manages the slow infrastructure configuration. Session, request, attempt, command, and native-event truth lives in PostgreSQL—not CRDs.
 
 ## Prerequisites
 
-- Go 1.24 or newer
-- Rancher Desktop with Kubernetes enabled
-- Docker context `rancher-desktop`
-- `kubectl`
+- macOS/Apple Silicon capable of nested virtualization
+- Rancher Desktop with Kubernetes and service forwarding enabled
+- a Lima instance named `firecracker-lab` with writable `/dev/kvm`
+- Firecracker, the lab kernel, and the Ubuntu base rootfs already present under `~/microvm-lab` inside Lima
+- Go 1.25+, `kubectl`, `docker`, `limactl`, `curl`, and `jq`
 
-The Makefile uses Rancher Desktop's bundled Helm binary, so a global Helm installation is unnecessary on macOS.
+The current local service unit names the Lima user and ARM64 artifact paths explicitly. General host detection and artifact download are packaging work after this proof.
 
-## Commands
+## Start and verify
 
 ```sh
 make check
-make build
-make deploy
-make smoke
+make mvp-up IMAGE_TAG=local
+make mvp-smoke
 ```
 
-Every Kubernetes command uses `--context rancher-desktop`. `scripts/require-local-context.sh` additionally verifies that the API server is on loopback. A production or remote context is rejected even if passed explicitly.
+`make mvp-up` builds the versioned guest image in Lima, builds/deploys the control plane to Rancher Desktop, installs the node agent as a systemd service, and checks the Kubernetes workloads.
 
-To inspect the API locally:
+`make mvp-smoke` runs the raw-process and Pi suites sequentially. It boots real microVMs and proves:
+
+1. request one writes a unique marker to `/workspace`;
+2. request two uses a different attempt and reads that marker;
+3. a live request receives stdin;
+4. a long request reaches `cancelled`;
+5. native SSE replay contains the expected output;
+6. repeated pause/resume calls are safe; and
+7. no Firecracker process remains afterward;
+8. Pi request one stores native conversation state under `/workspace`;
+9. Pi request two uses a different microVM and receives the prior user and assistant history; and
+10. the provider rejects a forged resume that omits the prior assistant response.
+
+The API is available at `http://127.0.0.1:18080` after startup. Its implemented contract is [api/openapi/v1.yaml](api/openapi/v1.yaml).
+
+## Useful commands
 
 ```sh
-kubectl --context rancher-desktop -n ampule-system port-forward service/session-api 8080:8080
-curl http://127.0.0.1:8080/healthz
-curl http://127.0.0.1:8080/v1/harnesses
+make guest-build    # build the immutable v0.6.2 guest image in Lima
+make deploy         # deploy only the Kubernetes control plane
+make pi-lab-setup   # install the host-only TAP and pinned local model service
+make pi-lab-status  # inspect the host-only network and model services
+make node-deploy    # rebuild/install/restart the Lima node agent
+make node-status    # inspect the node-agent systemd unit
+make smoke          # verify Kubernetes workloads and ExecutionPool
+make raw-smoke      # run the raw-process Firecracker proof
+make pi-smoke       # run the two-microVM Pi continuation proof
+make mvp-smoke      # run both end-to-end suites sequentially
 ```
 
-## Next milestone
+Every Kubernetes command pins `--context rancher-desktop`. The safety script also requires its API server to be on loopback, so these local targets refuse an EKS or other remote context.
 
-M1 implements one honest path end-to-end:
+## Honest MVP limits
 
-```text
-create session
-→ submit a raw-process request
-→ lease the local Lima execution node
-→ boot one Firecracker microVM
-→ stream native output
-→ checkpoint /workspace and /session
-→ destroy the VM
-→ restore into a fresh VM
-```
+- raw-process and Pi harnesses only; Claude Code and Codex adapters come later;
+- one fixed ARM64 Lima execution node with one active attempt;
+- workspace durability is node-local, not uploaded to S3 and not crash-safe across node loss;
+- no layered checkpoints, periodic dirty-block sealing, or mid-request recovery yet;
+- Pi uses deterministic local model responses, not real provider credentials;
+- Pi continuation occurs at Request boundaries; mid-request Pi approvals and interactive input are not implemented yet;
+- the guest has no external egress, and credential brokerage is not implemented yet;
+- no auth or tenant isolation policy;
+- UTF-8 JSON/SSE streams only, not binary PTY/WebSocket traffic;
+- local PostgreSQL credentials and LoadBalancer exposure are development-only;
+- close/delete/retention APIs are not implemented in this slice.
+
+Design decisions are recorded under [docs/adr](docs/adr). The next engineering milestone is a content-addressed, asynchronously uploaded workspace checkpoint manifest so a session can cold-resume on another execution node.

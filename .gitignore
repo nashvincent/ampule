@@ -3,3 +3,5 @@
 /.env.local
 *.out
 .DS_Store
+__pycache__/
+/.local/

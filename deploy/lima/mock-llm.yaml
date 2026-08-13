@@ -1,0 +1,101 @@
+streaming:
+  chunkSize: 4096
+  chunkIntervalMs: 1
+
+# mock-llm always mounts its MCP OAuth metadata router. The pinned SDK permits
+# HTTP only for a localhost issuer; this metadata is unused and protects no
+# paths. HOST below remains 172.16.0.1, so the server itself is still reachable
+# only over Ampule's host-only TAP network.
+oauth:
+  protectedPaths: []
+  metadata:
+    issuerOverride: "http://localhost:18081/"
+
+# Rules are evaluated in order and the last match wins. Keep the failure rule
+# first so only the two exact, ordered Pi calls below can advance the scenario.
+rules:
+  - path: "^/v1/chat/completions$"
+    method: POST
+    match: "@"
+    response:
+      status: 409
+      content: |
+        {
+          "error": {
+            "message": "request did not match the Ampule Pi resume scenario",
+            "type": "ampule_mock_scenario_mismatch"
+          }
+        }
+
+  - path: "^/healthz$"
+    method: GET
+    response:
+      status: 200
+      content: |
+        {"status":"ok","model":"ampule-pi-mock"}
+
+  - path: "^/v1/models$"
+    method: GET
+    response:
+      status: 200
+      content: |
+        {
+          "object": "list",
+          "data": [
+            {"id":"ampule-pi-mock","object":"model","owned_by":"ampule"}
+          ]
+        }
+
+  - path: "^/v1/chat/completions$"
+    method: POST
+    sequence: 0
+    match: >-
+      body.model == 'ampule-pi-mock' &&
+      length(body.messages[?role == 'user']) == `1` &&
+      starts_with((body.messages[?role == 'user'] | [0].content[0].text), 'AMPULE_PI_')
+    response:
+      status: 200
+      content: |
+        {
+          "id": "ampule-pi-first-{{timestamp}}",
+          "object": "chat.completion",
+          "created": {{timestamp}},
+          "model": "ampule-pi-mock",
+          "choices": [{
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "PI_FIRST_ACK:{{jmes request body.messages[?role == 'user'] | [0].content[0].text}}"
+            },
+            "finish_reason": "stop"
+          }]
+        }
+
+  - path: "^/v1/chat/completions$"
+    method: POST
+    sequence: 1
+    match: >-
+      body.model == 'ampule-pi-mock' &&
+      length(body.messages[?role == 'user']) == `2` &&
+      body.messages[-1].role == 'user' &&
+      body.messages[-1].content[0].text == 'AMPULE_PI_RESUME' &&
+      length(body.messages[?role == 'assistant']) >= `1` &&
+      contains(to_string(body.messages[?role == 'assistant'].content), 'PI_FIRST_ACK:') &&
+      contains(to_string(body.messages[?role == 'assistant'].content), (body.messages[?role == 'user'] | [0].content[0].text))
+    response:
+      status: 200
+      content: |
+        {
+          "id": "ampule-pi-resume-{{timestamp}}",
+          "object": "chat.completion",
+          "created": {{timestamp}},
+          "model": "ampule-pi-mock",
+          "choices": [{
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "PI_RESUME_ACK:{{jmes request body.messages[?role == 'user'] | [0].content[0].text}}:users=2"
+            },
+            "finish_reason": "stop"
+          }]
+        }

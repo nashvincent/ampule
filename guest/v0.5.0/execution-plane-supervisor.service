@@ -1,0 +1,13 @@
+[Unit]
+Description=Ampule guest process supervisor
+After=workspace.mount
+Requires=workspace.mount
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/execution-plane-supervisor
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

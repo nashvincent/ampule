@@ -13,10 +13,10 @@
 - Execution nodes do not join Kubernetes. A node agent connects outward to the control plane.
 - One customer session occupies one Firecracker microVM at a time.
 - Harness output stays native; the platform does not translate Claude Code, Codex, Pi, or raw-process events.
-- `/workspace` and `/session` are the durable checkpointed disks. Memory/CPU snapshots are not required for the first resume implementation.
+- `/workspace` is the durable session disk. Adapter-owned harness state belongs under its reserved workspace directory; native JSON is retained separately. Memory/CPU snapshots are not required for cold resume.
 
 ## Development
 
-- Keep M0 dependency-free outside the Go standard library.
-- Run `make check`, then `make deploy`, then `make smoke`.
+- Read and follow the applicable `.pi/skills/verify-*` skill before claiming a subsystem is verified.
+- Run `make check`, then `make smoke`; use `make mvp-smoke` for any change that can affect the cross-boundary request lifecycle.
 - Do not hide incomplete durability or Firecracker behavior behind fake implementations.

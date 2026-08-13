@@ -1,0 +1,25 @@
+{
+  "image_version": "0.6.2",
+  "guest_protocol": "vsock-jsonl-demo-v1",
+  "supervisor_version": "prototype-v0.6.2",
+  "workspace": {
+    "mountpoint": "/workspace",
+    "filesystem_label": "exec-workspace"
+  },
+  "runtimes": {
+    "node": "22.23.2",
+    "pi": {
+      "package": "@earendil-works/pi-coding-agent",
+      "version": "0.84.1"
+    }
+  },
+  "native_events": [
+    "run.accepted",
+    "run.started",
+    "harness.native",
+    "harness.protocol_error",
+    "process.output",
+    "run.exited",
+    "run.rejected"
+  ]
+}

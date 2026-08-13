@@ -1,0 +1,11 @@
+[Unit]
+Description=Ampule durable workspace
+
+[Mount]
+What=/dev/disk/by-label/exec-workspace
+Where=/workspace
+Type=ext4
+Options=rw,noatime
+
+[Install]
+WantedBy=multi-user.target
