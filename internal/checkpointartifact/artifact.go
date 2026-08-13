@@ -12,6 +12,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ampule-project/ampule/internal/domain"
+	"github.com/ampule-project/ampule/internal/executionprofile"
 )
 
 const (
@@ -23,16 +26,20 @@ type Manager struct {
 	store    Store
 	cacheDir string
 	mu       sync.Mutex
+	profile  domain.ExecutionProfile
 }
 
-func NewManager(store Store, cacheDir string) (*Manager, error) {
+func NewManager(store Store, cacheDir string, profile domain.ExecutionProfile) (*Manager, error) {
 	if store == nil || !filepath.IsAbs(cacheDir) {
 		return nil, fmt.Errorf("checkpoint store and absolute cache directory are required")
 	}
 	if err := os.MkdirAll(filepath.Join(cacheDir, "tmp"), 0o750); err != nil {
 		return nil, err
 	}
-	return &Manager{store: store, cacheDir: cacheDir}, nil
+	if err := executionprofile.Validate(profile); err != nil {
+		return nil, fmt.Errorf("checkpoint execution profile: %w", err)
+	}
+	return &Manager{store: store, cacheDir: cacheDir, profile: profile}, nil
 }
 
 // CreateAndUpload seals a full ext4 disk. The gzip header is fixed so the same
@@ -107,6 +114,7 @@ func (m *Manager) CreateAndUpload(ctx context.Context, workspacePath string) (Re
 		Workspace: DiskDescriptor{
 			Digest: digestFromHash(uncompressedHash.Sum(nil)), SizeBytes: uncompressedSize, Format: "ext4",
 		},
+		ExecutionProfile: m.profile,
 	}
 	manifestBytes, manifestDigest, err := manifest.Marshal()
 	if err != nil {
@@ -156,6 +164,9 @@ func (m *Manager) Materialize(ctx context.Context, restore Restore, destination 
 	}
 	if err := manifest.Validate(); err != nil {
 		return err
+	}
+	if manifest.SchemaVersion != LegacySchemaVersion && !executionprofile.Equal(manifest.ExecutionProfile, m.profile) {
+		return fmt.Errorf("checkpoint execution profile %s@%s is not supported by this node", manifest.ExecutionProfile.ID, manifest.ExecutionProfile.Revision)
 	}
 	if manifest.Workspace.SizeBytes > maxWorkspaceBytes {
 		return fmt.Errorf("workspace checkpoint exceeds materialization limit")

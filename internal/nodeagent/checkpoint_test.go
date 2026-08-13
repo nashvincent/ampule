@@ -127,3 +127,24 @@ func TestTransientHeartbeatFailureDoesNotTriggerRegistration(t *testing.T) {
 		t.Fatalf("transient heartbeat failure caused %d registrations", registrationRequests)
 	}
 }
+
+func TestStaleHeartbeatFencesAgentWithoutRegistration(t *testing.T) {
+	var registrationRequests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/internal/v1/nodes/register" {
+			registrationRequests++
+		}
+		http.Error(w, "stale incarnation", http.StatusGone)
+	}))
+	defer server.Close()
+	agent := &Agent{
+		config: Config{NodeID: "node-a", Pool: "local", Architecture: "arm64"},
+		client: NewControlClient(server.URL), logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	if !agent.heartbeatOnce(context.Background()) {
+		t.Fatal("stale incarnation did not fence the agent")
+	}
+	if registrationRequests != 0 {
+		t.Fatalf("stale incarnation caused %d registrations", registrationRequests)
+	}
+}

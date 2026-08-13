@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/ampule-project/ampule/internal/checkpointartifact"
+	"github.com/ampule-project/ampule/internal/domain"
+	"github.com/ampule-project/ampule/internal/executionprofile"
 )
 
 type EventReporter func(context.Context, string, json.RawMessage) error
@@ -31,6 +33,7 @@ type StartPayload struct {
 	Harness          string                      `json:"harness"`
 	Input            json.RawMessage             `json:"input"`
 	ModelBinding     *ModelBinding               `json:"model_binding,omitempty"`
+	ExecutionProfile *domain.ExecutionProfile    `json:"execution_profile,omitempty"`
 	WorkspaceRestore *checkpointartifact.Restore `json:"workspace_restore,omitempty"`
 }
 
@@ -125,6 +128,11 @@ func (m *Manager) Close() {
 func (m *Manager) Start(ctx context.Context, payload StartPayload) error {
 	if payload.AttemptID == "" || payload.SessionID == "" || payload.RequestID == "" {
 		return fmt.Errorf("start payload is missing identity")
+	}
+	if payload.ExecutionProfile == nil || executionprofile.Validate(*payload.ExecutionProfile) != nil ||
+		!executionprofile.Equal(*payload.ExecutionProfile, m.config.ExecutionProfile) ||
+		!executionprofile.Supports(m.config.ExecutionProfile, payload.Harness) {
+		return fmt.Errorf("attempt execution profile is missing or incompatible with this node")
 	}
 
 	run := &microVMRun{

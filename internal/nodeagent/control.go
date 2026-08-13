@@ -14,9 +14,12 @@ import (
 )
 
 type ControlClient struct {
-	baseURL string
-	client  *http.Client
+	baseURL     string
+	incarnation string
+	client      *http.Client
 }
+
+const nodeIncarnationHeader = "X-Ampule-Node-Incarnation"
 
 type HTTPStatusError struct {
 	Method     string
@@ -39,22 +42,45 @@ type Command struct {
 	DeliveryCount int             `json:"delivery_count"`
 }
 
-func NewControlClient(baseURL string) *ControlClient {
+func NewControlClient(baseURL string, incarnation ...string) *ControlClient {
+	incarnationID := ""
+	if len(incarnation) > 0 {
+		incarnationID = incarnation[0]
+	}
 	return &ControlClient{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		client:  &http.Client{Timeout: 30 * time.Second},
+		baseURL:     strings.TrimRight(baseURL, "/"),
+		incarnation: incarnationID,
+		client:      &http.Client{Timeout: 30 * time.Second},
 	}
 }
 
 func (c *ControlClient) Register(ctx context.Context, config Config) error {
+	if c.incarnation == "" {
+		c.incarnation = config.NodeIncarnationID
+	}
+	if c.incarnation != config.NodeIncarnationID {
+		return fmt.Errorf("control client incarnation does not match node registration")
+	}
 	return c.doJSON(ctx, http.MethodPost, "/internal/v1/nodes/register", map[string]any{
-		"node_id": config.NodeID, "pool": config.Pool, "architecture": config.Architecture,
-		"capacity": map[string]any{"vcpus": 1, "memory_bytes": 256 << 20, "max_microvms": 1},
+		"node_id": config.NodeID, "incarnation_id": config.NodeIncarnationID,
+		"pool": config.Pool, "architecture": config.Architecture,
+		"capacity":          map[string]any{"vcpus": 1, "memory_bytes": 256 << 20, "max_microvms": 1},
+		"execution_profile": config.ExecutionProfile,
 	}, nil, http.StatusOK)
 }
 
 func (c *ControlClient) Heartbeat(ctx context.Context, nodeID string) error {
 	path := "/internal/v1/nodes/" + url.PathEscape(nodeID) + "/heartbeat"
+	return c.doJSON(ctx, http.MethodPost, path, nil, nil, http.StatusNoContent)
+}
+
+func (c *ControlClient) Drain(ctx context.Context, nodeID string) error {
+	path := "/internal/v1/nodes/" + url.PathEscape(nodeID) + "/drain"
+	return c.doJSON(ctx, http.MethodPost, path, nil, nil, http.StatusNoContent)
+}
+
+func (c *ControlClient) Offline(ctx context.Context, nodeID string) error {
+	path := "/internal/v1/nodes/" + url.PathEscape(nodeID) + "/offline"
 	return c.doJSON(ctx, http.MethodPost, path, nil, nil, http.StatusNoContent)
 }
 
@@ -105,6 +131,7 @@ func (c *ControlClient) doJSON(ctx context.Context, method, path string, request
 	if requestValue != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
+	request.Header.Set(nodeIncarnationHeader, c.incarnation)
 	response, err := c.client.Do(request)
 	if err != nil {
 		return err

@@ -14,7 +14,27 @@ import (
 
 	"github.com/ampule-project/ampule/db/migrations"
 	"github.com/ampule-project/ampule/internal/domain"
+	"github.com/ampule-project/ampule/internal/executionprofile"
 )
+
+func integrationProfile(t *testing.T, architecture string) domain.ExecutionProfile {
+	t.Helper()
+	profile, err := executionprofile.Seal(domain.ExecutionProfile{
+		ID: "integration-" + architecture, Architecture: architecture,
+		GuestKernelDigest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		GuestImageVersion: "test", GuestImageDigest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		SupervisorVersion: "test", GuestProtocolVersion: "vsock-jsonl-demo-v1", WorkspaceFormat: "ext4-v1",
+		HarnessVersions: map[string]string{"raw-process": "builtin-v1", "pi": "test", "claude-code": "test"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return profile
+}
+
+func integrationRegistration(t *testing.T, id string) NodeRegistration {
+	return NodeRegistration{ID: id, IncarnationID: "ninc_" + id, Pool: "local", Architecture: "arm64", Capacity: []byte(`{"max_microvms":1}`), ExecutionProfile: integrationProfile(t, "arm64")}
+}
 
 const integrationDatabaseEnv = "AMPULE_TEST_DATABASE_URL"
 
@@ -45,6 +65,9 @@ func TestPortableCheckpointMigrationRetiresAmbiguousLegacyRowsPostgres(t *testin
 		}
 	}
 	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO execution_nodes(id, pool, architecture, state, capacity, last_heartbeat_at)
+		VALUES ('node_legacy_ready', 'local', 'arm64', 'ready', '{"max_microvms":1}', now()),
+		       ('node_legacy_busy', 'local', 'arm64', 'ready', '{"max_microvms":1}', now());
 		INSERT INTO agent_sessions(id, create_token, harness, state)
 		VALUES ('ses_legacy_a', 'legacy-a', 'raw-process', 'active'),
 		       ('ses_legacy_b', 'legacy-b', 'raw-process', 'active'),
@@ -53,7 +76,10 @@ func TestPortableCheckpointMigrationRetiresAmbiguousLegacyRowsPostgres(t *testin
 			id, session_id, generation, state, supervisor_version, guest_protocol_version
 		) VALUES
 			('att_legacy_a', 'ses_legacy_a', 1, 'stopped', 'legacy', 'legacy'),
-			('att_legacy_b', 'ses_legacy_b', 1, 'stopped', 'legacy', 'legacy');
+			('att_legacy_b', 'ses_legacy_b', 1, 'running', 'legacy', 'legacy');
+		INSERT INTO requests(id, session_id, client_token, state, native_input, attempt_id)
+		VALUES ('req_legacy_busy', 'ses_legacy_b', 'legacy-busy-request', 'running', '{}', 'att_legacy_b');
+		UPDATE agent_sessions SET active_attempt_id = 'att_legacy_b' WHERE id = 'ses_legacy_b';
 		INSERT INTO checkpoints(
 			id, session_id, attempt_id, generation, state,
 			workspace_manifest_key, session_manifest_key, created_at
@@ -61,6 +87,8 @@ func TestPortableCheckpointMigrationRetiresAmbiguousLegacyRowsPostgres(t *testin
 			('chk_legacy_old_duplicate', 'ses_legacy_b', 'att_legacy_a', 2, 'committed', 'old-a', 'old-a', now() - interval '2 minutes'),
 			('chk_legacy_retained', 'ses_legacy_a', 'att_legacy_a', 1, 'committed', 'new-a', 'new-a', now() - interval '1 minute'),
 			('chk_legacy_mismatch', 'ses_legacy_a', 'att_legacy_b', 2, 'uploading', 'old-b', 'old-b', now());
+		UPDATE execution_nodes SET state = 'busy', active_attempt_id = 'att_legacy_b'
+		WHERE id = 'node_legacy_busy';
 		UPDATE agent_sessions SET latest_checkpoint_id = CASE id
 			WHEN 'ses_legacy_a' THEN 'chk_legacy_retained'
 			WHEN 'ses_legacy_b' THEN 'chk_legacy_old_duplicate'
@@ -71,7 +99,7 @@ func TestPortableCheckpointMigrationRetiresAmbiguousLegacyRowsPostgres(t *testin
 	if err := store.Migrate(ctx); err != nil {
 		t.Fatalf("migrate ambiguous legacy checkpoints: %v", err)
 	}
-	var retained, mismatched, duplicates, advertised int
+	var retained, mismatched, duplicates, advertised, schedulableLegacy, activeLegacy int
 	if err := store.db.QueryRowContext(ctx, `SELECT count(*) FROM checkpoints`).Scan(&retained); err != nil {
 		t.Fatal(err)
 	}
@@ -91,8 +119,14 @@ func TestPortableCheckpointMigrationRetiresAmbiguousLegacyRowsPostgres(t *testin
 	`).Scan(&advertised); err != nil {
 		t.Fatal(err)
 	}
-	if retained != 2 || mismatched != 0 || duplicates != 0 || advertised != 0 {
-		t.Fatalf("legacy migration retained=%d mismatched=%d duplicates=%d advertised=%d", retained, mismatched, duplicates, advertised)
+	if err := store.db.QueryRowContext(ctx, `SELECT count(*) FROM execution_nodes WHERE id = 'node_legacy_ready' AND state <> 'offline'`).Scan(&schedulableLegacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT count(*) FROM execution_nodes WHERE id = 'node_legacy_busy' AND state = 'busy' AND active_attempt_id = 'att_legacy_b'`).Scan(&activeLegacy); err != nil {
+		t.Fatal(err)
+	}
+	if retained != 2 || mismatched != 0 || duplicates != 0 || advertised != 0 || schedulableLegacy != 0 || activeLegacy != 1 {
+		t.Fatalf("legacy migration retained=%d mismatched=%d duplicates=%d advertised=%d schedulable_nodes=%d active_nodes=%d", retained, mismatched, duplicates, advertised, schedulableLegacy, activeLegacy)
 	}
 }
 
@@ -167,9 +201,7 @@ func TestScheduleOneSkipsAndReportsLegacyNullBindingPostgres(t *testing.T) {
 	if _, err := store.CreateRequest(ctx, "req_raw", raw.ID, "raw-request-token", []byte(`{"argv":["true"]}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RegisterNode(ctx, NodeRegistration{
-		ID: "node_test", Pool: "local", Architecture: "arm64", Capacity: []byte(`{"max_microvms":1}`),
-	}); err != nil {
+	if err := store.RegisterNode(ctx, integrationRegistration(t, "node_test")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -188,6 +220,167 @@ func TestScheduleOneSkipsAndReportsLegacyNullBindingPostgres(t *testing.T) {
 	}
 }
 
+func TestCompatibleMultiNodePlacementAndIncarnationDrainFencesPostgres(t *testing.T) {
+	store := openIntegrationStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	session, err := store.CreateSession(ctx, "ses_multi_node", "multi-node-session", "raw-process", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := integrationProfile(t, "arm64")
+	profileJSON, _ := json.Marshal(profile)
+	if _, err := store.db.ExecContext(ctx, `UPDATE agent_sessions SET execution_profile = $2 WHERE id = $1`, session.ID, profileJSON); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateRequest(ctx, "req_multi_node", session.ID, "multi-node-request", []byte(`{"argv":["true"]}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	wrongPool := integrationRegistration(t, "node_wrong_pool")
+	wrongPool.Pool = "other"
+	if err := store.RegisterNode(ctx, wrongPool); err != nil {
+		t.Fatal(err)
+	}
+	wrongProfile := integrationRegistration(t, "node_wrong_profile")
+	wrongProfile.ExecutionProfile.HarnessVersions["raw-process"] = "builtin-v2"
+	wrongProfile.ExecutionProfile, err = executionprofile.Seal(wrongProfile.ExecutionProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RegisterNode(ctx, wrongProfile); err != nil {
+		t.Fatal(err)
+	}
+	draining := integrationRegistration(t, "node_draining")
+	if err := store.RegisterNode(ctx, draining); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DrainNode(ctx, draining.ID, draining.IncarnationID); err != nil {
+		t.Fatal(err)
+	}
+	good := integrationRegistration(t, "node_good")
+	if err := store.RegisterNode(ctx, good); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.ScheduleOne(ctx); err != nil {
+		t.Fatal(err)
+	}
+	attemptID := attemptForRequest(t, ctx, store, "req_multi_node")
+	var nodeID, incarnationID string
+	var attemptProfile []byte
+	if err := store.db.QueryRowContext(ctx, `SELECT node_id, node_incarnation_id, execution_profile FROM execution_attempts WHERE id = $1`, attemptID).Scan(&nodeID, &incarnationID, &attemptProfile); err != nil {
+		t.Fatal(err)
+	}
+	if nodeID != good.ID || incarnationID != good.IncarnationID || !sameJSON(attemptProfile, profileJSON) {
+		t.Fatalf("placement node=%s incarnation=%s profile=%s", nodeID, incarnationID, attemptProfile)
+	}
+	if err := store.HeartbeatNode(ctx, good.ID, "ninc_stale"); !errors.Is(err, ErrStaleIncarnation) {
+		t.Fatalf("stale heartbeat error=%v", err)
+	}
+	replacement := good
+	replacement.IncarnationID = "ninc_replacement"
+	if err := store.RegisterNode(ctx, replacement); !errors.Is(err, ErrConflict) {
+		t.Fatalf("live-incarnation replacement error=%v", err)
+	}
+
+	if _, err := store.AppendNativeEvent(ctx, good.ID, good.IncarnationID, attemptID, []byte(`{"sequence":1,"event":"run.started"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DrainNode(ctx, good.ID, good.IncarnationID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE execution_nodes SET last_heartbeat_at = now() - interval '2 minutes' WHERE id = $1`, good.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReconcileOneStaleNode(ctx, time.Now().Add(-time.Minute)); err != nil {
+		t.Fatalf("stale draining node was not reconciled: %v", err)
+	}
+	var state string
+	var active sql.NullString
+	if err := store.db.QueryRowContext(ctx, `SELECT state, active_attempt_id FROM execution_nodes WHERE id = $1`, good.ID).Scan(&state, &active); err != nil {
+		t.Fatal(err)
+	}
+	if state != "offline" || active.Valid {
+		t.Fatalf("stale draining node state=%s active=%v", state, active)
+	}
+	if err := store.RegisterNode(ctx, replacement); err != nil {
+		t.Fatalf("new incarnation could not replace offline node: %v", err)
+	}
+	if err := store.HeartbeatNode(ctx, good.ID, good.IncarnationID); !errors.Is(err, ErrStaleIncarnation) {
+		t.Fatalf("old incarnation regained authority: %v", err)
+	}
+	idleReplacement := replacement
+	idleReplacement.IncarnationID = "ninc_idle_replacement"
+	if err := store.RegisterNode(ctx, idleReplacement); err != nil {
+		t.Fatalf("idle incarnation could not be replaced immediately: %v", err)
+	}
+	if err := store.HeartbeatNode(ctx, good.ID, replacement.IncarnationID); !errors.Is(err, ErrStaleIncarnation) {
+		t.Fatalf("replaced idle incarnation retained authority: %v", err)
+	}
+}
+
+func TestScheduleOneSkipsUnschedulableHeadRequestPostgres(t *testing.T) {
+	store := openIntegrationStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	profileA := integrationProfile(t, "arm64")
+	profileA.ID = "profile-a"
+	profileA.HarnessVersions["raw-process"] = "profile-a-only"
+	var err error
+	profileA, err = executionprofile.Seal(profileA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profileB := integrationProfile(t, "arm64")
+	profileAJSON, _ := json.Marshal(profileA)
+	profileBJSON, _ := json.Marshal(profileB)
+
+	oldSession, err := store.CreateSession(ctx, "ses_head_blocked", "head-blocked-session", "raw-process", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readySession, err := store.CreateSession(ctx, "ses_head_ready", "head-ready-session", "raw-process", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		UPDATE agent_sessions SET execution_profile = CASE id WHEN $1 THEN $3::jsonb ELSE $4::jsonb END
+		WHERE id IN ($1, $2)`, oldSession.ID, readySession.ID, profileAJSON, profileBJSON); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateRequest(ctx, "req_head_blocked", oldSession.ID, "head-blocked-request", []byte(`{"argv":["true"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateRequest(ctx, "req_head_ready", readySession.ID, "head-ready-request", []byte(`{"argv":["true"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE requests SET created_at = now() - interval '1 minute' WHERE id = 'req_head_blocked'`); err != nil {
+		t.Fatal(err)
+	}
+
+	node := integrationRegistration(t, "node_head_ready")
+	if err := store.RegisterNode(ctx, node); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ScheduleOne(ctx); err != nil {
+		t.Fatal(err)
+	}
+	blockedRequest, err := store.GetRequest(ctx, oldSession.ID, "req_head_blocked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readyRequest, err := store.GetRequest(ctx, readySession.ID, "req_head_ready")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blockedRequest.AttemptID != "" || readyRequest.AttemptID == "" {
+		t.Fatalf("blocked attempt=%q ready attempt=%q", blockedRequest.AttemptID, readyRequest.AttemptID)
+	}
+}
+
 func TestPortableCheckpointLifecycleAndColdRestorePostgres(t *testing.T) {
 	store := openIntegrationStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -200,9 +393,7 @@ func TestPortableCheckpointLifecycleAndColdRestorePostgres(t *testing.T) {
 	if _, err := store.CreateRequest(ctx, "req_checkpoint_1", session.ID, "checkpoint-request-1", []byte(`{"argv":["true"]}`)); err != nil {
 		t.Fatal(err)
 	}
-	registration := NodeRegistration{
-		ID: "node_checkpoint", Pool: "local", Architecture: "arm64", Capacity: []byte(`{"max_microvms":1}`),
-	}
+	registration := integrationRegistration(t, "node_checkpoint")
 	if err := store.RegisterNode(ctx, registration); err != nil {
 		t.Fatal(err)
 	}
@@ -210,11 +401,11 @@ func TestPortableCheckpointLifecycleAndColdRestorePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	attemptOne := attemptForRequest(t, ctx, store, "req_checkpoint_1")
-	if _, err := store.AppendNativeEvent(ctx, registration.ID, attemptOne, []byte(`{"sequence":1,"event":"run.started"}`)); err != nil {
+	if _, err := store.AppendNativeEvent(ctx, registration.ID, registration.IncarnationID, attemptOne, []byte(`{"sequence":1,"event":"run.started"}`)); err != nil {
 		t.Fatal(err)
 	}
 	terminal := []byte(`{"sequence":2,"event":"run.exited","exit_code":0}`)
-	terminalSequence, err := store.AppendNativeEvent(ctx, registration.ID, attemptOne, terminal)
+	terminalSequence, err := store.AppendNativeEvent(ctx, registration.ID, registration.IncarnationID, attemptOne, terminal)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,10 +448,10 @@ func TestPortableCheckpointLifecycleAndColdRestorePostgres(t *testing.T) {
 	if checkpointCommands != 1 {
 		t.Fatalf("checkpoint commands = %d, want 1", checkpointCommands)
 	}
-	if duplicateSequence, err := store.AppendNativeEvent(ctx, registration.ID, attemptOne, terminal); err != nil || duplicateSequence != terminalSequence {
+	if duplicateSequence, err := store.AppendNativeEvent(ctx, registration.ID, registration.IncarnationID, attemptOne, terminal); err != nil || duplicateSequence != terminalSequence {
 		t.Fatalf("idempotent terminal replay = sequence %d, error %v", duplicateSequence, err)
 	}
-	if _, err := store.AppendNativeEvent(ctx, registration.ID, attemptOne, []byte(`{"sequence":2,"event":"run.exited","exit_code":7}`)); !errors.Is(err, ErrConflict) {
+	if _, err := store.AppendNativeEvent(ctx, registration.ID, registration.IncarnationID, attemptOne, []byte(`{"sequence":2,"event":"run.exited","exit_code":7}`)); !errors.Is(err, ErrConflict) {
 		t.Fatalf("different terminal replay error = %v, want ErrConflict", err)
 	}
 	if err := store.QueueControl(ctx, session.ID, "req_checkpoint_1", "late-control", "attempt.stop", []byte(`{}`)); !errors.Is(err, ErrConflict) {
@@ -274,22 +465,22 @@ func TestPortableCheckpointLifecycleAndColdRestorePostgres(t *testing.T) {
 		WorkspaceObjectDigest:    "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 		WorkspaceObjectSizeBytes: 123,
 	}
-	if err := store.CommitCheckpoint(ctx, registration.ID, attemptOne, checkpointID, CheckpointCommit{
+	if err := store.CommitCheckpoint(ctx, registration.ID, registration.IncarnationID, attemptOne, checkpointID, CheckpointCommit{
 		Generation: 2, WorkspaceManifestDigest: commit.WorkspaceManifestDigest,
 		WorkspaceManifestKey:  commit.WorkspaceManifestKey,
 		WorkspaceObjectDigest: commit.WorkspaceObjectDigest, WorkspaceObjectSizeBytes: commit.WorkspaceObjectSizeBytes,
 	}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("wrong generation commit error = %v, want ErrConflict", err)
 	}
-	if err := store.CommitCheckpoint(ctx, registration.ID, attemptOne, checkpointID, commit); err != nil {
+	if err := store.CommitCheckpoint(ctx, registration.ID, registration.IncarnationID, attemptOne, checkpointID, commit); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.CommitCheckpoint(ctx, registration.ID, attemptOne, checkpointID, commit); err != nil {
+	if err := store.CommitCheckpoint(ctx, registration.ID, registration.IncarnationID, attemptOne, checkpointID, commit); err != nil {
 		t.Fatalf("exact commit replay: %v", err)
 	}
 	differentCommit := commit
 	differentCommit.WorkspaceObjectDigest = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-	if err := store.CommitCheckpoint(ctx, registration.ID, attemptOne, checkpointID, differentCommit); !errors.Is(err, ErrConflict) {
+	if err := store.CommitCheckpoint(ctx, registration.ID, registration.IncarnationID, attemptOne, checkpointID, differentCommit); !errors.Is(err, ErrConflict) {
 		t.Fatalf("different commit replay error = %v, want ErrConflict", err)
 	}
 	request, err = store.GetRequest(ctx, session.ID, "req_checkpoint_1")
@@ -348,10 +539,10 @@ func TestPortableCheckpointLifecycleAndColdRestorePostgres(t *testing.T) {
 		t.Fatalf("cold restore attempt=%s payload=%#v", restoredCheckpoint.String, start.WorkspaceRestore)
 	}
 
-	if _, err := store.AppendNativeEvent(ctx, registration.ID, attemptTwo, []byte(`{"sequence":1,"event":"run.started"}`)); err != nil {
+	if _, err := store.AppendNativeEvent(ctx, registration.ID, registration.IncarnationID, attemptTwo, []byte(`{"sequence":1,"event":"run.started"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.AppendNativeEvent(ctx, registration.ID, attemptTwo, []byte(`{"sequence":2,"event":"run.exited","exit_code":0}`)); err != nil {
+	if _, err := store.AppendNativeEvent(ctx, registration.ID, registration.IncarnationID, attemptTwo, []byte(`{"sequence":2,"event":"run.exited","exit_code":0}`)); err != nil {
 		t.Fatal(err)
 	}
 	var failedCheckpointID string
@@ -376,13 +567,13 @@ func TestPortableCheckpointLifecycleAndColdRestorePostgres(t *testing.T) {
 	// An older node that does not understand checkpoint.create reports a
 	// generic failed command ACK. That ACK must atomically release the durable
 	// checkpoint fence instead of stranding the session in checkpointing.
-	if err := store.AckCommand(ctx, registration.ID, failedCommandID, "unsupported command"); err != nil {
+	if err := store.AckCommand(ctx, registration.ID, registration.IncarnationID, failedCommandID, "unsupported command"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.AckCommand(ctx, registration.ID, failedCommandID, "unsupported command"); err != nil {
+	if err := store.AckCommand(ctx, registration.ID, registration.IncarnationID, failedCommandID, "unsupported command"); err != nil {
 		t.Fatalf("exact failed command replay: %v", err)
 	}
-	if err := store.FailCheckpoint(ctx, registration.ID, attemptTwo, failedCheckpointID, CheckpointFailure{Generation: 2, FailureCode: "different"}); !errors.Is(err, ErrConflict) {
+	if err := store.FailCheckpoint(ctx, registration.ID, registration.IncarnationID, attemptTwo, failedCheckpointID, CheckpointFailure{Generation: 2, FailureCode: "different"}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("different failure replay error = %v, want ErrConflict", err)
 	}
 	session, err = store.GetSession(ctx, session.ID)
@@ -404,7 +595,7 @@ func TestPortableCheckpointLifecycleAndColdRestorePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	attemptThree := attemptForRequest(t, ctx, store, "req_checkpoint_3")
-	if _, err := store.AppendNativeEvent(ctx, registration.ID, attemptThree, []byte(`{"sequence":1,"event":"run.started"}`)); err != nil {
+	if _, err := store.AppendNativeEvent(ctx, registration.ID, registration.IncarnationID, attemptThree, []byte(`{"sequence":1,"event":"run.started"}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.RegisterNode(ctx, registration); err != nil {
@@ -414,8 +605,27 @@ func TestPortableCheckpointLifecycleAndColdRestorePostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if request.State != domain.RequestRunning {
+		t.Fatalf("same-incarnation registration changed live request to %s", request.State)
+	}
+	restartedRegistration := registration
+	restartedRegistration.IncarnationID = "ninc_node_checkpoint_restarted"
+	if err := store.RegisterNode(ctx, restartedRegistration); !errors.Is(err, ErrConflict) {
+		t.Fatalf("fresh live incarnation was replaced: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE execution_nodes SET last_heartbeat_at = now() - interval '1 minute' WHERE id = $1`, registration.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RegisterNode(ctx, restartedRegistration); err != nil {
+		t.Fatal(err)
+	}
+	registration = restartedRegistration
+	request, err = store.GetRequest(ctx, session.ID, "req_checkpoint_3")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if request.State != domain.RequestFailed {
-		t.Fatalf("running request survived node-agent restart: %s", request.State)
+		t.Fatalf("running request survived a fenced stale-incarnation replacement: %s", request.State)
 	}
 	var restartedAttemptState string
 	if err := store.db.QueryRowContext(ctx, `SELECT state FROM execution_attempts WHERE id = $1`, attemptThree).Scan(&restartedAttemptState); err != nil {
@@ -429,7 +639,7 @@ func TestPortableCheckpointLifecycleAndColdRestorePostgres(t *testing.T) {
 		UPDATE execution_nodes SET state = 'offline', active_attempt_id = NULL WHERE id = $1`, registration.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.HeartbeatNode(ctx, registration.ID); !errors.Is(err, ErrConflict) {
+	if err := store.HeartbeatNode(ctx, registration.ID, registration.IncarnationID); !errors.Is(err, ErrConflict) {
 		t.Fatalf("offline heartbeat error = %v, want ErrConflict", err)
 	}
 	if err := store.RegisterNode(ctx, registration); err != nil {

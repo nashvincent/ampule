@@ -9,7 +9,8 @@ description: Verify Ampule's fenced, content-addressed workspace checkpoint uplo
 
 Use this skill for changes under `internal/checkpointartifact`, checkpoint
 state transitions in `internal/store/postgres`, checkpoint commands in
-`internal/nodeagent`, migration `0006`, the local checkpoint store, or
+`internal/nodeagent`, migrations `0006` and `0008`, execution-profile
+propagation, the local checkpoint store, or
 `scripts/verify-portable-checkpoints.sh`.
 
 ## Durability boundary
@@ -23,6 +24,13 @@ uploaded and atomically committed. Only that commit may advance
 Object-store credentials are execution-node authority. They must never enter
 the guest, a VSOCK command, `/workspace`, native JSONL, API replay, the
 node-agent environment, or logs.
+
+Every new checkpoint uses manifest schema version 2 and carries the complete
+sealed execution profile pinned to the session and attempt. Restore requires
+exact equality with the receiving node's local profile. Schema version 1 has no
+profile and is accepted only as a controlled upgrade path for existing
+pre-release artifacts; a successful continuation must produce version 2.
+The profile includes both the guest-kernel and guest-image content digests.
 
 ## Validation loop
 
@@ -46,6 +54,9 @@ The real Firecracker proof must:
 - query trusted local PostgreSQL for Request 1's exact checkpoint, generation,
   manifest key/digest, object digest/size, and lifecycle records, and prove the
   Request completed only after that checkpoint committed;
+- prove the session, attempt, registered node, and version-2 manifest carry the
+  same valid execution-profile revision, and the attempt names the current
+  node process incarnation;
 - validate content-addressed key relationships and the local manifest, blob,
   and mutable ext4 digests before moving only that exact mutable disk aside and
   corrupting only that exact cache blob;
@@ -61,6 +72,22 @@ The real Firecracker proof must:
 
 Do not accept a same-node continuation with its old mutable disk still present
 as proof of portability.
+
+For execution-profile, placement, fencing, or cross-node restore changes, add
+the stronger two-host proof:
+
+- node A commits Request 1 and its version-2 checkpoint;
+- drain node A and make it unavailable before Request 2 is scheduled;
+- start node B with the same sealed profile but without A's mutable workspace
+  or checkpoint cache;
+- prove Request 2 has distinct node, incarnation, and attempt IDs, names
+  Request 1's checkpoint as `restored_checkpoint_id`, downloads it from the
+  shared object store, and reads the marker; and
+- prove Request 2 advances to a newer committed checkpoint and neither host
+  leaves a Firecracker process behind.
+
+A different node ID without removal of node-local session/cache state is not a
+cross-node durability proof.
 
 The runtime smoke deliberately exercises successful object upload and cold
 restore without destructively stopping the shared local object store. The
@@ -82,6 +109,9 @@ credentials.
 - [ ] Helm lint/render pass.
 - [ ] Request completion is gated on checkpoint commit.
 - [ ] Exact local state removal still cold-restores the next attempt.
+- [ ] Version-2 manifest profile exactly matches session, attempt, and node.
+- [ ] Attempt ownership is fenced to the current node process incarnation.
+- [ ] When applicable, an independent node restores without node A's local state.
 - [ ] Corrupt cache data is never trusted.
 - [ ] Storage credential absence is proven.
 - [ ] No Firecracker process remains.

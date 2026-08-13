@@ -6,8 +6,9 @@ HELM ?= /Applications/Rancher Desktop.app/Contents/Resources/resources/darwin/bi
 NAMESPACE ?= ampule-system
 IMAGE_TAG ?= dev
 LIMA_INSTANCE ?= firecracker-lab
+SECOND_LIMA_INSTANCE ?= firecracker-lab-b
 
-.PHONY: fmt fmt-check test vet guest-test mock-test shell-check helm-check check build images require-local-context deploy smoke undeploy gateway-up gateway-down guest-build pi-lab-setup pi-lab-status claude-lab-setup claude-lab-status model-relay-build model-relay-lab-setup model-relay-lab-status node-build node-deploy node-status mvp-up raw-smoke pi-smoke claude-code-smoke model-relay-smoke checkpoint-smoke mvp-smoke
+.PHONY: fmt fmt-check test vet guest-test mock-test shell-check helm-check check build images require-local-context deploy smoke undeploy gateway-up gateway-down guest-build pi-lab-setup pi-lab-status claude-lab-setup claude-lab-status model-relay-build model-relay-lab-setup model-relay-lab-status node-build node-deploy node-status two-node-lab-setup mvp-up raw-smoke pi-smoke claude-code-smoke model-relay-smoke checkpoint-smoke two-node-smoke mvp-smoke
 
 fmt:
 	gofmt -w $$(find cmd internal pkg -name '*.go' -type f)
@@ -31,7 +32,8 @@ mock-test:
 shell-check:
 	sh -n scripts/require-local-context.sh scripts/start-local-gateway.sh scripts/stop-local-gateway.sh
 	sh -n scripts/setup-lima-pi.sh scripts/setup-lima-claude.sh scripts/setup-lima-model-relay.sh
-	sh -n scripts/verify-local-mvp.sh scripts/verify-pi-harness.sh scripts/verify-claude-code-harness.sh scripts/verify-model-relay.sh scripts/verify-portable-checkpoints.sh
+	sh -n scripts/setup-second-lima-node.sh
+	sh -n scripts/verify-local-mvp.sh scripts/verify-pi-harness.sh scripts/verify-claude-code-harness.sh scripts/verify-model-relay.sh scripts/verify-portable-checkpoints.sh scripts/verify-two-node-restore.sh
 	sh -n deploy/lima/setup-host-only-network.sh deploy/lima/install-mock-llm.sh
 	bash -n scripts/build-guest-image.sh
 
@@ -97,6 +99,9 @@ require-local-context:
 deploy: require-local-context images
 	"$(HELM)" --kube-context "$(KUBE_CONTEXT)" upgrade --install ampule ./deploy/helm/ampule \
 		--namespace "$(NAMESPACE)" --create-namespace --set image.tag="$(IMAGE_TAG)" --wait --timeout 3m
+	$(KUBECTL) --context "$(KUBE_CONTEXT)" -n "$(NAMESPACE)" rollout restart deployment/session-api deployment/execution-pool-operator
+	$(KUBECTL) --context "$(KUBE_CONTEXT)" -n "$(NAMESPACE)" rollout status deployment/session-api --timeout=90s
+	$(KUBECTL) --context "$(KUBE_CONTEXT)" -n "$(NAMESPACE)" rollout status deployment/execution-pool-operator --timeout=90s
 	$(KUBECTL) --context "$(KUBE_CONTEXT)" apply -f config/samples/executionpool-local.yaml
 
 smoke: require-local-context
@@ -118,14 +123,20 @@ node-deploy: node-build model-relay-build
 	limactl start "$(LIMA_INSTANCE)"
 	limactl copy bin/node-agent-linux-arm64 "$(LIMA_INSTANCE):/tmp/ampule-node-agent"
 	limactl copy deploy/lima/ampule-node-agent.service "$(LIMA_INSTANCE):/tmp/ampule-node-agent.service"
+	limactl copy guest/v0.7.2/image-manifest.json "$(LIMA_INSTANCE):/tmp/ampule-guest-image-manifest.json"
 	limactl shell "$(LIMA_INSTANCE)" -- sudo install -m 0755 /tmp/ampule-node-agent /usr/local/bin/ampule-node-agent
 	limactl shell "$(LIMA_INSTANCE)" -- sudo install -m 0644 /tmp/ampule-node-agent.service /etc/systemd/system/ampule-node-agent.service
+	limactl shell "$(LIMA_INSTANCE)" -- sudo install -d -m 0755 /home/nashvincent.guest/microvm-lab/images
+	limactl shell "$(LIMA_INSTANCE)" -- sudo install -m 0644 /tmp/ampule-guest-image-manifest.json /home/nashvincent.guest/microvm-lab/images/execution-plane-ubuntu-v0.7.2.ext4.manifest.json
 	limactl shell "$(LIMA_INSTANCE)" -- sudo systemctl daemon-reload
 	limactl shell "$(LIMA_INSTANCE)" -- sudo systemctl enable ampule-node-agent.service
 	limactl shell "$(LIMA_INSTANCE)" -- sudo systemctl restart ampule-node-agent.service
 
 node-status:
 	limactl shell "$(LIMA_INSTANCE)" -- systemctl --no-pager --full status ampule-node-agent.service
+
+two-node-lab-setup: node-build
+	LIMA_INSTANCE="$(LIMA_INSTANCE)" SECOND_LIMA_INSTANCE="$(SECOND_LIMA_INSTANCE)" ./scripts/setup-second-lima-node.sh
 
 mvp-up:
 	$(MAKE) guest-build
@@ -147,6 +158,9 @@ model-relay-smoke: require-local-context
 
 checkpoint-smoke: require-local-context
 	./scripts/verify-portable-checkpoints.sh "$(KUBE_CONTEXT)" "$(NAMESPACE)" "$(KUBECTL)"
+
+two-node-smoke: require-local-context
+	LIMA_INSTANCE="$(LIMA_INSTANCE)" SECOND_LIMA_INSTANCE="$(SECOND_LIMA_INSTANCE)" ./scripts/verify-two-node-restore.sh "$(KUBE_CONTEXT)" "$(NAMESPACE)" "$(KUBECTL)"
 
 mvp-smoke: require-local-context
 	./scripts/verify-model-relay.sh

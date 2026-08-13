@@ -7,18 +7,24 @@ import (
 	"fmt"
 	"path"
 	"strings"
+
+	"github.com/ampule-project/ampule/internal/domain"
+	"github.com/ampule-project/ampule/internal/executionprofile"
 )
 
 const (
-	SchemaVersion = 1
-	MediaType     = "application/vnd.ampule.workspace-checkpoint.v1+json"
+	SchemaVersion       = 2
+	LegacySchemaVersion = 1
+	MediaType           = "application/vnd.ampule.workspace-checkpoint.v2+json"
+	LegacyMediaType     = "application/vnd.ampule.workspace-checkpoint.v1+json"
 )
 
 type Manifest struct {
-	SchemaVersion int            `json:"schema_version"`
-	MediaType     string         `json:"media_type"`
-	Blob          BlobDescriptor `json:"blob"`
-	Workspace     DiskDescriptor `json:"workspace"`
+	SchemaVersion    int                     `json:"schema_version"`
+	MediaType        string                  `json:"media_type"`
+	Blob             BlobDescriptor          `json:"blob"`
+	Workspace        DiskDescriptor          `json:"workspace"`
+	ExecutionProfile domain.ExecutionProfile `json:"execution_profile"`
 }
 
 type BlobDescriptor struct {
@@ -48,7 +54,8 @@ type Result struct {
 }
 
 func (m Manifest) Validate() error {
-	if m.SchemaVersion != SchemaVersion || m.MediaType != MediaType {
+	legacy := m.SchemaVersion == LegacySchemaVersion && m.MediaType == LegacyMediaType
+	if !legacy && (m.SchemaVersion != SchemaVersion || m.MediaType != MediaType) {
 		return fmt.Errorf("unsupported workspace checkpoint manifest")
 	}
 	if !validDigest(m.Blob.Digest) || m.Blob.SizeBytes <= 0 || m.Blob.Compression != "gzip" {
@@ -59,6 +66,11 @@ func (m Manifest) Validate() error {
 	}
 	if !validDigest(m.Workspace.Digest) || m.Workspace.SizeBytes <= 0 || m.Workspace.Format != "ext4" {
 		return fmt.Errorf("invalid workspace checkpoint disk descriptor")
+	}
+	if !legacy {
+		if err := executionprofile.Validate(m.ExecutionProfile); err != nil {
+			return fmt.Errorf("invalid checkpoint execution profile: %w", err)
+		}
 	}
 	return nil
 }

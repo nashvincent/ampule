@@ -1,7 +1,9 @@
 {
   "image_version": "0.7.2",
+  "architecture": "arm64",
   "guest_protocol": "vsock-jsonl-demo-v1",
   "supervisor_version": "prototype-v0.7.2",
+  "workspace_format": "ext4-v1",
   "root_filesystem_size_bytes": 2147483648,
   "execution_user": {
     "name": "ampule",

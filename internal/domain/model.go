@@ -49,7 +49,9 @@ const (
 type AgentSession struct {
 	ID                 string            `json:"id"`
 	Harness            string            `json:"harness"`
+	ExecutionPool      string            `json:"execution_pool"`
 	ModelBinding       *ModelBinding     `json:"model_binding,omitempty"`
+	ExecutionProfile   *ExecutionProfile `json:"execution_profile,omitempty"`
 	State              SessionState      `json:"state"`
 	ActiveAttemptID    string            `json:"active_attempt_id,omitempty"`
 	LatestCheckpointID string            `json:"latest_checkpoint_id,omitempty"`
@@ -69,6 +71,23 @@ type ModelBinding struct {
 	AllowedModels []string `json:"allowed_models"`
 }
 
+// ExecutionProfile is the immutable, non-secret runtime compatibility contract
+// selected for a session. It deliberately describes only state that can affect
+// workspace/harness compatibility; a workspace-only checkpoint is not coupled
+// to a particular VMM or host-kernel version.
+type ExecutionProfile struct {
+	ID                   string            `json:"id"`
+	Revision             string            `json:"revision"`
+	Architecture         string            `json:"architecture"`
+	GuestKernelDigest    string            `json:"guest_kernel_digest"`
+	GuestImageVersion    string            `json:"guest_image_version"`
+	GuestImageDigest     string            `json:"guest_image_digest"`
+	SupervisorVersion    string            `json:"supervisor_version"`
+	GuestProtocolVersion string            `json:"guest_protocol_version"`
+	WorkspaceFormat      string            `json:"workspace_format"`
+	HarnessVersions      map[string]string `json:"harness_versions"`
+}
+
 type Request struct {
 	ID              string          `json:"id"`
 	SessionID       string          `json:"session_id"`
@@ -82,16 +101,18 @@ type Request struct {
 }
 
 type ExecutionAttempt struct {
-	ID                   string       `json:"id"`
-	SessionID            string       `json:"session_id"`
-	Generation           int64        `json:"generation"`
-	State                AttemptState `json:"state"`
-	NodeID               string       `json:"node_id,omitempty"`
-	RestoredCheckpointID string       `json:"restored_checkpoint_id,omitempty"`
-	StartedAt            *time.Time   `json:"started_at,omitempty"`
-	StoppedAt            *time.Time   `json:"stopped_at,omitempty"`
-	CreatedAt            time.Time    `json:"created_at"`
-	UpdatedAt            time.Time    `json:"updated_at"`
+	ID                   string            `json:"id"`
+	SessionID            string            `json:"session_id"`
+	Generation           int64             `json:"generation"`
+	State                AttemptState      `json:"state"`
+	NodeID               string            `json:"node_id,omitempty"`
+	NodeIncarnationID    string            `json:"node_incarnation_id,omitempty"`
+	ExecutionProfile     *ExecutionProfile `json:"execution_profile,omitempty"`
+	RestoredCheckpointID string            `json:"restored_checkpoint_id,omitempty"`
+	StartedAt            *time.Time        `json:"started_at,omitempty"`
+	StoppedAt            *time.Time        `json:"stopped_at,omitempty"`
+	CreatedAt            time.Time         `json:"created_at"`
+	UpdatedAt            time.Time         `json:"updated_at"`
 }
 
 // WorkspaceRestore is the immutable, non-secret artifact reference passed to

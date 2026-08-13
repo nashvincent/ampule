@@ -42,6 +42,8 @@ func readRawJSON(w http.ResponseWriter, r *http.Request) (json.RawMessage, bool)
 
 func writeStoreError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, postgres.ErrStaleIncarnation):
+		writeProblem(w, http.StatusGone, "Node incarnation is stale", err.Error())
 	case errors.Is(err, postgres.ErrNotFound):
 		writeProblem(w, http.StatusNotFound, "Resource not found", err.Error())
 	case errors.Is(err, postgres.ErrConflict):

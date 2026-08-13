@@ -7,7 +7,25 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/ampule-project/ampule/internal/domain"
+	"github.com/ampule-project/ampule/internal/executionprofile"
 )
+
+func artifactTestProfile(t *testing.T) domain.ExecutionProfile {
+	t.Helper()
+	profile, err := executionprofile.Seal(domain.ExecutionProfile{
+		ID: "test-arm64", Architecture: "arm64", GuestImageVersion: "test",
+		GuestKernelDigest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		GuestImageDigest:  "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		SupervisorVersion: "test", GuestProtocolVersion: "test", WorkspaceFormat: "ext4-v1",
+		HarnessVersions: map[string]string{"raw-process": "builtin-v1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return profile
+}
 
 func TestDeterministicCheckpointRestoresOnDifferentNode(t *testing.T) {
 	ctx := context.Background()
@@ -17,7 +35,8 @@ func TestDeterministicCheckpointRestoresOnDifferentNode(t *testing.T) {
 	if err := os.WriteFile(workspace, contents, 0o640); err != nil {
 		t.Fatal(err)
 	}
-	nodeA, err := NewManager(FilesystemStore{Root: remote}, filepath.Join(t.TempDir(), "node-a-cache"))
+	profile := artifactTestProfile(t)
+	nodeA, err := NewManager(FilesystemStore{Root: remote}, filepath.Join(t.TempDir(), "node-a-cache"), profile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,7 +44,7 @@ func TestDeterministicCheckpointRestoresOnDifferentNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nodeACold, err := NewManager(FilesystemStore{Root: remote}, filepath.Join(t.TempDir(), "node-a-cold-cache"))
+	nodeACold, err := NewManager(FilesystemStore{Root: remote}, filepath.Join(t.TempDir(), "node-a-cold-cache"), profile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +56,7 @@ func TestDeterministicCheckpointRestoresOnDifferentNode(t *testing.T) {
 		t.Fatalf("deterministic results differ: %#v != %#v", first, second)
 	}
 
-	nodeB, err := NewManager(FilesystemStore{Root: remote}, filepath.Join(t.TempDir(), "node-b-cache"))
+	nodeB, err := NewManager(FilesystemStore{Root: remote}, filepath.Join(t.TempDir(), "node-b-cache"), profile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,13 +88,14 @@ func TestMaterializeRepairsCorruptImmutableCache(t *testing.T) {
 	if err := os.WriteFile(workspace, bytes.Repeat([]byte("data"), 4096), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	producer, _ := NewManager(FilesystemStore{Root: remote}, filepath.Join(t.TempDir(), "producer"))
+	profile := artifactTestProfile(t)
+	producer, _ := NewManager(FilesystemStore{Root: remote}, filepath.Join(t.TempDir(), "producer"), profile)
 	result, err := producer.CreateAndUpload(ctx, workspace)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cache := filepath.Join(t.TempDir(), "consumer")
-	consumer, _ := NewManager(FilesystemStore{Root: remote}, cache)
+	consumer, _ := NewManager(FilesystemStore{Root: remote}, cache, profile)
 	restore := Restore{CheckpointID: "chk_test", ManifestDigest: result.ManifestDigest, ManifestKey: result.ManifestKey}
 	destination := filepath.Join(t.TempDir(), "workspace.ext4")
 	if err := consumer.Materialize(ctx, restore, destination); err != nil {
@@ -108,7 +128,8 @@ func TestMaterializeRejectsCorruptRemoteObject(t *testing.T) {
 	if err := os.WriteFile(workspace, bytes.Repeat([]byte("data"), 4096), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	producer, _ := NewManager(FilesystemStore{Root: remote}, filepath.Join(t.TempDir(), "producer"))
+	profile := artifactTestProfile(t)
+	producer, _ := NewManager(FilesystemStore{Root: remote}, filepath.Join(t.TempDir(), "producer"), profile)
 	result, err := producer.CreateAndUpload(ctx, workspace)
 	if err != nil {
 		t.Fatal(err)
@@ -128,7 +149,7 @@ func TestMaterializeRejectsCorruptRemoteObject(t *testing.T) {
 	if err := os.WriteFile(remoteBlob, []byte("corrupt"), 0o440); err != nil {
 		t.Fatal(err)
 	}
-	consumer, _ := NewManager(FilesystemStore{Root: remote}, filepath.Join(t.TempDir(), "consumer"))
+	consumer, _ := NewManager(FilesystemStore{Root: remote}, filepath.Join(t.TempDir(), "consumer"), profile)
 	err = consumer.Materialize(ctx, Restore{
 		CheckpointID: "chk_test", ManifestDigest: result.ManifestDigest, ManifestKey: result.ManifestKey,
 	}, filepath.Join(t.TempDir(), "workspace.ext4"))
@@ -138,7 +159,7 @@ func TestMaterializeRejectsCorruptRemoteObject(t *testing.T) {
 }
 
 func TestMaterializeRequiresContentAddressedManifestKey(t *testing.T) {
-	manager, err := NewManager(FilesystemStore{Root: t.TempDir()}, filepath.Join(t.TempDir(), "cache"))
+	manager, err := NewManager(FilesystemStore{Root: t.TempDir()}, filepath.Join(t.TempDir(), "cache"), artifactTestProfile(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,6 +170,47 @@ func TestMaterializeRequiresContentAddressedManifestKey(t *testing.T) {
 	}, filepath.Join(t.TempDir(), "workspace.ext4"))
 	if err == nil {
 		t.Fatal("restore descriptor with mismatched manifest key and digest was accepted")
+	}
+}
+
+func TestMaterializeRejectsCheckpointFromAnotherExecutionProfile(t *testing.T) {
+	ctx := context.Background()
+	remote := t.TempDir()
+	workspace := filepath.Join(t.TempDir(), "workspace.ext4")
+	if err := os.WriteFile(workspace, bytes.Repeat([]byte("profile-bound"), 1024), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	producerProfile := artifactTestProfile(t)
+	producer, _ := NewManager(FilesystemStore{Root: remote}, filepath.Join(t.TempDir(), "producer"), producerProfile)
+	result, err := producer.CreateAndUpload(ctx, workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumerProfile := producerProfile
+	consumerProfile.HarnessVersions = map[string]string{"raw-process": "builtin-v2"}
+	consumerProfile, err = executionprofile.Seal(consumerProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer, _ := NewManager(FilesystemStore{Root: remote}, filepath.Join(t.TempDir(), "consumer"), consumerProfile)
+	err = consumer.Materialize(ctx, Restore{CheckpointID: "chk_test", ManifestDigest: result.ManifestDigest, ManifestKey: result.ManifestKey}, filepath.Join(t.TempDir(), "workspace.ext4"))
+	if err == nil {
+		t.Fatal("checkpoint from incompatible execution profile was restored")
+	}
+}
+
+func TestLegacyV1ManifestRemainsReadableDuringUpgrade(t *testing.T) {
+	profile := artifactTestProfile(t)
+	manifest := Manifest{
+		SchemaVersion: LegacySchemaVersion, MediaType: LegacyMediaType,
+		Blob:      BlobDescriptor{Digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SizeBytes: 1, Key: BlobKey("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), Compression: "gzip"},
+		Workspace: DiskDescriptor{Digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SizeBytes: 1, Format: "ext4"},
+	}
+	if err := manifest.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if profile.Revision == "" {
+		t.Fatal("test profile is not sealed")
 	}
 }
 

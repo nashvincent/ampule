@@ -19,13 +19,17 @@ type Agent struct {
 }
 
 func NewAgent(config Config, logger *slog.Logger) *Agent {
-	client := NewControlClient(config.ControlPlaneURL)
+	client := NewControlClient(config.ControlPlaneURL, config.NodeIncarnationID)
 	agent := &Agent{config: config, client: client, logger: logger}
 	agent.manager = NewManager(config, logger, agent.reportEvent)
 	return agent
 }
 
 func (a *Agent) Run(ctx context.Context) error {
+	// Process termination is a hard-loss path. A graceful host shutdown must
+	// first request drain through the control plane and wait until the active
+	// attempt reaches its committed checkpoint boundary. Pretending that a
+	// cancelled command loop can complete that protocol strands checkpoints.
 	defer a.manager.Close()
 	if err := a.configureCheckpointStorage(ctx); err != nil {
 		return err
@@ -41,16 +45,18 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.logger.Info("execution node registered", "node_id", a.config.NodeID, "pool", a.config.Pool)
 		break
 	}
-	heartbeatCtx, stopHeartbeat := context.WithCancel(ctx)
+	runCtx, stopRun := context.WithCancel(ctx)
+	defer stopRun()
+	heartbeatCtx, stopHeartbeat := context.WithCancel(runCtx)
 	defer stopHeartbeat()
-	go a.heartbeatLoop(heartbeatCtx)
+	go a.heartbeatLoop(heartbeatCtx, stopRun)
 
 	for {
-		command, present, err := a.client.PollCommand(ctx, a.config.NodeID)
+		command, present, err := a.client.PollCommand(runCtx, a.config.NodeID)
 		if err != nil {
 			a.logger.Error("command poll failed", "error", err)
-			if !wait(ctx, time.Second) {
-				return ctx.Err()
+			if !wait(runCtx, time.Second) {
+				return runCtx.Err()
 			}
 			continue
 		}
@@ -103,7 +109,7 @@ func (a *Agent) handleCommand(ctx context.Context, command Command) error {
 	}
 }
 
-func (a *Agent) heartbeatLoop(ctx context.Context) {
+func (a *Agent) heartbeatLoop(ctx context.Context, fence func()) {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -111,17 +117,25 @@ func (a *Agent) heartbeatLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			a.heartbeatOnce(ctx)
+			if a.heartbeatOnce(ctx) {
+				fence()
+				return
+			}
 		}
 	}
 }
 
-func (a *Agent) heartbeatOnce(ctx context.Context) {
+// heartbeatOnce returns true when another process incarnation owns this node.
+// A fenced process must stop instead of trying to take the idle node back.
+func (a *Agent) heartbeatOnce(ctx context.Context) bool {
 	if err := a.client.Heartbeat(ctx, a.config.NodeID); err != nil {
 		a.logger.Error("independent node heartbeat failed", "error", err)
 		var statusErr *HTTPStatusError
+		if errors.As(err, &statusErr) && statusErr.StatusCode == 410 {
+			return true
+		}
 		if !errors.As(err, &statusErr) || (statusErr.StatusCode != 404 && statusErr.StatusCode != 409) {
-			return
+			return false
 		}
 		if registerErr := a.client.Register(ctx, a.config); registerErr != nil {
 			a.logger.Error("execution node re-registration failed", "error", registerErr)
@@ -129,6 +143,7 @@ func (a *Agent) heartbeatOnce(ctx context.Context) {
 			a.logger.Info("execution node re-registered", "node_id", a.config.NodeID)
 		}
 	}
+	return false
 }
 
 func (a *Agent) reportEvent(ctx context.Context, attemptID string, payload json.RawMessage) error {

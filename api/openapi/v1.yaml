@@ -219,15 +219,23 @@ components:
             default. Raw-process sessions cannot bind a model route.
     AgentSession:
       type: object
-      required: [id, harness, state, created_at, updated_at]
+      required: [id, harness, execution_pool, state, created_at, updated_at]
       properties:
         id: { type: string }
         harness: { type: string }
+        execution_pool:
+          type: string
+          description: Administrator-selected execution pool used for placement.
         model_binding:
           anyOf:
             - $ref: '#/components/schemas/ModelBinding'
             - type: 'null'
           description: Immutable, non-secret model route selected for the session.
+        execution_profile:
+          anyOf:
+            - $ref: '#/components/schemas/ExecutionProfile'
+            - type: 'null'
+          description: Immutable runtime compatibility profile pinned on first placement.
         state:
           type: string
           enum: [creating, active, paused, closing, closed, failed]
@@ -257,6 +265,23 @@ components:
           type: array
           minItems: 1
           items: { type: string }
+    ExecutionProfile:
+      type: object
+      additionalProperties: false
+      required: [id, revision, architecture, guest_kernel_digest, guest_image_version, guest_image_digest, supervisor_version, guest_protocol_version, workspace_format, harness_versions]
+      properties:
+        id: { type: string }
+        revision: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        architecture: { type: string }
+        guest_kernel_digest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        guest_image_version: { type: string }
+        guest_image_digest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        supervisor_version: { type: string }
+        guest_protocol_version: { type: string }
+        workspace_format: { type: string }
+        harness_versions:
+          type: object
+          additionalProperties: { type: string }
     CreateRequest:
       type: object
       required: [input]

@@ -6,6 +6,7 @@ set -euo pipefail
 lab_root="${MICROVM_LAB_ROOT:-$HOME/microvm-lab}"
 source_image="$lab_root/artifacts/ubuntu-24.04.ext4"
 target_image="$lab_root/images/execution-plane-ubuntu-v0.7.2.ext4"
+target_manifest="${AMPULE_GUEST_IMAGE_MANIFEST_PATH:-${target_image}.manifest.json}"
 guest_source="${AMPULE_GUEST_SOURCE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/guest/v0.7.2}"
 download_dir="$lab_root/downloads"
 mount_dir=/mnt/ampule-guest-v0.7.2-build
@@ -49,7 +50,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for path in "$source_image" "$guest_source/image-manifest.json" \
+[ -f "$guest_source/image-manifest.json" ] || {
+	echo "missing required file: $guest_source/image-manifest.json" >&2
+	exit 1
+}
+mkdir -p "$(dirname "$target_image")" "$(dirname "$target_manifest")" "$download_dir"
+
+# The manifest is a host-side compatibility sidecar. Refresh it even when the
+# immutable image is already present, without requiring the original base or
+# package downloads to remain on the node.
+if [ -e "$target_image" ]; then
+	install -m 0644 "$guest_source/image-manifest.json" "$target_manifest"
+	printf 'guest image already exists\npath=%s\nmanifest=%s\nsha256=%s\n' \
+		"$target_image" "$target_manifest" "$(sha256sum "$target_image" | awk '{print $1}')"
+	exit 0
+fi
+
+for path in "$source_image" \
 	"$guest_source/execution-plane-supervisor" \
 	"$guest_source/execution-plane-supervisor.service" \
 	"$guest_source/ampule-network-setup" \
@@ -63,14 +80,6 @@ actual_sha256=$(sha256sum "$source_image" | awk '{print $1}')
 	echo "base checksum mismatch: $actual_sha256" >&2
 	exit 1
 }
-if [ -e "$target_image" ]; then
-	printf 'guest image already exists\npath=%s\nsha256=%s\n' \
-		"$target_image" "$(sha256sum "$target_image" | awk '{print $1}')"
-	exit 0
-fi
-
-mkdir -p "$(dirname "$target_image")" "$download_dir"
-
 download_and_verify() {
 	url=$1
 	destination=$2
@@ -196,5 +205,6 @@ sync
 sudo umount "$mount_dir"
 mounted=false
 sudo e2fsck -f -n "$target_image"
+install -m 0644 "$guest_source/image-manifest.json" "$target_manifest"
 
-printf 'path=%s\nsha256=%s\n' "$target_image" "$(sha256sum "$target_image" | awk '{print $1}')"
+printf 'path=%s\nmanifest=%s\nsha256=%s\n' "$target_image" "$target_manifest" "$(sha256sum "$target_image" | awk '{print $1}')"

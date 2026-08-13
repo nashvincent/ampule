@@ -1,26 +1,36 @@
 package nodeagent
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
+
+	"github.com/ampule-project/ampule/internal/domain"
+	"github.com/ampule-project/ampule/internal/executionprofile"
+	"github.com/ampule-project/ampule/internal/identity"
 )
 
 type Config struct {
 	NodeID                 string
+	NodeIncarnationID      string
 	Pool                   string
 	Architecture           string
+	ExecutionProfile       domain.ExecutionProfile
 	ControlPlaneURL        string
 	LabRoot                string
 	DataDir                string
 	FirecrackerPath        string
 	KernelPath             string
 	GuestImagePath         string
+	GuestImageManifestPath string
 	NetworkTap             string
 	GuestSourceIP          string
 	PiModelsPath           string
@@ -51,8 +61,17 @@ func LoadConfig() (Config, error) {
 		return Config{}, err
 	}
 	dataDir := envOr("AMPULE_DATA_DIR", filepath.Join(home, ".local", "share", "ampule"))
+	guestImagePath := envOr("AMPULE_GUEST_IMAGE_PATH", filepath.Join(labRoot, "images", "execution-plane-ubuntu-v0.7.2.ext4"))
+	incarnationID := os.Getenv("AMPULE_NODE_INCARNATION_ID")
+	if incarnationID == "" {
+		incarnationID, err = identity.New("ninc")
+		if err != nil {
+			return Config{}, err
+		}
+	}
 	config := Config{
 		NodeID:                 envOr("AMPULE_NODE_ID", "local-lima"),
+		NodeIncarnationID:      incarnationID,
 		Pool:                   envOr("AMPULE_POOL", "local"),
 		Architecture:           envOr("AMPULE_ARCHITECTURE", runtime.GOARCH),
 		ControlPlaneURL:        envOr("AMPULE_CONTROL_PLANE_URL", "http://host.lima.internal:18080"),
@@ -60,7 +79,8 @@ func LoadConfig() (Config, error) {
 		DataDir:                dataDir,
 		FirecrackerPath:        envOr("AMPULE_FIRECRACKER_PATH", filepath.Join(labRoot, "bin", "firecracker")),
 		KernelPath:             envOr("AMPULE_KERNEL_PATH", filepath.Join(labRoot, "artifacts", "vmlinux-6.1.155")),
-		GuestImagePath:         envOr("AMPULE_GUEST_IMAGE_PATH", filepath.Join(labRoot, "images", "execution-plane-ubuntu-v0.7.2.ext4")),
+		GuestImagePath:         guestImagePath,
+		GuestImageManifestPath: envOr("AMPULE_GUEST_IMAGE_MANIFEST_PATH", guestImagePath+".manifest.json"),
 		NetworkTap:             envOr("AMPULE_NETWORK_TAP", "ampule-tap0"),
 		GuestSourceIP:          envOr("AMPULE_GUEST_SOURCE_IP", "172.16.0.2"),
 		PiModelsPath:           os.Getenv("AMPULE_PI_MODELS_PATH"),
@@ -74,6 +94,11 @@ func LoadConfig() (Config, error) {
 		CheckpointCacheDir:     filepath.Join(dataDir, "checkpoints", "cache"),
 		CredentialsDirectory:   os.Getenv("CREDENTIALS_DIRECTORY"),
 	}
+	profile, err := loadExecutionProfile(config.KernelPath, config.GuestImagePath, config.GuestImageManifestPath, config.Architecture)
+	if err != nil {
+		return Config{}, err
+	}
+	config.ExecutionProfile = profile
 	if config.PiModelsPath != "" {
 		contents, err := os.ReadFile(config.PiModelsPath)
 		if err != nil {
@@ -91,8 +116,17 @@ func LoadConfig() (Config, error) {
 }
 
 func (c Config) Validate() error {
-	if c.NodeID == "" || c.Pool == "" {
-		return fmt.Errorf("node ID and pool are required")
+	if c.NodeID == "" || c.NodeIncarnationID == "" || c.Pool == "" {
+		return fmt.Errorf("node ID, node incarnation ID, and pool are required")
+	}
+	if strings.ContainsAny(c.NodeIncarnationID, "\r\n") || len(c.NodeIncarnationID) > 128 {
+		return fmt.Errorf("invalid node incarnation ID")
+	}
+	if err := executionprofile.Validate(c.ExecutionProfile); err != nil {
+		return fmt.Errorf("invalid execution profile: %w", err)
+	}
+	if c.ExecutionProfile.Architecture != c.Architecture {
+		return fmt.Errorf("execution profile architecture %q does not match node architecture %q", c.ExecutionProfile.Architecture, c.Architecture)
 	}
 	if c.GuestSourceIP == "" {
 		c.GuestSourceIP = "172.16.0.2"
@@ -128,12 +162,94 @@ func (c Config) Validate() error {
 	for label, path := range map[string]string{
 		"lab root": c.LabRoot, "data directory": c.DataDir, "Firecracker": c.FirecrackerPath,
 		"kernel": c.KernelPath, "guest image": c.GuestImagePath,
+		"guest image manifest": c.GuestImageManifestPath,
 	} {
 		if !filepath.IsAbs(path) {
 			return fmt.Errorf("%s path must be absolute: %s", label, path)
 		}
 	}
 	return nil
+}
+
+type guestImageManifest struct {
+	ImageVersion      string `json:"image_version"`
+	Architecture      string `json:"architecture"`
+	GuestProtocol     string `json:"guest_protocol"`
+	SupervisorVersion string `json:"supervisor_version"`
+	WorkspaceFormat   string `json:"workspace_format"`
+	Runtimes          struct {
+		Pi struct {
+			Version string `json:"version"`
+		} `json:"pi"`
+		ClaudeCode struct {
+			Version string `json:"version"`
+		} `json:"claude_code"`
+	} `json:"runtimes"`
+}
+
+func loadExecutionProfile(kernelPath, imagePath, manifestPath, nodeArchitecture string) (domain.ExecutionProfile, error) {
+	manifestContents, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return domain.ExecutionProfile{}, fmt.Errorf("read guest image manifest: %w", err)
+	}
+	if len(manifestContents) > 1<<20 {
+		return domain.ExecutionProfile{}, fmt.Errorf("guest image manifest exceeds 1 MiB")
+	}
+	var manifest guestImageManifest
+	if err := json.Unmarshal(manifestContents, &manifest); err != nil {
+		return domain.ExecutionProfile{}, fmt.Errorf("decode guest image manifest: %w", err)
+	}
+	if manifest.Architecture != nodeArchitecture {
+		return domain.ExecutionProfile{}, fmt.Errorf("guest image architecture %q does not match node architecture %q", manifest.Architecture, nodeArchitecture)
+	}
+
+	imageDigest, err := fileSHA256(imagePath)
+	if err != nil {
+		return domain.ExecutionProfile{}, fmt.Errorf("hash guest image: %w", err)
+	}
+	kernelDigest, err := fileSHA256(kernelPath)
+	if err != nil {
+		return domain.ExecutionProfile{}, fmt.Errorf("hash guest kernel: %w", err)
+	}
+
+	profile, err := executionprofile.Seal(domain.ExecutionProfile{
+		ID:                   "guest-v" + manifest.ImageVersion + "-" + manifest.Architecture,
+		Architecture:         manifest.Architecture,
+		GuestKernelDigest:    kernelDigest,
+		GuestImageVersion:    manifest.ImageVersion,
+		GuestImageDigest:     imageDigest,
+		SupervisorVersion:    manifest.SupervisorVersion,
+		GuestProtocolVersion: manifest.GuestProtocol,
+		WorkspaceFormat:      manifest.WorkspaceFormat,
+		HarnessVersions: map[string]string{
+			"raw-process": "builtin-v1",
+			"pi":          manifest.Runtimes.Pi.Version,
+			"claude-code": manifest.Runtimes.ClaudeCode.Version,
+		},
+	})
+	if err != nil {
+		return domain.ExecutionProfile{}, fmt.Errorf("construct execution profile: %w", err)
+	}
+	if err := executionprofile.Validate(profile); err != nil {
+		return domain.ExecutionProfile{}, fmt.Errorf("validate execution profile: %w", err)
+	}
+	return profile, nil
+}
+
+func fileSHA256(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.New()
+	if _, err := io.Copy(digest, file); err != nil {
+		_ = file.Close()
+		return "", err
+	}
+	if err := file.Close(); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("sha256:%x", digest.Sum(nil)), nil
 }
 
 func envBool(name string, fallback bool) (bool, error) {

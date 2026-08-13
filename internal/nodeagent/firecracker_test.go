@@ -10,7 +10,27 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/ampule-project/ampule/internal/executionprofile"
 )
+
+func TestStartRejectsMismatchedExecutionProfileBeforeSideEffects(t *testing.T) {
+	config := validTestConfig(t)
+	manager := NewManager(config, slog.New(slog.NewTextHandler(io.Discard, nil)), func(context.Context, string, json.RawMessage) error { return nil })
+	wrong := config.ExecutionProfile
+	wrong.HarnessVersions = map[string]string{"raw-process": "builtin-v2"}
+	wrong, err := executionprofile.Seal(wrong)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = manager.Start(context.Background(), StartPayload{AttemptID: "att_test", SessionID: "ses_test", RequestID: "req_test", Generation: 1, Harness: "raw-process", Input: json.RawMessage(`{"argv":["true"]}`), ExecutionProfile: &wrong})
+	if err == nil {
+		t.Fatal("mismatched execution profile was accepted")
+	}
+	if manager.active != nil {
+		t.Fatal("profile mismatch mutated manager state")
+	}
+}
 
 func TestValidateClaudeCodeInput(t *testing.T) {
 	tests := []struct {

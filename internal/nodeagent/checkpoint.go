@@ -41,7 +41,7 @@ func (a *Agent) configureCheckpointStorage(ctx context.Context) error {
 		}
 		store = s3Store
 	}
-	artifacts, err := checkpointartifact.NewManager(store, a.config.CheckpointCacheDir)
+	artifacts, err := checkpointartifact.NewManager(store, a.config.CheckpointCacheDir, a.config.ExecutionProfile)
 	if err != nil {
 		return fmt.Errorf("configure checkpoint cache: %w", err)
 	}

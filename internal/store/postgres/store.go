@@ -15,6 +15,7 @@ import (
 
 	"github.com/ampule-project/ampule/db/migrations"
 	"github.com/ampule-project/ampule/internal/domain"
+	"github.com/ampule-project/ampule/internal/executionprofile"
 	"github.com/ampule-project/ampule/internal/identity"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
@@ -22,6 +23,7 @@ import (
 var (
 	ErrNotFound           = errors.New("not found")
 	ErrConflict           = errors.New("conflict")
+	ErrStaleIncarnation   = errors.New("stale node incarnation")
 	ErrNoWork             = errors.New("no schedulable work")
 	ErrLegacyModelBinding = errors.New("legacy session is missing model binding")
 	ErrInvalidCheckpoint  = errors.New("session latest checkpoint is not restorable")
@@ -31,11 +33,32 @@ type Store struct {
 	db *sql.DB
 }
 
+type rowQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func nodeFenceError(ctx context.Context, query rowQueryer, nodeID, incarnationID string) error {
+	var current string
+	err := query.QueryRowContext(ctx, `SELECT incarnation_id FROM execution_nodes WHERE id = $1`, nodeID).Scan(&current)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if current != incarnationID {
+		return fmt.Errorf("%w: execution node %s incarnation is stale", ErrStaleIncarnation, nodeID)
+	}
+	return ErrNotFound
+}
+
 type NodeRegistration struct {
-	ID           string          `json:"node_id"`
-	Pool         string          `json:"pool"`
-	Architecture string          `json:"architecture"`
-	Capacity     json.RawMessage `json:"capacity"`
+	ID               string                  `json:"node_id"`
+	IncarnationID    string                  `json:"incarnation_id"`
+	Pool             string                  `json:"pool"`
+	Architecture     string                  `json:"architecture"`
+	Capacity         json.RawMessage         `json:"capacity"`
+	ExecutionProfile domain.ExecutionProfile `json:"execution_profile"`
 }
 
 type Command struct {
@@ -164,11 +187,11 @@ func (s *Store) CreateSession(ctx context.Context, id, token, harness string, bi
 
 func (s *Store) getSessionByCreateToken(ctx context.Context, token string) (domain.AgentSession, error) {
 	var session domain.AgentSession
-	var labels, binding []byte
+	var labels, binding, profile []byte
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, harness, model_binding, state, COALESCE(active_attempt_id, ''), COALESCE(latest_checkpoint_id, ''), labels, created_at, updated_at
+		SELECT id, harness, execution_pool, model_binding, execution_profile, state, COALESCE(active_attempt_id, ''), COALESCE(latest_checkpoint_id, ''), labels, created_at, updated_at
 		FROM agent_sessions WHERE create_token = $1`, token).Scan(
-		&session.ID, &session.Harness, &binding, &session.State, &session.ActiveAttemptID,
+		&session.ID, &session.Harness, &session.ExecutionPool, &binding, &profile, &session.State, &session.ActiveAttemptID,
 		&session.LatestCheckpointID, &labels, &session.CreatedAt, &session.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -178,6 +201,9 @@ func (s *Store) getSessionByCreateToken(ctx context.Context, token string) (doma
 		return domain.AgentSession{}, err
 	}
 	if err := decodeModelBinding(binding, &session.ModelBinding); err != nil {
+		return domain.AgentSession{}, err
+	}
+	if err := decodeExecutionProfile(profile, &session.ExecutionProfile); err != nil {
 		return domain.AgentSession{}, err
 	}
 	if err := json.Unmarshal(labels, &session.Labels); err != nil {
@@ -192,11 +218,11 @@ func sessionCreateMatches(existing domain.AgentSession, harness string, binding 
 
 func (s *Store) GetSession(ctx context.Context, id string) (domain.AgentSession, error) {
 	var session domain.AgentSession
-	var labels, binding []byte
+	var labels, binding, profile []byte
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, harness, model_binding, state, COALESCE(active_attempt_id, ''), COALESCE(latest_checkpoint_id, ''), labels, created_at, updated_at
+		SELECT id, harness, execution_pool, model_binding, execution_profile, state, COALESCE(active_attempt_id, ''), COALESCE(latest_checkpoint_id, ''), labels, created_at, updated_at
 		FROM agent_sessions WHERE id = $1`, id).Scan(
-		&session.ID, &session.Harness, &binding, &session.State, &session.ActiveAttemptID,
+		&session.ID, &session.Harness, &session.ExecutionPool, &binding, &profile, &session.State, &session.ActiveAttemptID,
 		&session.LatestCheckpointID, &labels, &session.CreatedAt, &session.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -206,6 +232,9 @@ func (s *Store) GetSession(ctx context.Context, id string) (domain.AgentSession,
 		return domain.AgentSession{}, err
 	}
 	if err := decodeModelBinding(binding, &session.ModelBinding); err != nil {
+		return domain.AgentSession{}, err
+	}
+	if err := decodeExecutionProfile(profile, &session.ExecutionProfile); err != nil {
 		return domain.AgentSession{}, err
 	}
 	if err := json.Unmarshal(labels, &session.Labels); err != nil {
@@ -334,32 +363,46 @@ func (s *Store) ListRequests(ctx context.Context, sessionID string) ([]domain.Re
 }
 
 func (s *Store) RegisterNode(ctx context.Context, registration NodeRegistration) error {
-	if registration.ID == "" || registration.Pool == "" || registration.Architecture == "" || !json.Valid(registration.Capacity) {
+	if registration.ID == "" || registration.IncarnationID == "" || registration.Pool == "" || registration.Architecture == "" || !json.Valid(registration.Capacity) ||
+		executionprofile.Validate(registration.ExecutionProfile) != nil || registration.ExecutionProfile.Architecture != registration.Architecture {
 		return fmt.Errorf("invalid node registration")
+	}
+	profileJSON, err := json.Marshal(registration.ExecutionProfile)
+	if err != nil {
+		return err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var activeAttemptID string
+	var activeAttemptID, currentIncarnation, currentState, currentPool, currentArchitecture, currentProfileRevision string
+	var drainRequestedAt sql.NullTime
+	var lastHeartbeat time.Time
 	err = tx.QueryRowContext(ctx, `
-		SELECT COALESCE(active_attempt_id, '') FROM execution_nodes
-		WHERE id = $1 FOR UPDATE`, registration.ID).Scan(&activeAttemptID)
+		SELECT incarnation_id, state, pool, architecture, execution_profile->>'revision', COALESCE(active_attempt_id, ''), drain_requested_at, last_heartbeat_at FROM execution_nodes
+		WHERE id = $1 FOR UPDATE`, registration.ID).Scan(&currentIncarnation, &currentState, &currentPool, &currentArchitecture, &currentProfileRevision, &activeAttemptID, &drainRequestedAt, &lastHeartbeat)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		_, err = tx.ExecContext(ctx, `
-			INSERT INTO execution_nodes(id, pool, architecture, state, capacity, last_heartbeat_at)
-			VALUES ($1, $2, $3, 'ready', $4, now())`, registration.ID,
-			registration.Pool, registration.Architecture, []byte(registration.Capacity))
+			INSERT INTO execution_nodes(id, incarnation_id, pool, architecture, execution_profile, state, capacity, last_heartbeat_at)
+			VALUES ($1, $2, $3, $4, $5, 'ready', $6, now())`, registration.ID,
+			registration.IncarnationID, registration.Pool, registration.Architecture, profileJSON, []byte(registration.Capacity))
 		if err != nil {
 			return err
 		}
 		return tx.Commit()
 	}
-	if activeAttemptID != "" {
+	incarnationChanged := currentIncarnation != registration.IncarnationID
+	if !incarnationChanged && (currentPool != registration.Pool || currentArchitecture != registration.Architecture || currentProfileRevision != registration.ExecutionProfile.Revision) {
+		return fmt.Errorf("%w: live node incarnation cannot change pool, architecture, or execution profile", ErrConflict)
+	}
+	if incarnationChanged && activeAttemptID != "" && currentState != "offline" && lastHeartbeat.After(time.Now().Add(-45*time.Second)) {
+		return fmt.Errorf("%w: execution node %s already has a live incarnation", ErrConflict, registration.ID)
+	}
+	if incarnationChanged && activeAttemptID != "" {
 		var attemptState, sessionID, requestID string
 		err = tx.QueryRowContext(ctx, `
 			SELECT a.state, a.session_id, r.id
@@ -370,7 +413,11 @@ func (s *Store) RegisterNode(ctx context.Context, registration NodeRegistration)
 			activeAttemptID = ""
 		} else if err != nil {
 			return err
-		} else if attemptState != string(domain.AttemptCheckpointing) {
+		} else if attemptState == string(domain.AttemptCheckpointing) {
+			if _, err := tx.ExecContext(ctx, `UPDATE execution_attempts SET node_incarnation_id = $2, updated_at = now() WHERE id = $1`, activeAttemptID, registration.IncarnationID); err != nil {
+				return err
+			}
+		} else {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE requests SET state = 'failed', completed_at = now(), updated_at = now()
 				WHERE id = $1 AND state IN ('accepted', 'running', 'waiting_input')`, requestID); err != nil {
@@ -403,41 +450,93 @@ func (s *Store) RegisterNode(ctx context.Context, registration NodeRegistration)
 			activeAttemptID = ""
 		}
 	}
+	nextState := currentState
+	if incarnationChanged {
+		if activeAttemptID != "" {
+			nextState = "busy"
+		} else {
+			nextState = "ready"
+		}
+	} else if drainRequestedAt.Valid {
+		nextState = "draining"
+	} else if activeAttemptID != "" {
+		nextState = "busy"
+	} else {
+		nextState = "ready"
+	}
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO execution_nodes(id, pool, architecture, state, capacity, last_heartbeat_at)
-		VALUES ($1, $2, $3, 'ready', $4, now())
+		INSERT INTO execution_nodes(id, incarnation_id, pool, architecture, execution_profile, state, capacity, last_heartbeat_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, now())
 		ON CONFLICT (id) DO UPDATE SET
+			incarnation_id = EXCLUDED.incarnation_id,
 			pool = EXCLUDED.pool,
 			architecture = EXCLUDED.architecture,
+			execution_profile = EXCLUDED.execution_profile,
 			capacity = EXCLUDED.capacity,
-			state = CASE WHEN NULLIF($5, '') IS NULL THEN 'ready' ELSE 'busy' END,
-			active_attempt_id = NULLIF($5, ''),
+			state = EXCLUDED.state,
+			active_attempt_id = NULLIF($8, ''),
+			drain_requested_at = CASE WHEN $9 THEN NULL ELSE execution_nodes.drain_requested_at END,
+			drained_at = CASE WHEN $9 THEN NULL ELSE execution_nodes.drained_at END,
 			last_heartbeat_at = now(),
-			updated_at = now()`, registration.ID, registration.Pool, registration.Architecture,
-		[]byte(registration.Capacity), activeAttemptID)
+			updated_at = now()`, registration.ID, registration.IncarnationID, registration.Pool, registration.Architecture,
+		profileJSON, nextState, []byte(registration.Capacity), activeAttemptID, incarnationChanged)
 	if err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func (s *Store) HeartbeatNode(ctx context.Context, nodeID string) error {
+func (s *Store) HeartbeatNode(ctx context.Context, nodeID, incarnationID string) error {
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE execution_nodes SET last_heartbeat_at = now(), updated_at = now()
-		WHERE id = $1 AND state <> 'offline'`, nodeID)
+		WHERE id = $1 AND incarnation_id = $2 AND state <> 'offline'`, nodeID, incarnationID)
 	if err != nil {
 		return err
 	}
 	rows, _ := result.RowsAffected()
 	if rows == 0 {
-		var exists bool
-		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM execution_nodes WHERE id = $1)`, nodeID).Scan(&exists); err != nil {
+		var exists, current bool
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM execution_nodes WHERE id = $1), EXISTS (SELECT 1 FROM execution_nodes WHERE id = $1 AND incarnation_id = $2)`, nodeID, incarnationID).Scan(&exists, &current); err != nil {
 			return err
 		}
 		if exists {
+			if !current {
+				return fmt.Errorf("%w: execution node %s incarnation is stale", ErrStaleIncarnation, nodeID)
+			}
 			return fmt.Errorf("%w: execution node %s is offline and must re-register", ErrConflict, nodeID)
 		}
 		return ErrNotFound
+	}
+	return nil
+}
+
+// DrainNode removes a live node from placement immediately while allowing its
+// current attempt, if any, to reach the normal durable checkpoint boundary.
+func (s *Store) DrainNode(ctx context.Context, nodeID, incarnationID string) error {
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE execution_nodes SET state = 'draining', drain_requested_at = COALESCE(drain_requested_at, now()),
+			drained_at = CASE WHEN active_attempt_id IS NULL THEN COALESCE(drained_at, now()) ELSE NULL END, updated_at = now()
+		WHERE id = $1 AND incarnation_id = $2 AND state IN ('ready', 'busy', 'draining')`, nodeID, incarnationID)
+	if err != nil {
+		return err
+	}
+	if rows, _ := result.RowsAffected(); rows == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+// OfflineNode is the final graceful scale-in fence. It succeeds only after a
+// draining node has no active attempt.
+func (s *Store) OfflineNode(ctx context.Context, nodeID, incarnationID string) error {
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE execution_nodes SET state = 'offline', drained_at = COALESCE(drained_at, now()), updated_at = now()
+		WHERE id = $1 AND incarnation_id = $2 AND state = 'draining' AND active_attempt_id IS NULL`, nodeID, incarnationID)
+	if err != nil {
+		return err
+	}
+	if rows, _ := result.RowsAffected(); rows == 0 {
+		return ErrConflict
 	}
 	return nil
 }
@@ -449,15 +548,23 @@ func (s *Store) ScheduleOne(ctx context.Context) error {
 	}
 	defer tx.Rollback()
 
-	var requestID, sessionID, harness, latestCheckpointID string
+	var requestID, sessionID, harness, sessionPool, latestCheckpointID string
+	var nodeID, nodeIncarnationID string
 	var restoreCheckpointID, restoreManifestDigest, restoreManifestKey sql.NullString
-	var input, bindingJSON []byte
+	var input, bindingJSON, sessionProfileJSON, nodeProfileJSON []byte
 	err = tx.QueryRowContext(ctx, `
-		SELECT r.id, r.session_id, r.native_input, s.harness, s.model_binding,
+		SELECT r.id, r.session_id, r.native_input, s.harness, s.execution_pool, s.model_binding, s.execution_profile,
 		       COALESCE(s.latest_checkpoint_id, ''), c.id,
-		       c.workspace_manifest_digest, c.workspace_manifest_key
+		       c.workspace_manifest_digest, c.workspace_manifest_key,
+		       n.id, n.incarnation_id, n.execution_profile
 		FROM requests r
 		JOIN agent_sessions s ON s.id = r.session_id
+		JOIN execution_nodes n
+		  ON n.state = 'ready'
+		 AND n.last_heartbeat_at > now() - interval '30 seconds'
+		 AND n.pool = s.execution_pool
+		 AND n.execution_profile->'harness_versions' ? s.harness
+		 AND (s.execution_profile IS NULL OR n.execution_profile->>'revision' = s.execution_profile->>'revision')
 		LEFT JOIN checkpoints c
 		  ON c.id = s.latest_checkpoint_id
 		 AND c.session_id = s.id
@@ -467,11 +574,12 @@ func (s *Store) ScheduleOne(ctx context.Context) error {
 		WHERE r.state = 'accepted' AND r.attempt_id IS NULL AND s.state = 'active' AND s.active_attempt_id IS NULL
 		  AND (s.harness = 'raw-process' OR s.model_binding IS NOT NULL)
 		  AND (s.latest_checkpoint_id IS NULL OR c.id IS NOT NULL)
-		ORDER BY r.created_at, r.id
-		FOR UPDATE OF r, s SKIP LOCKED
+		ORDER BY r.created_at, r.id, n.updated_at, n.id
+		FOR UPDATE OF r, s, n SKIP LOCKED
 		LIMIT 1`).Scan(
-		&requestID, &sessionID, &input, &harness, &bindingJSON, &latestCheckpointID,
+		&requestID, &sessionID, &input, &harness, &sessionPool, &bindingJSON, &sessionProfileJSON, &latestCheckpointID,
 		&restoreCheckpointID, &restoreManifestDigest, &restoreManifestKey,
+		&nodeID, &nodeIncarnationID, &nodeProfileJSON,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		var legacySessionID, legacyHarness string
@@ -520,18 +628,19 @@ func (s *Store) ScheduleOne(ctx context.Context) error {
 		return fmt.Errorf("%w: session %s references checkpoint %s", ErrInvalidCheckpoint, sessionID, latestCheckpointID)
 	}
 
-	var nodeID string
-	err = tx.QueryRowContext(ctx, `
-		SELECT id FROM execution_nodes
-		WHERE state = 'ready' AND last_heartbeat_at > now() - interval '30 seconds'
-		ORDER BY updated_at, id
-		FOR UPDATE SKIP LOCKED
-		LIMIT 1`).Scan(&nodeID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNoWork
-	}
-	if err != nil {
+	var sessionProfile *domain.ExecutionProfile
+	if err := decodeExecutionProfile(sessionProfileJSON, &sessionProfile); err != nil {
 		return err
+	}
+	var nodeProfile *domain.ExecutionProfile
+	if err := decodeExecutionProfile(nodeProfileJSON, &nodeProfile); err != nil || nodeProfile == nil {
+		return fmt.Errorf("invalid execution profile for node %s: %w", nodeID, err)
+	}
+	if sessionProfile == nil {
+		sessionProfile = nodeProfile
+		if _, err := tx.ExecContext(ctx, `UPDATE agent_sessions SET execution_profile = $2, updated_at = now() WHERE id = $1 AND execution_profile IS NULL`, sessionID, nodeProfileJSON); err != nil {
+			return err
+		}
 	}
 
 	var generation int64
@@ -544,11 +653,12 @@ func (s *Store) ScheduleOne(ctx context.Context) error {
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO execution_attempts(
-			id, session_id, generation, state, node_id, restored_checkpoint_id,
+			id, session_id, generation, state, node_id, node_incarnation_id, execution_profile, restored_checkpoint_id,
 			supervisor_version, guest_protocol_version
 		)
-		VALUES ($1, $2, $3, 'provisioning', $4, NULLIF($5, ''), 'prototype-v0.5', 'vsock-jsonl-demo-v1')`,
-		attemptID, sessionID, generation, nodeID, restoreCheckpointID.String); err != nil {
+		VALUES ($1, $2, $3, 'provisioning', $4, $5, $6, NULLIF($7, ''), $8, $9)`,
+		attemptID, sessionID, generation, nodeID, nodeIncarnationID, nodeProfileJSON, restoreCheckpointID.String,
+		nodeProfile.SupervisorVersion, nodeProfile.GuestProtocolVersion); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE requests SET attempt_id = $2, updated_at = now() WHERE id = $1`, requestID, attemptID); err != nil {
@@ -572,7 +682,7 @@ func (s *Store) ScheduleOne(ctx context.Context) error {
 			ManifestKey:    restoreManifestKey.String,
 		}
 	}
-	payload, err := marshalAttemptStart(attemptID, sessionID, requestID, generation, harness, input, binding, restore)
+	payload, err := marshalAttemptStart(attemptID, sessionID, requestID, generation, harness, input, binding, sessionProfile, restore)
 	if err != nil {
 		return err
 	}
@@ -591,6 +701,7 @@ func marshalAttemptStart(
 	harness string,
 	input json.RawMessage,
 	binding *domain.ModelBinding,
+	profile *domain.ExecutionProfile,
 	restore *domain.WorkspaceRestore,
 ) ([]byte, error) {
 	payload := map[string]any{
@@ -603,6 +714,9 @@ func marshalAttemptStart(
 	}
 	if binding != nil {
 		payload["model_binding"] = binding
+	}
+	if profile != nil {
+		payload["execution_profile"] = profile
 	}
 	if restore != nil {
 		payload["workspace_restore"] = restore
@@ -634,10 +748,26 @@ func decodeModelBinding(encoded []byte, target **domain.ModelBinding) error {
 	return nil
 }
 
-func (s *Store) ClaimCommand(ctx context.Context, nodeID string) (Command, error) {
+func decodeExecutionProfile(encoded []byte, target **domain.ExecutionProfile) error {
+	if len(encoded) == 0 || string(encoded) == "null" {
+		*target = nil
+		return nil
+	}
+	var profile domain.ExecutionProfile
+	if err := json.Unmarshal(encoded, &profile); err != nil {
+		return fmt.Errorf("decode execution profile: %w", err)
+	}
+	if err := executionprofile.Validate(profile); err != nil {
+		return err
+	}
+	*target = &profile
+	return nil
+}
+
+func (s *Store) ClaimCommand(ctx context.Context, nodeID, incarnationID string) (Command, error) {
 	// A command poll is also the node heartbeat. Keep it outside the command
 	// claim transaction: the common no-work path rolls that transaction back.
-	if err := s.HeartbeatNode(ctx, nodeID); err != nil {
+	if err := s.HeartbeatNode(ctx, nodeID, incarnationID); err != nil {
 		return Command{}, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -648,8 +778,10 @@ func (s *Store) ClaimCommand(ctx context.Context, nodeID string) (Command, error
 	var command Command
 	err = tx.QueryRowContext(ctx, `
 		WITH candidate AS (
-			SELECT id FROM node_commands
-			WHERE node_id = $1 AND (state = 'pending' OR (state = 'delivered' AND lease_expires_at < now()))
+			SELECT c.id FROM node_commands c
+			JOIN execution_nodes n ON n.id = c.node_id
+			WHERE c.node_id = $1 AND n.incarnation_id = $2
+			  AND (c.state = 'pending' OR (c.state = 'delivered' AND c.lease_expires_at < now()))
 			ORDER BY id
 			FOR UPDATE SKIP LOCKED
 			LIMIT 1
@@ -658,7 +790,7 @@ func (s *Store) ClaimCommand(ctx context.Context, nodeID string) (Command, error
 			state = 'delivered', delivery_count = delivery_count + 1,
 			delivered_at = now(), lease_expires_at = now() + interval '30 seconds'
 		FROM candidate WHERE c.id = candidate.id
-		RETURNING c.id, c.node_id, COALESCE(c.attempt_id, ''), c.kind, c.payload, c.delivery_count`, nodeID).Scan(
+		RETURNING c.id, c.node_id, COALESCE(c.attempt_id, ''), c.kind, c.payload, c.delivery_count`, nodeID, incarnationID).Scan(
 		&command.ID, &command.NodeID, &command.AttemptID, &command.Kind, &command.Payload, &command.DeliveryCount,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -670,20 +802,20 @@ func (s *Store) ClaimCommand(ctx context.Context, nodeID string) (Command, error
 	return command, tx.Commit()
 }
 
-func (s *Store) AckCommand(ctx context.Context, nodeID string, commandID int64, commandErr string) error {
+func (s *Store) AckCommand(ctx context.Context, nodeID, incarnationID string, commandID int64, commandErr string) error {
 	if commandErr != "" {
 		var kind, attemptID, checkpointID string
 		var generation int64
 		err := s.db.QueryRowContext(ctx, `
 			SELECT c.kind, COALESCE(c.attempt_id, ''),
 			       COALESCE(k.id, ''), COALESCE(k.generation, 0)
-			FROM node_commands c
+			FROM node_commands c JOIN execution_nodes n ON n.id = c.node_id
 			LEFT JOIN checkpoints k ON k.attempt_id = c.attempt_id
-			WHERE c.id = $1 AND c.node_id = $2`, commandID, nodeID).Scan(
+			WHERE c.id = $1 AND c.node_id = $2 AND n.incarnation_id = $3`, commandID, nodeID, incarnationID).Scan(
 			&kind, &attemptID, &checkpointID, &generation,
 		)
 		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
+			return nodeFenceError(ctx, s.db, nodeID, incarnationID)
 		}
 		if err != nil {
 			return err
@@ -695,7 +827,7 @@ func (s *Store) AckCommand(ctx context.Context, nodeID string, commandID int64, 
 			if checkpointID == "" || generation <= 0 || attemptID == "" {
 				return fmt.Errorf("%w: checkpoint command %d has no durable checkpoint identity", ErrConflict, commandID)
 			}
-			return s.FailCheckpoint(ctx, nodeID, attemptID, checkpointID, CheckpointFailure{
+			return s.FailCheckpoint(ctx, nodeID, incarnationID, attemptID, checkpointID, CheckpointFailure{
 				Generation: generation, FailureCode: "checkpoint_command_failed",
 			})
 		}
@@ -709,13 +841,14 @@ func (s *Store) AckCommand(ctx context.Context, nodeID string, commandID int64, 
 			state = CASE WHEN state IN ('completed', 'failed') THEN state ELSE $3 END,
 			error = CASE WHEN state IN ('completed', 'failed') THEN error ELSE NULLIF($4, '') END,
 			completed_at = COALESCE(completed_at, now())
-		WHERE id = $1 AND node_id = $2`, commandID, nodeID, state, commandErr)
+		WHERE id = $1 AND node_id = $2
+		  AND EXISTS (SELECT 1 FROM execution_nodes n WHERE n.id = node_commands.node_id AND n.incarnation_id = $5)`, commandID, nodeID, state, commandErr, incarnationID)
 	if err != nil {
 		return err
 	}
 	rows, _ := result.RowsAffected()
 	if rows == 0 {
-		return ErrNotFound
+		return nodeFenceError(ctx, s.db, nodeID, incarnationID)
 	}
 	return nil
 }
@@ -773,7 +906,7 @@ func sameJSON(left, right []byte) bool {
 	return reflect.DeepEqual(leftValue, rightValue)
 }
 
-func (s *Store) AppendNativeEvent(ctx context.Context, nodeID, attemptID string, payload json.RawMessage) (int64, error) {
+func (s *Store) AppendNativeEvent(ctx context.Context, nodeID, incarnationID, attemptID string, payload json.RawMessage) (int64, error) {
 	event, err := decodeGuestEvent(payload)
 	if err != nil {
 		return 0, err
@@ -799,13 +932,13 @@ func (s *Store) AppendNativeEvent(ctx context.Context, nodeID, attemptID string,
 		JOIN requests r ON r.attempt_id = a.id
 		JOIN agent_sessions s ON s.id = a.session_id
 		JOIN execution_nodes n ON n.id = a.node_id
-		WHERE a.id = $1 AND a.node_id = $2
-		FOR UPDATE OF a, r, s, n`, attemptID, nodeID).Scan(
+		WHERE a.id = $1 AND a.node_id = $2 AND a.node_incarnation_id = $3 AND n.incarnation_id = $3
+		FOR UPDATE OF a, r, s, n`, attemptID, nodeID, incarnationID).Scan(
 		&sessionID, &requestID, &generation, &attemptState,
 		&sessionActiveAttemptID, &nodeActiveAttemptID, &existingTerminalEvent,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return 0, ErrNotFound
+			return 0, nodeFenceError(ctx, tx, nodeID, incarnationID)
 		}
 		return 0, err
 	}
@@ -945,7 +1078,7 @@ func (s *Store) AppendNativeEvent(ctx context.Context, nodeID, attemptID string,
 		if _, err := tx.ExecContext(ctx, `UPDATE agent_sessions SET active_attempt_id = NULL, updated_at = now() WHERE id = $1 AND active_attempt_id = $2`, sessionID, attemptID); err != nil {
 			return 0, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE execution_nodes SET state = 'ready', active_attempt_id = NULL, updated_at = now() WHERE id = $1 AND active_attempt_id = $2`, nodeID, attemptID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE execution_nodes SET state = CASE WHEN drain_requested_at IS NULL THEN 'ready' ELSE 'draining' END, active_attempt_id = NULL, drained_at = CASE WHEN drain_requested_at IS NULL THEN NULL ELSE now() END, updated_at = now() WHERE id = $1 AND active_attempt_id = $2`, nodeID, attemptID); err != nil {
 			return 0, err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE node_commands SET state = 'completed', completed_at = now() WHERE attempt_id = $1 AND kind = 'attempt.start'`, attemptID); err != nil {
@@ -1005,7 +1138,7 @@ type checkpointTransition struct {
 func loadCheckpointTransition(
 	ctx context.Context,
 	tx *sql.Tx,
-	nodeID, attemptID, checkpointID string,
+	nodeID, incarnationID, attemptID, checkpointID string,
 ) (checkpointTransition, error) {
 	var transition checkpointTransition
 	err := tx.QueryRowContext(ctx, `
@@ -1025,7 +1158,8 @@ func loadCheckpointTransition(
 		LEFT JOIN checkpoints latest
 		  ON latest.id = s.latest_checkpoint_id AND latest.session_id = s.id
 		WHERE c.id = $1 AND a.id = $2 AND a.node_id = $3
-		FOR UPDATE OF c, a, r, s, n`, checkpointID, attemptID, nodeID).Scan(
+		  AND a.node_incarnation_id = $4 AND n.incarnation_id = $4
+		FOR UPDATE OF c, a, r, s, n`, checkpointID, attemptID, nodeID, incarnationID).Scan(
 		&transition.State, &transition.Generation, &transition.SessionID,
 		&transition.RequestID, &transition.RequestState, &transition.NodeID,
 		&transition.NodeState, &transition.AttemptState, &transition.SessionState,
@@ -1036,7 +1170,7 @@ func loadCheckpointTransition(
 		&transition.FailureCode,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
-		return checkpointTransition{}, ErrNotFound
+		return checkpointTransition{}, nodeFenceError(ctx, tx, nodeID, incarnationID)
 	}
 	return transition, err
 }
@@ -1052,7 +1186,7 @@ func validateCheckpointFence(transition checkpointTransition, attemptID string, 
 	if transition.RequestState != string(domain.RequestRunning) && transition.RequestState != string(domain.RequestWaitingInput) {
 		return fmt.Errorf("%w: request is already %s", ErrConflict, transition.RequestState)
 	}
-	if transition.SessionState != string(domain.SessionActive) || transition.NodeState != "busy" {
+	if transition.SessionState != string(domain.SessionActive) || (transition.NodeState != "busy" && transition.NodeState != "draining") {
 		return fmt.Errorf("%w: session or node no longer accepts checkpoint completion", ErrConflict)
 	}
 	if transition.TerminalRequestState != string(domain.RequestCompleted) &&
@@ -1070,7 +1204,7 @@ func validateCheckpointFence(transition checkpointTransition, attemptID string, 
 // the session restore point and only then makes the Request terminal.
 func (s *Store) CommitCheckpoint(
 	ctx context.Context,
-	nodeID, attemptID, checkpointID string,
+	nodeID, incarnationID, attemptID, checkpointID string,
 	commit CheckpointCommit,
 ) error {
 	if commit.Generation <= 0 || !validSHA256Digest(commit.WorkspaceManifestDigest) ||
@@ -1085,7 +1219,7 @@ func (s *Store) CommitCheckpoint(
 	}
 	defer tx.Rollback()
 
-	transition, err := loadCheckpointTransition(ctx, tx, nodeID, attemptID, checkpointID)
+	transition, err := loadCheckpointTransition(ctx, tx, nodeID, incarnationID, attemptID, checkpointID)
 	if err != nil {
 		return err
 	}
@@ -1138,7 +1272,8 @@ func (s *Store) CommitCheckpoint(
 		return fmt.Errorf("%w: session attempt fence changed", ErrConflict)
 	}
 	result, err = tx.ExecContext(ctx, `
-		UPDATE execution_nodes SET state = 'ready', active_attempt_id = NULL, updated_at = now()
+		UPDATE execution_nodes SET state = CASE WHEN drain_requested_at IS NULL THEN 'ready' ELSE 'draining' END,
+			active_attempt_id = NULL, drained_at = CASE WHEN drain_requested_at IS NULL THEN NULL ELSE now() END, updated_at = now()
 		WHERE id = $1 AND active_attempt_id = $2`, nodeID, attemptID)
 	if err != nil {
 		return err
@@ -1193,7 +1328,7 @@ func checkpointManifestKey(digest string) string {
 // previous committed restore point.
 func (s *Store) FailCheckpoint(
 	ctx context.Context,
-	nodeID, attemptID, checkpointID string,
+	nodeID, incarnationID, attemptID, checkpointID string,
 	failure CheckpointFailure,
 ) error {
 	if failure.Generation <= 0 || failure.FailureCode == "" {
@@ -1204,7 +1339,7 @@ func (s *Store) FailCheckpoint(
 		return err
 	}
 	defer tx.Rollback()
-	transition, err := loadCheckpointTransition(ctx, tx, nodeID, attemptID, checkpointID)
+	transition, err := loadCheckpointTransition(ctx, tx, nodeID, incarnationID, attemptID, checkpointID)
 	if err != nil {
 		return err
 	}
@@ -1259,7 +1394,8 @@ func failCheckpointTransaction(
 		nodeState = "offline"
 	}
 	result, err = tx.ExecContext(ctx, `
-		UPDATE execution_nodes SET state = $3, active_attempt_id = NULL, updated_at = now()
+		UPDATE execution_nodes SET state = CASE WHEN $3 = 'offline' THEN 'offline' WHEN drain_requested_at IS NOT NULL THEN 'draining' ELSE 'ready' END,
+			active_attempt_id = NULL, drained_at = CASE WHEN $3 <> 'offline' AND drain_requested_at IS NOT NULL THEN now() ELSE drained_at END, updated_at = now()
 		WHERE id = $1 AND active_attempt_id = $2`, transition.NodeID, attemptID, nodeState)
 	if err != nil {
 		return err
@@ -1298,7 +1434,7 @@ func failCheckpointTransaction(
 	return tx.Commit()
 }
 
-// ReconcileOneStaleNode fences one busy node whose heartbeats have expired.
+// ReconcileOneStaleNode fences one active node whose heartbeats have expired.
 // It is intentionally one-at-a-time so multiple control-plane replicas can use
 // SKIP LOCKED without contending on the whole fleet.
 func (s *Store) ReconcileOneStaleNode(ctx context.Context, staleBefore time.Time) error {
@@ -1320,7 +1456,9 @@ func (s *Store) ReconcileOneStaleNode(ctx context.Context, staleBefore time.Time
 		JOIN requests r ON r.attempt_id = a.id
 		LEFT JOIN checkpoints latest
 		  ON latest.id = s.latest_checkpoint_id AND latest.session_id = s.id
-		WHERE n.state = 'busy' AND n.last_heartbeat_at < $1
+		WHERE n.state IN ('busy', 'draining')
+		  AND n.active_attempt_id IS NOT NULL
+		  AND n.last_heartbeat_at < $1
 		ORDER BY n.last_heartbeat_at, n.id
 		FOR UPDATE OF n, a, s, r SKIP LOCKED
 		LIMIT 1`, staleBefore).Scan(
@@ -1381,6 +1519,28 @@ func (s *Store) ReconcileOneStaleNode(ctx context.Context, staleBefore time.Time
 		return err
 	}
 	return tx.Commit()
+}
+
+// ReconcileOneStaleIdleNode makes the persisted fleet state honest for an idle
+// process that stopped heartbeating. Busy/checkpointing nodes use the stronger
+// attempt-loss transition above.
+func (s *Store) ReconcileOneStaleIdleNode(ctx context.Context, staleBefore time.Time) error {
+	result, err := s.db.ExecContext(ctx, `
+		WITH candidate AS (
+			SELECT id FROM execution_nodes
+			WHERE state IN ('ready', 'draining') AND active_attempt_id IS NULL AND last_heartbeat_at < $1
+			ORDER BY last_heartbeat_at, id
+			FOR UPDATE SKIP LOCKED LIMIT 1
+		)
+		UPDATE execution_nodes n SET state = 'offline', drained_at = COALESCE(drained_at, now()), updated_at = now()
+		FROM candidate WHERE n.id = candidate.id`, staleBefore)
+	if err != nil {
+		return err
+	}
+	if rows, _ := result.RowsAffected(); rows == 0 {
+		return ErrNoWork
+	}
+	return nil
 }
 
 func (s *Store) ListNativeEvents(ctx context.Context, sessionID string, after int64, limit int) ([]NativeEvent, error) {

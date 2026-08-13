@@ -9,6 +9,12 @@ The eventual product runs Claude Code, Codex, Pi, or a custom Linux process in a
 - Create and inspect a durable session in PostgreSQL.
 - Submit multiple raw Linux-process, Pi, or Claude Code requests to that session.
 - Schedule each request onto an execution node outside Kubernetes.
+- Register multiple execution-node processes with immutable execution profiles
+  and place a session only on nodes that exactly match its pinned profile.
+- Fence every internal node mutation to a random process incarnation, so a
+  restarted node agent cannot accept or mutate its predecessor's work.
+- Drain a node without assigning new work while its active attempt reaches the
+  checkpoint boundary, then take the empty node offline.
 - Boot a fresh Firecracker microVM per request and communicate over VSOCK.
 - Replay the guest's native JSON records over SSE without normalization.
 - Send UTF-8 stdin, EOF, or cancellation to a running request.
@@ -36,6 +42,25 @@ digests in PostgreSQL. Only that atomic commit advances
 `latest_checkpoint_id`, applies the terminal Request outcome, and releases the
 session and node. A later attempt verifies the manifest, compressed blob, and
 materialized ext4 digest before boot.
+
+On first placement the scheduler pins the selected node's sealed execution
+profile to the `AgentSession`. The same full profile is persisted on every
+`ExecutionAttempt`, sent to the node before boot, and embedded in every new
+checkpoint manifest. Architecture, guest kernel and image bytes, guest supervisor and
+protocol, workspace format, and harness versions therefore remain one exact
+compatibility chain across nodes. A version-1 manifest without a profile is
+accepted only to upgrade existing pre-release checkpoints; all new manifests
+are version 2 and require exact profile equality.
+
+A node ID is stable, but each node-agent process has a random incarnation ID.
+Every internal registration, heartbeat, command, event, drain/offline call,
+and checkpoint result is fenced by that incarnation. The ID is not a secret or
+an authentication mechanism; it prevents an old process from mutating work
+after a replacement incarnation owns the node.
+
+Process termination is not a graceful drain. A maintenance or scale-in
+controller must request drain, wait for the active checkpoint boundary, mark
+the empty node offline, and then stop the node agent or host.
 
 MinIO is included solely as S3-compatible local development infrastructure.
 Production execution nodes use an organization-owned S3 bucket or compatible
@@ -130,8 +155,19 @@ make mvp-smoke
     storage and cold-restores the marker in a distinct attempt;
 20. the second attempt names the prior checkpoint as its restore source and
     advances to a newer checkpoint with ordered lifecycle records; and
-21. checkpoint credentials are absent from the node environment, execution
+21. the session, attempt, registered node, and version-2 manifest contain one
+    exact execution-profile revision, while the attempt is owned by the
+    registered node incarnation; and
+22. checkpoint credentials are absent from the node environment, execution
     data, service definition and logs, and native replay.
+
+Changes to multi-node placement, execution profiles, fencing, or draining also
+require a two-host acceptance proof. Node A must commit Request 1, then be
+drained and unavailable; node B, with no copy of A's mutable workspace or
+cache, must restore that exact checkpoint from shared object storage for
+Request 2. The database must show distinct node, incarnation, and attempt IDs,
+one pinned profile revision, the exact restore pointer, and a newer committed
+checkpoint. A second attempt on the same host is not cross-node proof.
 
 The API is available at `http://127.0.0.1:18080` after startup. Its implemented contract is [api/openapi/v1.yaml](api/openapi/v1.yaml).
 
@@ -146,12 +182,14 @@ make pi-lab-setup             # compatibility alias for the shared relay setup
 make claude-lab-setup         # compatibility alias for the shared relay setup
 make node-deploy    # rebuild/install/restart the Lima node agent
 make node-status    # inspect the node-agent systemd unit
+make two-node-lab-setup  # prepare an independent, stopped second Lima node
 make smoke          # verify Kubernetes workloads and ExecutionPool
 make raw-smoke      # run the raw-process Firecracker proof
 make pi-smoke       # run the two-microVM Pi continuation proof
 make claude-code-smoke  # run the two-microVM Claude Code continuation proof
 make model-relay-smoke  # run all suites plus credential/firewall assertions
 make checkpoint-smoke   # run the portable object-store cold-restore proof
+make two-node-smoke     # restore a checkpoint after stopping node A entirely
 make mvp-smoke      # run relay-aware and portable-checkpoint proofs
 ```
 
@@ -160,7 +198,10 @@ Every Kubernetes command pins `--context rancher-desktop`. The safety script als
 ## Honest MVP limits
 
 - raw-process, Pi, and Claude Code harnesses only; the Codex adapter comes later;
-- one fixed ARM64 Lima execution node with one active attempt;
+- each execution node has capacity for one active attempt; the standard local
+  topology and `make mvp-smoke` still use one fixed ARM64 Lima node, while the
+  control plane's placement, profile, incarnation, and drain foundations are
+  multi-node aware;
 - checkpoints use one full compressed ext4 image per executed Request; no
   changed-block layers, periodic sealing, retention, garbage collection, or
   mid-request CPU/RAM recovery yet;
@@ -175,4 +216,6 @@ Every Kubernetes command pins `--context rancher-desktop`. The safety script als
 
 Design decisions are recorded under [docs/adr](docs/adr), including the
 portable Request-boundary checkpoint contract in
-[ADR 0006](docs/adr/0006-portable-content-addressed-workspace-checkpoints.md).
+[ADR 0006](docs/adr/0006-portable-content-addressed-workspace-checkpoints.md)
+and multi-node compatibility and fencing in
+[ADR 0007](docs/adr/0007-execution-profile-incarnation-drain.md).

@@ -88,11 +88,17 @@ checkpoint_row_for_request() {
 		SELECT c.id, c.generation, c.attempt_id,
 		       c.workspace_manifest_digest, c.workspace_manifest_key,
 		       c.workspace_object_digest, c.workspace_object_size_bytes,
-		       COALESCE(a.restored_checkpoint_id, 'none')
+		       COALESCE(a.restored_checkpoint_id, 'none'),
+		       a.execution_profile->>'revision',
+		       s.execution_profile->>'revision',
+		       en.execution_profile->>'revision',
+		       a.node_incarnation_id,
+		       en.incarnation_id
 		FROM requests r
 		JOIN execution_attempts a ON a.id = r.attempt_id
 		JOIN checkpoints c ON c.attempt_id = a.id
 		JOIN agent_sessions s ON s.id = r.session_id
+		JOIN execution_nodes en ON en.id = a.node_id
 		JOIN node_commands n ON n.attempt_id = a.id AND n.kind = 'checkpoint.create'
 		WHERE r.session_id = '$session_id' AND r.id = '$request_id'
 		  AND r.state = 'completed' AND a.state = 'stopped'
@@ -166,7 +172,7 @@ old_ifs=$IFS
 IFS='|'
 set -- $first_row
 IFS=$old_ifs
-[ "$#" -eq 8 ] || {
+[ "$#" -eq 13 ] || {
 	echo "request completion was not atomically gated by one committed checkpoint" >&2
 	exit 1
 }
@@ -178,12 +184,27 @@ manifest_key=$5
 object_digest=$6
 object_size=$7
 first_restored=$8
+attempt_profile_revision=$9
+session_profile_revision=${10}
+node_profile_revision=${11}
+attempt_incarnation=${12}
+node_incarnation=${13}
 validate_id chk "$first_checkpoint"
 validate_id att "$first_attempt"
 validate_digest manifest "$manifest_digest"
 validate_digest object "$object_digest"
 [ "$first_generation" -gt 0 ] && [ "$object_size" -gt 0 ] && [ "$first_restored" = none ] || {
 	echo "first checkpoint metadata was not a valid initial restore point" >&2
+	exit 1
+}
+validate_digest attempt-profile "$attempt_profile_revision"
+[ "$attempt_profile_revision" = "$session_profile_revision" ] && \
+	[ "$attempt_profile_revision" = "$node_profile_revision" ] || {
+	echo "session, attempt, and execution node did not share one pinned execution profile" >&2
+	exit 1
+}
+[ -n "$attempt_incarnation" ] && [ "$attempt_incarnation" = "$node_incarnation" ] || {
+	echo "attempt was not fenced to the execution node incarnation that ran it" >&2
 	exit 1
 }
 manifest_hex=${manifest_digest#sha256:}
@@ -212,7 +233,12 @@ workspace_backup="/var/lib/ampule/sessions/$session_id/workspace.ext4.$run_token
 manifest_json=$(limactl shell "$lima_instance" -- sudo cat "$manifest_cache")
 printf '%s' "$manifest_json" | jq -e \
 	--arg digest "$object_digest" --arg key "$object_key" --argjson size "$object_size" \
-	'.blob.digest == $digest and .blob.key == $key and .blob.size_bytes == $size and .workspace.format == "ext4"' >/dev/null
+	--arg profile_revision "$attempt_profile_revision" \
+	'.schema_version == 2 and
+	 .media_type == "application/vnd.ampule.workspace-checkpoint.v2+json" and
+	 .blob.digest == $digest and .blob.key == $key and .blob.size_bytes == $size and
+	 .workspace.format == "ext4" and
+	 .execution_profile.revision == $profile_revision' >/dev/null
 workspace_digest=$(printf '%s' "$manifest_json" | jq -er .workspace.digest)
 validate_digest workspace "$workspace_digest"
 [ "$(file_digest_in_lima "$workspace_path")" = "$workspace_digest" ] || {
@@ -255,7 +281,7 @@ old_ifs=$IFS
 IFS='|'
 set -- $second_row
 IFS=$old_ifs
-[ "$#" -eq 8 ] || {
+[ "$#" -eq 13 ] || {
 	echo "second request completion was not atomically gated by one committed checkpoint" >&2
 	exit 1
 }
@@ -263,12 +289,22 @@ second_checkpoint=$1
 second_generation=$2
 second_attempt=$3
 second_restored=$8
+second_attempt_profile_revision=$9
+second_session_profile_revision=${10}
+second_node_profile_revision=${11}
+second_attempt_incarnation=${12}
+second_node_incarnation=${13}
 validate_id chk "$second_checkpoint"
 validate_id att "$second_attempt"
 [ "$second_attempt" != "$first_attempt" ] && \
 	[ "$second_checkpoint" != "$first_checkpoint" ] && \
 	[ "$second_generation" -gt "$first_generation" ] && \
-	[ "$second_restored" = "$first_checkpoint" ] || {
+	[ "$second_restored" = "$first_checkpoint" ] && \
+	[ "$second_attempt_profile_revision" = "$attempt_profile_revision" ] && \
+	[ "$second_session_profile_revision" = "$attempt_profile_revision" ] && \
+	[ "$second_node_profile_revision" = "$attempt_profile_revision" ] && \
+	[ -n "$second_attempt_incarnation" ] && \
+	[ "$second_attempt_incarnation" = "$second_node_incarnation" ] || {
 	echo "the next attempt did not restore the exact prior checkpoint and advance it" >&2
 	exit 1
 }

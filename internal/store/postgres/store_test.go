@@ -73,6 +73,7 @@ func TestMarshalAttemptStartIncludesPiHarnessAndNativeInput(t *testing.T) {
 		json.RawMessage(`{"message":"inspect this repository","provider":"anthropic","model":"claude-sonnet-4-5"}`),
 		&domain.ModelBinding{RouteID: "pi-local", Revision: "sha256:test", Protocol: "openai-chat-completions", DefaultModel: "claude-sonnet-4-5", AllowedModels: []string{"claude-sonnet-4-5"}},
 		nil,
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -102,6 +103,7 @@ func TestMarshalAttemptStartIncludesClaudeCodeHarnessAndNativeInput(t *testing.T
 		json.RawMessage(`{"message":"continue the implementation","model":"claude-sonnet-4-5"}`),
 		&domain.ModelBinding{RouteID: "claude-local", Revision: "sha256:test", Protocol: "anthropic-messages", DefaultModel: "claude-sonnet-4-5", AllowedModels: []string{"claude-sonnet-4-5"}},
 		nil,
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -122,7 +124,7 @@ func TestMarshalAttemptStartIncludesClaudeCodeHarnessAndNativeInput(t *testing.T
 }
 
 func TestMarshalAttemptStartOmitsBindingForRawProcess(t *testing.T) {
-	payload, err := marshalAttemptStart("att_3", "ses_3", "req_3", 1, "raw-process", json.RawMessage(`{"argv":["true"]}`), nil, nil)
+	payload, err := marshalAttemptStart("att_3", "ses_3", "req_3", 1, "raw-process", json.RawMessage(`{"argv":["true"]}`), nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +143,7 @@ func TestMarshalAttemptStartIncludesWorkspaceRestore(t *testing.T) {
 	}
 	payload, err := marshalAttemptStart(
 		"att_4", "ses_4", "req_4", 2, "raw-process",
-		json.RawMessage(`{"argv":["true"]}`), nil, restore,
+		json.RawMessage(`{"argv":["true"]}`), nil, nil, restore,
 	)
 	if err != nil {
 		t.Fatal(err)
