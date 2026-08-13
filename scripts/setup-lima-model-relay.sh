@@ -46,6 +46,21 @@ limactl shell "$lima_instance" -- sudo sh -ec '
 		chown root:root "$path"
 		chmod 0600 "$path"
 	done
+	ensure_local_credential() {
+		path=/etc/ampule/credentials/$1
+		expected=$2
+		if [ ! -e "$path" ]; then
+			umask 077
+			printf %s "$expected" >"$path"
+		elif [ ! -s "$path" ] || ! test "$(cat "$path")" = "$expected"; then
+			echo "existing local development credential $path does not match the Helm deployment" >&2
+			exit 1
+		fi
+	}
+	ensure_local_credential checkpoint-access-key ampule-local-checkpoints
+	ensure_local_credential checkpoint-secret-key ampule-local-checkpoints-only
+	chown root:root /etc/ampule/credentials/checkpoint-access-key /etc/ampule/credentials/checkpoint-secret-key
+	chmod 0600 /etc/ampule/credentials/checkpoint-access-key /etc/ampule/credentials/checkpoint-secret-key
 '
 limactl shell "$lima_instance" -- sudo install -m 0755 "$remote_stage/setup-host-only-network.sh" /usr/local/libexec/ampule/setup-host-only-network
 limactl shell "$lima_instance" -- sudo install -m 0755 "$remote_stage/install-mock-llm.sh" /usr/local/libexec/ampule/install-mock-llm

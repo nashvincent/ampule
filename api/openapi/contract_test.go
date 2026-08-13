@@ -88,3 +88,20 @@ func TestPublicModelBindingDoesNotExposeRouteTransportOrCredentials(t *testing.T
 		}
 	}
 }
+
+func TestTerminalRequestDocumentsPortableCheckpointBoundary(t *testing.T) {
+	contents, err := os.ReadFile("v1.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contract := string(contents)
+	for _, marker := range []string{
+		"Latest atomically committed, portable workspace restore point",
+		"a terminal state is published only",
+		"workspace checkpoint is durably committed",
+	} {
+		if !strings.Contains(contract, marker) {
+			t.Errorf("checkpoint durability contract is missing %q", marker)
+		}
+	}
+}

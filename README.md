@@ -12,7 +12,10 @@ The eventual product runs Claude Code, Codex, Pi, or a custom Linux process in a
 - Boot a fresh Firecracker microVM per request and communicate over VSOCK.
 - Replay the guest's native JSON records over SSE without normalization.
 - Send UTF-8 stdin, EOF, or cancellation to a running request.
-- Preserve the session's ext4 `/workspace` across disposable microVMs.
+- Commit the session's ext4 `/workspace` to a content-addressed object-store
+  checkpoint before exposing an executed Request as terminal.
+- Cold-restore the latest committed checkpoint into a fresh mutable disk
+  without trusting stale node-local session or cache state.
 - Pause and resume at request boundaries.
 - Run Pi 0.84.1 from the immutable guest image and preserve its native session files under `/workspace/.ampule/pi`.
 - Continue the same Pi conversation in a replacement microVM and replay Pi's native JSONL as `event: harness` records.
@@ -25,13 +28,27 @@ The eventual product runs Claude Code, Codex, Pi, or a custom Linux process in a
 - Restrict credentialed relay traffic to the selected protocol's inference endpoint and allowed model, with small per-attempt concurrency/rate circuit breakers.
 - Restrict guest-to-host traffic at the TAP to relay port `18083`; IPv6 is disabled on both sides so link-local traffic cannot bypass the policy, and the upstream mocks, Lima SSH, and every other listening host service are unreachable from a guest.
 
-The guest calls `sync()` before `run.exited`. That terminal event therefore means the workspace boundary is durable on the local execution node before Firecracker is torn down.
+The guest calls `sync()` before `run.exited`, but that event is not the public
+durability boundary. The Request remains nonterminal and its attempt remains
+fenced while the node tears down Firecracker, deterministically compresses the
+closed ext4 disk, uploads the immutable blob and manifest, and commits their
+digests in PostgreSQL. Only that atomic commit advances
+`latest_checkpoint_id`, applies the terminal Request outcome, and releases the
+session and node. A later attempt verifies the manifest, compressed blob, and
+materialized ext4 digest before boot.
+
+MinIO is included solely as S3-compatible local development infrastructure.
+Production execution nodes use an organization-owned S3 bucket or compatible
+service, with endpoint, bucket, and node-local credentials kept outside the
+guest. The control plane stores only checkpoint metadata; storage credentials
+never enter VSOCK, `/workspace`, native replay, or node commands.
 
 ## Local topology
 
 ```text
 Rancher Desktop Kubernetes
-├── session-api ── PostgreSQL
+├── session-api ── PostgreSQL (checkpoint metadata and restore pointer)
+├── MinIO checkpoint store (local development only, port 19090)
 └── execution-pool-operator ── watches ExecutionPool
           ↑ outbound HTTP polling
 Lima firecracker-lab (not a Kubernetes node)
@@ -40,12 +57,14 @@ Lima firecracker-lab (not a Kubernetes node)
 ├── model relay on TAP 172.16.0.1:18083
 │   ├── Unix control socket: bind source IP + attempt to one route revision
 │   └── systemd credentials: inject upstream authority outside the microVM
-└── ampule-node-agent + firewalled host-only TAP 172.16.0.0/30
-    └── Firecracker → one request microVM at a time
-        ├── immutable Ampule guest image
-        ├── VSOCK guest supervisor
-        ├── persistent per-session /workspace disk
-        └── Pi or Claude Code → assigned relay path only
+└── ampule-node-agent + node-owned object-store credentials
+    ├── immutable content-addressed checkpoint cache
+    └── firewalled host-only TAP 172.16.0.0/30
+        └── Firecracker → one request microVM at a time
+            ├── immutable Ampule guest image
+            ├── VSOCK guest supervisor
+            ├── mutable /workspace restored from the committed checkpoint
+            └── Pi or Claude Code → assigned relay path only
 ```
 
 Kubernetes manages the slow infrastructure configuration. Session, request, attempt, command, and native-event truth lives in PostgreSQL—not CRDs.
@@ -76,14 +95,16 @@ The current local service unit names the Lima user and ARM64 artifact paths expl
 
 ```sh
 make check
+make helm-check
 make mvp-up IMAGE_TAG=local
-make model-relay-smoke
+make mvp-smoke
 ```
 
 `make mvp-up` builds the versioned guest image in Lima, builds/deploys the control plane to Rancher Desktop, installs the node agent as a systemd service, and checks the Kubernetes workloads.
 
-`make model-relay-smoke` (also used by `make mvp-smoke`) runs the raw-process,
-Pi, and Claude Code suites sequentially. It boots real microVMs and proves:
+`make model-relay-smoke` runs the raw-process, Pi, and Claude Code suites.
+`make checkpoint-smoke` runs the narrowly scoped portable-checkpoint proof.
+`make mvp-smoke` runs both. They boot real microVMs and prove:
 
 1. request one writes a unique marker to `/workspace`;
 2. request two uses a different attempt and reads that marker;
@@ -101,7 +122,16 @@ Pi, and Claude Code suites sequentially. It boots real microVMs and proves:
 14. a real guest can reach the relay but not SSH or the retired direct model ports, including over IPv6 link-local traffic;
 15. Claude's upstream accepts only the exact node-owned credential injected by the relay;
 16. upstream credentials do not occur in execution data, non-secret configuration, native-event replay, logs, or the node-agent environment; and
-17. no Firecracker process remains after the combined proof.
+17. no Firecracker process remains after the combined proof;
+18. Request completion is gated on an exact committed manifest/object tuple
+    queried from trusted local PostgreSQL;
+19. after only that validated mutable disk is moved aside and only its exact
+    cache blob is corrupted, a restarted node repairs the cache from object
+    storage and cold-restores the marker in a distinct attempt;
+20. the second attempt names the prior checkpoint as its restore source and
+    advances to a newer checkpoint with ordered lifecycle records; and
+21. checkpoint credentials are absent from the node environment, execution
+    data, service definition and logs, and native replay.
 
 The API is available at `http://127.0.0.1:18080` after startup. Its implemented contract is [api/openapi/v1.yaml](api/openapi/v1.yaml).
 
@@ -121,7 +151,8 @@ make raw-smoke      # run the raw-process Firecracker proof
 make pi-smoke       # run the two-microVM Pi continuation proof
 make claude-code-smoke  # run the two-microVM Claude Code continuation proof
 make model-relay-smoke  # run all suites plus credential/firewall assertions
-make mvp-smoke      # alias for the full relay-aware end-to-end proof
+make checkpoint-smoke   # run the portable object-store cold-restore proof
+make mvp-smoke      # run relay-aware and portable-checkpoint proofs
 ```
 
 Every Kubernetes command pins `--context rancher-desktop`. The safety script also requires its API server to be on loopback, so these local targets refuse an EKS or other remote context.
@@ -130,15 +161,18 @@ Every Kubernetes command pins `--context rancher-desktop`. The safety script als
 
 - raw-process, Pi, and Claude Code harnesses only; the Codex adapter comes later;
 - one fixed ARM64 Lima execution node with one active attempt;
-- workspace durability is node-local, not uploaded to S3 and not crash-safe across node loss;
-- no layered checkpoints, periodic dirty-block sealing, or mid-request recovery yet;
+- checkpoints use one full compressed ext4 image per executed Request; no
+  changed-block layers, periodic sealing, retention, garbage collection, or
+  mid-request CPU/RAM recovery yet;
 - Pi and Claude Code use deterministic local model responses; the development credentials prove relay ownership but are not real provider credentials;
 - harness continuation occurs at Request boundaries; mid-request approvals and interactive input are not implemented yet;
 - the guest has no external egress and can reach only the node-local model relay;
 - the first relay slice supports static-header authentication and fixed per-attempt circuit breakers only, not workload identity, mTLS, rotating credentials, tenant quotas, or usage accounting;
 - route and model policy exists, but tenant identity, per-tenant policy, and tenant isolation are not implemented yet;
 - UTF-8 JSON/SSE streams only, not binary PTY/WebSocket traffic;
-- local PostgreSQL credentials and LoadBalancer exposure are development-only;
+- local PostgreSQL and MinIO credentials and LoadBalancer exposure are development-only;
 - close/delete/retention APIs are not implemented in this slice.
 
-Design decisions are recorded under [docs/adr](docs/adr). The next engineering milestone is a content-addressed, asynchronously uploaded workspace checkpoint manifest so a session can cold-resume on another execution node.
+Design decisions are recorded under [docs/adr](docs/adr), including the
+portable Request-boundary checkpoint contract in
+[ADR 0006](docs/adr/0006-portable-content-addressed-workspace-checkpoints.md).

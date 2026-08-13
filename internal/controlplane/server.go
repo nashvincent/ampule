@@ -36,9 +36,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/sessions/{session_id}/pause", s.pauseSession)
 	mux.HandleFunc("POST /v1/sessions/{session_id}/resume", s.resumeSession)
 	mux.HandleFunc("POST /internal/v1/nodes/register", s.registerNode)
+	mux.HandleFunc("POST /internal/v1/nodes/{node_id}/heartbeat", s.heartbeatNode)
 	mux.HandleFunc("GET /internal/v1/nodes/{node_id}/commands", s.claimCommand)
 	mux.HandleFunc("POST /internal/v1/nodes/{node_id}/commands/{command_id}/ack", s.ackCommand)
 	mux.HandleFunc("POST /internal/v1/nodes/{node_id}/attempts/{attempt_id}/events", s.appendEvent)
+	mux.HandleFunc("PUT /internal/v1/nodes/{node_id}/attempts/{attempt_id}/checkpoints/{checkpoint_id}", s.checkpointResult)
 	return requestLogger(s.logger, mux)
 }
 

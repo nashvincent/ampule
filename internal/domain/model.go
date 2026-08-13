@@ -38,6 +38,14 @@ const (
 	AttemptLost          AttemptState = "lost"
 )
 
+type CheckpointState string
+
+const (
+	CheckpointUploading CheckpointState = "uploading"
+	CheckpointCommitted CheckpointState = "committed"
+	CheckpointFailed    CheckpointState = "failed"
+)
+
 type AgentSession struct {
 	ID                 string            `json:"id"`
 	Harness            string            `json:"harness"`
@@ -84,4 +92,28 @@ type ExecutionAttempt struct {
 	StoppedAt            *time.Time   `json:"stopped_at,omitempty"`
 	CreatedAt            time.Time    `json:"created_at"`
 	UpdatedAt            time.Time    `json:"updated_at"`
+}
+
+// WorkspaceRestore is the immutable, non-secret artifact reference passed to
+// an execution node. Object-store authority remains node-local.
+type WorkspaceRestore struct {
+	CheckpointID   string `json:"checkpoint_id"`
+	ManifestDigest string `json:"manifest_digest"`
+	ManifestKey    string `json:"manifest_key"`
+}
+
+type Checkpoint struct {
+	ID                       string          `json:"id"`
+	SessionID                string          `json:"session_id"`
+	AttemptID                string          `json:"attempt_id"`
+	Generation               int64           `json:"generation"`
+	State                    CheckpointState `json:"state"`
+	WorkspaceManifestDigest  string          `json:"workspace_manifest_digest,omitempty"`
+	WorkspaceManifestKey     string          `json:"workspace_manifest_key,omitempty"`
+	WorkspaceObjectDigest    string          `json:"workspace_object_digest,omitempty"`
+	WorkspaceObjectSizeBytes int64           `json:"workspace_object_size_bytes,omitempty"`
+	FailureCode              string          `json:"failure_code,omitempty"`
+	CreatedAt                time.Time       `json:"created_at"`
+	CommittedAt              *time.Time      `json:"committed_at,omitempty"`
+	FailedAt                 *time.Time      `json:"failed_at,omitempty"`
 }

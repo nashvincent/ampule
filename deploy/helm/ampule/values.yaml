@@ -61,3 +61,19 @@ postgres:
   username: ampule
   password: ampule-local-only
   storage: 1Gi
+
+# Local-only S3-compatible checkpoint store. Production deployments point
+# execution nodes at an organization-owned S3 bucket instead of installing it.
+checkpointStore:
+  enabled: true
+  image: quay.io/minio/minio@sha256:54d3d6a0a58fb25b4e9943d1db3828d3b4de44666f911381b4fda57175488194
+  accessKey: ampule-local-checkpoints
+  secretKey: ampule-local-checkpoints-only
+  storage: 2Gi
+  resources:
+    requests:
+      cpu: 25m
+      memory: 96Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi

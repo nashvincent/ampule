@@ -3,12 +3,14 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"reflect"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/ampule-project/ampule/db/migrations"
@@ -22,6 +24,7 @@ var (
 	ErrConflict           = errors.New("conflict")
 	ErrNoWork             = errors.New("no schedulable work")
 	ErrLegacyModelBinding = errors.New("legacy session is missing model binding")
+	ErrInvalidCheckpoint  = errors.New("session latest checkpoint is not restorable")
 )
 
 type Store struct {
@@ -36,17 +39,31 @@ type NodeRegistration struct {
 }
 
 type Command struct {
-	ID        int64           `json:"id"`
-	NodeID    string          `json:"node_id"`
-	AttemptID string          `json:"attempt_id,omitempty"`
-	Kind      string          `json:"kind"`
-	Payload   json.RawMessage `json:"payload"`
+	ID            int64           `json:"id"`
+	NodeID        string          `json:"node_id"`
+	AttemptID     string          `json:"attempt_id,omitempty"`
+	Kind          string          `json:"kind"`
+	Payload       json.RawMessage `json:"payload"`
+	DeliveryCount int             `json:"delivery_count"`
 }
 
 type NativeEvent struct {
 	Sequence int64           `json:"sequence"`
 	Channel  string          `json:"channel"`
 	Payload  json.RawMessage `json:"payload"`
+}
+
+type CheckpointCommit struct {
+	Generation               int64  `json:"generation"`
+	WorkspaceManifestDigest  string `json:"workspace_manifest_digest"`
+	WorkspaceManifestKey     string `json:"workspace_manifest_key"`
+	WorkspaceObjectDigest    string `json:"workspace_object_digest"`
+	WorkspaceObjectSizeBytes int64  `json:"workspace_object_size_bytes"`
+}
+
+type CheckpointFailure struct {
+	Generation  int64  `json:"generation"`
+	FailureCode string `json:"failure_code"`
 }
 
 type guestEvent struct {
@@ -320,26 +337,106 @@ func (s *Store) RegisterNode(ctx context.Context, registration NodeRegistration)
 	if registration.ID == "" || registration.Pool == "" || registration.Architecture == "" || !json.Valid(registration.Capacity) {
 		return fmt.Errorf("invalid node registration")
 	}
-	_, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var activeAttemptID string
+	err = tx.QueryRowContext(ctx, `
+		SELECT COALESCE(active_attempt_id, '') FROM execution_nodes
+		WHERE id = $1 FOR UPDATE`, registration.ID).Scan(&activeAttemptID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO execution_nodes(id, pool, architecture, state, capacity, last_heartbeat_at)
+			VALUES ($1, $2, $3, 'ready', $4, now())`, registration.ID,
+			registration.Pool, registration.Architecture, []byte(registration.Capacity))
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if activeAttemptID != "" {
+		var attemptState, sessionID, requestID string
+		err = tx.QueryRowContext(ctx, `
+			SELECT a.state, a.session_id, r.id
+			FROM execution_attempts a
+			JOIN requests r ON r.attempt_id = a.id
+			WHERE a.id = $1 FOR UPDATE OF a, r`, activeAttemptID).Scan(&attemptState, &sessionID, &requestID)
+		if errors.Is(err, sql.ErrNoRows) {
+			activeAttemptID = ""
+		} else if err != nil {
+			return err
+		} else if attemptState != string(domain.AttemptCheckpointing) {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE requests SET state = 'failed', completed_at = now(), updated_at = now()
+				WHERE id = $1 AND state IN ('accepted', 'running', 'waiting_input')`, requestID); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE execution_attempts SET state = 'lost', stopped_at = now(), updated_at = now()
+				WHERE id = $1`, activeAttemptID); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE agent_sessions SET active_attempt_id = NULL, version = version + 1, updated_at = now()
+				WHERE id = $1 AND active_attempt_id = $2`, sessionID, activeAttemptID); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE node_commands SET state = 'failed', completed_at = now(), error = 'node agent restarted'
+				WHERE attempt_id = $1 AND state IN ('pending', 'delivered')`, activeAttemptID); err != nil {
+				return err
+			}
+			payload, _ := json.Marshal(map[string]any{
+				"request_id": requestID,
+				"event":      "node.agent_restarted",
+			})
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO lifecycle_events(session_id, attempt_id, kind, payload)
+				VALUES ($1, $2, 'attempt.lost', $3)`, sessionID, activeAttemptID, payload); err != nil {
+				return err
+			}
+			activeAttemptID = ""
+		}
+	}
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO execution_nodes(id, pool, architecture, state, capacity, last_heartbeat_at)
 		VALUES ($1, $2, $3, 'ready', $4, now())
 		ON CONFLICT (id) DO UPDATE SET
 			pool = EXCLUDED.pool,
 			architecture = EXCLUDED.architecture,
 			capacity = EXCLUDED.capacity,
-			state = CASE WHEN execution_nodes.active_attempt_id IS NULL THEN 'ready' ELSE 'busy' END,
+			state = CASE WHEN NULLIF($5, '') IS NULL THEN 'ready' ELSE 'busy' END,
+			active_attempt_id = NULLIF($5, ''),
 			last_heartbeat_at = now(),
-			updated_at = now()`, registration.ID, registration.Pool, registration.Architecture, []byte(registration.Capacity))
-	return err
+			updated_at = now()`, registration.ID, registration.Pool, registration.Architecture,
+		[]byte(registration.Capacity), activeAttemptID)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) HeartbeatNode(ctx context.Context, nodeID string) error {
-	result, err := s.db.ExecContext(ctx, `UPDATE execution_nodes SET last_heartbeat_at = now(), updated_at = now() WHERE id = $1`, nodeID)
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE execution_nodes SET last_heartbeat_at = now(), updated_at = now()
+		WHERE id = $1 AND state <> 'offline'`, nodeID)
 	if err != nil {
 		return err
 	}
 	rows, _ := result.RowsAffected()
 	if rows == 0 {
+		var exists bool
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM execution_nodes WHERE id = $1)`, nodeID).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			return fmt.Errorf("%w: execution node %s is offline and must re-register", ErrConflict, nodeID)
+		}
 		return ErrNotFound
 	}
 	return nil
@@ -352,17 +449,30 @@ func (s *Store) ScheduleOne(ctx context.Context) error {
 	}
 	defer tx.Rollback()
 
-	var requestID, sessionID, harness string
+	var requestID, sessionID, harness, latestCheckpointID string
+	var restoreCheckpointID, restoreManifestDigest, restoreManifestKey sql.NullString
 	var input, bindingJSON []byte
 	err = tx.QueryRowContext(ctx, `
-		SELECT r.id, r.session_id, r.native_input, s.harness, s.model_binding
+		SELECT r.id, r.session_id, r.native_input, s.harness, s.model_binding,
+		       COALESCE(s.latest_checkpoint_id, ''), c.id,
+		       c.workspace_manifest_digest, c.workspace_manifest_key
 		FROM requests r
 		JOIN agent_sessions s ON s.id = r.session_id
+		LEFT JOIN checkpoints c
+		  ON c.id = s.latest_checkpoint_id
+		 AND c.session_id = s.id
+		 AND c.state = 'committed'
+		 AND c.workspace_manifest_digest IS NOT NULL
+		 AND c.workspace_manifest_key IS NOT NULL
 		WHERE r.state = 'accepted' AND r.attempt_id IS NULL AND s.state = 'active' AND s.active_attempt_id IS NULL
 		  AND (s.harness = 'raw-process' OR s.model_binding IS NOT NULL)
+		  AND (s.latest_checkpoint_id IS NULL OR c.id IS NOT NULL)
 		ORDER BY r.created_at, r.id
 		FOR UPDATE OF r, s SKIP LOCKED
-		LIMIT 1`).Scan(&requestID, &sessionID, &input, &harness, &bindingJSON)
+		LIMIT 1`).Scan(
+		&requestID, &sessionID, &input, &harness, &bindingJSON, &latestCheckpointID,
+		&restoreCheckpointID, &restoreManifestDigest, &restoreManifestKey,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		var legacySessionID, legacyHarness string
 		legacyErr := tx.QueryRowContext(ctx, `
@@ -379,10 +489,35 @@ func (s *Store) ScheduleOne(ctx context.Context) error {
 		if !errors.Is(legacyErr, sql.ErrNoRows) {
 			return legacyErr
 		}
+		var invalidSessionID, invalidCheckpointID string
+		invalidErr := tx.QueryRowContext(ctx, `
+			SELECT s.id, s.latest_checkpoint_id
+			FROM requests r
+			JOIN agent_sessions s ON s.id = r.session_id
+			LEFT JOIN checkpoints c
+			  ON c.id = s.latest_checkpoint_id
+			 AND c.session_id = s.id
+			 AND c.state = 'committed'
+			 AND c.workspace_manifest_digest IS NOT NULL
+			 AND c.workspace_manifest_key IS NOT NULL
+			WHERE r.state = 'accepted' AND r.attempt_id IS NULL
+			  AND s.state = 'active' AND s.active_attempt_id IS NULL
+			  AND s.latest_checkpoint_id IS NOT NULL AND c.id IS NULL
+			ORDER BY r.created_at, r.id
+			LIMIT 1`).Scan(&invalidSessionID, &invalidCheckpointID)
+		if invalidErr == nil {
+			return fmt.Errorf("%w: session %s references checkpoint %s", ErrInvalidCheckpoint, invalidSessionID, invalidCheckpointID)
+		}
+		if !errors.Is(invalidErr, sql.ErrNoRows) {
+			return invalidErr
+		}
 		return ErrNoWork
 	}
 	if err != nil {
 		return err
+	}
+	if latestCheckpointID != "" && !restoreCheckpointID.Valid {
+		return fmt.Errorf("%w: session %s references checkpoint %s", ErrInvalidCheckpoint, sessionID, latestCheckpointID)
 	}
 
 	var nodeID string
@@ -408,8 +543,12 @@ func (s *Store) ScheduleOne(ctx context.Context) error {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO execution_attempts(id, session_id, generation, state, node_id, supervisor_version, guest_protocol_version)
-		VALUES ($1, $2, $3, 'provisioning', $4, 'prototype-v0.5', 'vsock-jsonl-demo-v1')`, attemptID, sessionID, generation, nodeID); err != nil {
+		INSERT INTO execution_attempts(
+			id, session_id, generation, state, node_id, restored_checkpoint_id,
+			supervisor_version, guest_protocol_version
+		)
+		VALUES ($1, $2, $3, 'provisioning', $4, NULLIF($5, ''), 'prototype-v0.5', 'vsock-jsonl-demo-v1')`,
+		attemptID, sessionID, generation, nodeID, restoreCheckpointID.String); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE requests SET attempt_id = $2, updated_at = now() WHERE id = $1`, requestID, attemptID); err != nil {
@@ -425,7 +564,15 @@ func (s *Store) ScheduleOne(ctx context.Context) error {
 	if err := decodeModelBinding(bindingJSON, &binding); err != nil {
 		return err
 	}
-	payload, err := marshalAttemptStart(attemptID, sessionID, requestID, generation, harness, input, binding)
+	var restore *domain.WorkspaceRestore
+	if restoreCheckpointID.Valid {
+		restore = &domain.WorkspaceRestore{
+			CheckpointID:   restoreCheckpointID.String,
+			ManifestDigest: restoreManifestDigest.String,
+			ManifestKey:    restoreManifestKey.String,
+		}
+	}
+	payload, err := marshalAttemptStart(attemptID, sessionID, requestID, generation, harness, input, binding, restore)
 	if err != nil {
 		return err
 	}
@@ -438,7 +585,14 @@ func (s *Store) ScheduleOne(ctx context.Context) error {
 	return tx.Commit()
 }
 
-func marshalAttemptStart(attemptID, sessionID, requestID string, generation int64, harness string, input json.RawMessage, binding *domain.ModelBinding) ([]byte, error) {
+func marshalAttemptStart(
+	attemptID, sessionID, requestID string,
+	generation int64,
+	harness string,
+	input json.RawMessage,
+	binding *domain.ModelBinding,
+	restore *domain.WorkspaceRestore,
+) ([]byte, error) {
 	payload := map[string]any{
 		"attempt_id": attemptID,
 		"session_id": sessionID,
@@ -449,6 +603,9 @@ func marshalAttemptStart(attemptID, sessionID, requestID string, generation int6
 	}
 	if binding != nil {
 		payload["model_binding"] = binding
+	}
+	if restore != nil {
+		payload["workspace_restore"] = restore
 	}
 	return json.Marshal(payload)
 }
@@ -501,8 +658,8 @@ func (s *Store) ClaimCommand(ctx context.Context, nodeID string) (Command, error
 			state = 'delivered', delivery_count = delivery_count + 1,
 			delivered_at = now(), lease_expires_at = now() + interval '30 seconds'
 		FROM candidate WHERE c.id = candidate.id
-		RETURNING c.id, c.node_id, COALESCE(c.attempt_id, ''), c.kind, c.payload`, nodeID).Scan(
-		&command.ID, &command.NodeID, &command.AttemptID, &command.Kind, &command.Payload,
+		RETURNING c.id, c.node_id, COALESCE(c.attempt_id, ''), c.kind, c.payload, c.delivery_count`, nodeID).Scan(
+		&command.ID, &command.NodeID, &command.AttemptID, &command.Kind, &command.Payload, &command.DeliveryCount,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Command{}, ErrNoWork
@@ -514,12 +671,44 @@ func (s *Store) ClaimCommand(ctx context.Context, nodeID string) (Command, error
 }
 
 func (s *Store) AckCommand(ctx context.Context, nodeID string, commandID int64, commandErr string) error {
+	if commandErr != "" {
+		var kind, attemptID, checkpointID string
+		var generation int64
+		err := s.db.QueryRowContext(ctx, `
+			SELECT c.kind, COALESCE(c.attempt_id, ''),
+			       COALESCE(k.id, ''), COALESCE(k.generation, 0)
+			FROM node_commands c
+			LEFT JOIN checkpoints k ON k.attempt_id = c.attempt_id
+			WHERE c.id = $1 AND c.node_id = $2`, commandID, nodeID).Scan(
+			&kind, &attemptID, &checkpointID, &generation,
+		)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if kind == "checkpoint.create" {
+			// Durable identity comes from the checkpoint row, not the command
+			// payload. That lets a newer control plane safely release the fence
+			// when an older node rejects an unknown or changed wire shape.
+			if checkpointID == "" || generation <= 0 || attemptID == "" {
+				return fmt.Errorf("%w: checkpoint command %d has no durable checkpoint identity", ErrConflict, commandID)
+			}
+			return s.FailCheckpoint(ctx, nodeID, attemptID, checkpointID, CheckpointFailure{
+				Generation: generation, FailureCode: "checkpoint_command_failed",
+			})
+		}
+	}
 	state := "completed"
 	if commandErr != "" {
 		state = "failed"
 	}
 	result, err := s.db.ExecContext(ctx, `
-		UPDATE node_commands SET state = $3, error = NULLIF($4, ''), completed_at = now()
+		UPDATE node_commands SET
+			state = CASE WHEN state IN ('completed', 'failed') THEN state ELSE $3 END,
+			error = CASE WHEN state IN ('completed', 'failed') THEN error ELSE NULLIF($4, '') END,
+			completed_at = COALESCE(completed_at, now())
 		WHERE id = $1 AND node_id = $2`, commandID, nodeID, state, commandErr)
 	if err != nil {
 		return err
@@ -532,11 +721,11 @@ func (s *Store) AckCommand(ctx context.Context, nodeID string, commandID int64, 
 }
 
 func (s *Store) QueueControl(ctx context.Context, sessionID, requestID, token, kind string, payload json.RawMessage) error {
-	var nodeID, attemptID, state string
+	var nodeID, attemptID, state, attemptState string
 	err := s.db.QueryRowContext(ctx, `
-		SELECT a.node_id, a.id, r.state
+		SELECT a.node_id, a.id, r.state, a.state
 		FROM requests r JOIN execution_attempts a ON a.id = r.attempt_id
-		WHERE r.session_id = $1 AND r.id = $2`, sessionID, requestID).Scan(&nodeID, &attemptID, &state)
+		WHERE r.session_id = $1 AND r.id = $2`, sessionID, requestID).Scan(&nodeID, &attemptID, &state, &attemptState)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -557,7 +746,8 @@ func (s *Store) QueueControl(ctx context.Context, sessionID, requestID, token, k
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if state != string(domain.RequestRunning) && state != string(domain.RequestWaitingInput) {
+	if (state != string(domain.RequestRunning) && state != string(domain.RequestWaitingInput)) ||
+		attemptState != string(domain.AttemptRunning) {
 		return fmt.Errorf("%w: request is not running", ErrConflict)
 	}
 	result, err := s.db.ExecContext(ctx, `
@@ -598,11 +788,22 @@ func (s *Store) AppendNativeEvent(ctx context.Context, nodeID, attemptID string,
 		return 0, err
 	}
 	defer tx.Rollback()
-	var sessionID, requestID string
+	var sessionID, requestID, attemptState, sessionActiveAttemptID, nodeActiveAttemptID string
+	var generation int64
+	var existingTerminalEvent sql.NullString
 	if err := tx.QueryRowContext(ctx, `
-		SELECT a.session_id, r.id FROM execution_attempts a
+		SELECT a.session_id, r.id, a.generation, a.state,
+		       COALESCE(s.active_attempt_id, ''), COALESCE(n.active_attempt_id, ''),
+		       a.terminal_event
+		FROM execution_attempts a
 		JOIN requests r ON r.attempt_id = a.id
-		WHERE a.id = $1 AND a.node_id = $2`, attemptID, nodeID).Scan(&sessionID, &requestID); err != nil {
+		JOIN agent_sessions s ON s.id = a.session_id
+		JOIN execution_nodes n ON n.id = a.node_id
+		WHERE a.id = $1 AND a.node_id = $2
+		FOR UPDATE OF a, r, s, n`, attemptID, nodeID).Scan(
+		&sessionID, &requestID, &generation, &attemptState,
+		&sessionActiveAttemptID, &nodeActiveAttemptID, &existingTerminalEvent,
+	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, ErrNotFound
 		}
@@ -615,7 +816,19 @@ func (s *Store) AppendNativeEvent(ctx context.Context, nodeID, attemptID string,
 		ON CONFLICT (attempt_id, native_sequence) DO NOTHING
 		RETURNING sequence`, sessionID, requestID, attemptID, event.Sequence, channel, []byte(storedPayload)).Scan(&sequence)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, tx.Commit()
+		var existingChannel string
+		var existingPayload []byte
+		if err := tx.QueryRowContext(ctx, `
+			SELECT sequence, channel, payload FROM native_events
+			WHERE attempt_id = $1 AND native_sequence = $2`, attemptID, event.Sequence).Scan(
+			&sequence, &existingChannel, &existingPayload,
+		); err != nil {
+			return 0, err
+		}
+		if existingChannel != channel || !sameJSON(existingPayload, storedPayload) {
+			return 0, fmt.Errorf("%w: native sequence %d was reused with another event", ErrConflict, event.Sequence)
+		}
+		return sequence, tx.Commit()
 	}
 	if err != nil {
 		return 0, err
@@ -623,6 +836,12 @@ func (s *Store) AppendNativeEvent(ctx context.Context, nodeID, attemptID string,
 
 	switch event.Event {
 	case "run.started":
+		if sessionActiveAttemptID != attemptID || nodeActiveAttemptID != attemptID {
+			return 0, fmt.Errorf("%w: attempt %s is no longer current", ErrConflict, attemptID)
+		}
+		if existingTerminalEvent.Valid || (attemptState != string(domain.AttemptProvisioning) && attemptState != string(domain.AttemptBooting)) {
+			return 0, fmt.Errorf("%w: attempt %s cannot start from %s", ErrConflict, attemptID, attemptState)
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE execution_attempts SET state = 'running', started_at = COALESCE(started_at, now()), updated_at = now() WHERE id = $1`, attemptID); err != nil {
 			return 0, err
 		}
@@ -633,39 +852,100 @@ func (s *Store) AppendNativeEvent(ctx context.Context, nodeID, attemptID string,
 		if err != nil {
 			return 0, err
 		}
-	case "run.exited", "run.rejected", "service.transport_lost":
-		requestState := "failed"
-		attemptState := "stopped"
-		lifecycleKind := "attempt.stopped"
-		if event.Event == "run.exited" {
-			var cancellationRequested bool
-			if err := tx.QueryRowContext(ctx, `
-				SELECT EXISTS (
-					SELECT 1 FROM node_commands
-					WHERE attempt_id = $1 AND kind = 'attempt.stop'
-				)`, attemptID).Scan(&cancellationRequested); err != nil {
-				return 0, err
-			}
-			if cancellationRequested {
-				requestState = "cancelled"
-			} else if event.ExitCode == 0 {
-				requestState = "completed"
-			}
+	case "run.exited":
+		if sessionActiveAttemptID != attemptID || nodeActiveAttemptID != attemptID {
+			return 0, fmt.Errorf("%w: attempt %s is no longer current", ErrConflict, attemptID)
 		}
+		if existingTerminalEvent.Valid || attemptState != string(domain.AttemptRunning) {
+			return 0, fmt.Errorf("%w: attempt %s already received a terminal event", ErrConflict, attemptID)
+		}
+		requestState := "failed"
+		var cancellationRequested bool
+		if err := tx.QueryRowContext(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM node_commands
+				WHERE attempt_id = $1 AND kind = 'attempt.stop'
+			)`, attemptID).Scan(&cancellationRequested); err != nil {
+			return 0, err
+		}
+		if cancellationRequested {
+			requestState = "cancelled"
+		} else if event.ExitCode == 0 {
+			requestState = "completed"
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE execution_attempts SET
+				state = 'checkpointing', terminal_event = 'run.exited',
+				terminal_exit_code = $2, terminal_request_state = $3,
+				terminal_native_sequence = $4, terminal_event_sequence = $5,
+				terminal_received_at = now(), updated_at = now()
+			WHERE id = $1`, attemptID, event.ExitCode, requestState, event.Sequence, sequence); err != nil {
+			return 0, err
+		}
+		checkpointID, err := identity.New("chk")
+		if err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO checkpoints(id, session_id, attempt_id, generation, state, native_stream_cursor)
+			VALUES ($1, $2, $3, $4, 'uploading', $5)`,
+			checkpointID, sessionID, attemptID, generation, fmt.Sprint(sequence)); err != nil {
+			return 0, err
+		}
+		commandPayload, err := json.Marshal(map[string]any{
+			"checkpoint_id": checkpointID,
+			"session_id":    sessionID,
+			"attempt_id":    attemptID,
+			"generation":    generation,
+		})
+		if err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO node_commands(node_id, attempt_id, kind, payload)
+			VALUES ($1, $2, 'checkpoint.create', $3)`, nodeID, attemptID, commandPayload); err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE node_commands SET state = 'completed', completed_at = now()
+			WHERE attempt_id = $1 AND kind = 'attempt.start'`, attemptID); err != nil {
+			return 0, err
+		}
+		lifecyclePayload, _ := json.Marshal(map[string]any{"request_id": requestID, "checkpoint_id": checkpointID})
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO lifecycle_events(session_id, attempt_id, kind, payload)
+			VALUES ($1, $2, 'attempt.checkpointing', $3)`, sessionID, attemptID, lifecyclePayload); err != nil {
+			return 0, err
+		}
+	case "run.rejected", "service.transport_lost":
+		if sessionActiveAttemptID != attemptID || nodeActiveAttemptID != attemptID {
+			return 0, fmt.Errorf("%w: attempt %s is no longer current", ErrConflict, attemptID)
+		}
+		if existingTerminalEvent.Valid || attemptState == string(domain.AttemptCheckpointing) ||
+			attemptState == string(domain.AttemptStopped) || attemptState == string(domain.AttemptLost) {
+			return 0, fmt.Errorf("%w: attempt %s already received a terminal event", ErrConflict, attemptID)
+		}
+		attemptTerminalState := string(domain.AttemptStopped)
+		lifecycleKind := "attempt.stopped"
 		if event.Event == "service.transport_lost" {
-			attemptState = "lost"
+			attemptTerminalState = string(domain.AttemptLost)
 			lifecycleKind = "attempt.lost"
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE requests SET state = $2, completed_at = now(), updated_at = now() WHERE id = $1`, requestID, requestState); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE requests SET state = 'failed', completed_at = now(), updated_at = now() WHERE id = $1`, requestID); err != nil {
 			return 0, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE execution_attempts SET state = $2, stopped_at = now(), updated_at = now() WHERE id = $1`, attemptID, attemptState); err != nil {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE execution_attempts SET
+				state = $2, terminal_event = $3, terminal_request_state = 'failed',
+				terminal_native_sequence = $4, terminal_event_sequence = $5,
+				terminal_received_at = now(), stopped_at = now(), updated_at = now()
+			WHERE id = $1`, attemptID, attemptTerminalState, event.Event, event.Sequence, sequence); err != nil {
 			return 0, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE agent_sessions SET active_attempt_id = NULL, updated_at = now() WHERE id = $1`, sessionID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE agent_sessions SET active_attempt_id = NULL, updated_at = now() WHERE id = $1 AND active_attempt_id = $2`, sessionID, attemptID); err != nil {
 			return 0, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE execution_nodes SET state = 'ready', active_attempt_id = NULL, updated_at = now() WHERE id = $1`, nodeID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE execution_nodes SET state = 'ready', active_attempt_id = NULL, updated_at = now() WHERE id = $1 AND active_attempt_id = $2`, nodeID, attemptID); err != nil {
 			return 0, err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE node_commands SET state = 'completed', completed_at = now() WHERE attempt_id = $1 AND kind = 'attempt.start'`, attemptID); err != nil {
@@ -698,6 +978,409 @@ func streamRecord(event guestEvent, envelope json.RawMessage) (string, json.RawM
 		return "", nil, fmt.Errorf("harness.native requires a valid JSON payload")
 	}
 	return "harness", event.Payload, nil
+}
+
+type checkpointTransition struct {
+	State                      string
+	Generation                 int64
+	SessionID                  string
+	RequestID                  string
+	RequestState               string
+	NodeID                     string
+	NodeState                  string
+	AttemptState               string
+	SessionState               string
+	TerminalRequestState       string
+	SessionActiveAttemptID     string
+	NodeActiveAttemptID        string
+	LatestCheckpointID         string
+	LatestCheckpointGeneration int64
+	ManifestDigest             sql.NullString
+	ManifestKey                sql.NullString
+	ObjectDigest               sql.NullString
+	ObjectSizeBytes            sql.NullInt64
+	FailureCode                sql.NullString
+}
+
+func loadCheckpointTransition(
+	ctx context.Context,
+	tx *sql.Tx,
+	nodeID, attemptID, checkpointID string,
+) (checkpointTransition, error) {
+	var transition checkpointTransition
+	err := tx.QueryRowContext(ctx, `
+		SELECT c.state, c.generation, c.session_id, r.id, r.state,
+		       a.node_id, n.state, a.state, s.state,
+		       COALESCE(a.terminal_request_state, ''),
+		       COALESCE(s.active_attempt_id, ''), COALESCE(n.active_attempt_id, ''),
+		       COALESCE(s.latest_checkpoint_id, ''), COALESCE(latest.generation, 0),
+		       c.workspace_manifest_digest, c.workspace_manifest_key,
+		       c.workspace_object_digest, c.workspace_object_size_bytes, c.failure_code
+		FROM checkpoints c
+		JOIN execution_attempts a
+		  ON a.id = c.attempt_id AND a.session_id = c.session_id AND a.generation = c.generation
+		JOIN requests r ON r.attempt_id = a.id
+		JOIN agent_sessions s ON s.id = c.session_id
+		JOIN execution_nodes n ON n.id = a.node_id
+		LEFT JOIN checkpoints latest
+		  ON latest.id = s.latest_checkpoint_id AND latest.session_id = s.id
+		WHERE c.id = $1 AND a.id = $2 AND a.node_id = $3
+		FOR UPDATE OF c, a, r, s, n`, checkpointID, attemptID, nodeID).Scan(
+		&transition.State, &transition.Generation, &transition.SessionID,
+		&transition.RequestID, &transition.RequestState, &transition.NodeID,
+		&transition.NodeState, &transition.AttemptState, &transition.SessionState,
+		&transition.TerminalRequestState, &transition.SessionActiveAttemptID,
+		&transition.NodeActiveAttemptID, &transition.LatestCheckpointID,
+		&transition.LatestCheckpointGeneration, &transition.ManifestDigest,
+		&transition.ManifestKey, &transition.ObjectDigest, &transition.ObjectSizeBytes,
+		&transition.FailureCode,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return checkpointTransition{}, ErrNotFound
+	}
+	return transition, err
+}
+
+func validateCheckpointFence(transition checkpointTransition, attemptID string, generation int64) error {
+	if transition.Generation != generation {
+		return fmt.Errorf("%w: checkpoint generation %d does not match %d", ErrConflict, generation, transition.Generation)
+	}
+	if transition.AttemptState != string(domain.AttemptCheckpointing) ||
+		transition.SessionActiveAttemptID != attemptID || transition.NodeActiveAttemptID != attemptID {
+		return fmt.Errorf("%w: attempt %s no longer owns the session and node fence", ErrConflict, attemptID)
+	}
+	if transition.RequestState != string(domain.RequestRunning) && transition.RequestState != string(domain.RequestWaitingInput) {
+		return fmt.Errorf("%w: request is already %s", ErrConflict, transition.RequestState)
+	}
+	if transition.SessionState != string(domain.SessionActive) || transition.NodeState != "busy" {
+		return fmt.Errorf("%w: session or node no longer accepts checkpoint completion", ErrConflict)
+	}
+	if transition.TerminalRequestState != string(domain.RequestCompleted) &&
+		transition.TerminalRequestState != string(domain.RequestCancelled) &&
+		transition.TerminalRequestState != string(domain.RequestFailed) {
+		return fmt.Errorf("%w: attempt %s has no terminal request outcome", ErrConflict, attemptID)
+	}
+	if transition.LatestCheckpointID != "" && transition.LatestCheckpointGeneration >= transition.Generation {
+		return fmt.Errorf("%w: a newer checkpoint already owns the session restore point", ErrConflict)
+	}
+	return nil
+}
+
+// CommitCheckpoint atomically makes a portable workspace artifact visible as
+// the session restore point and only then makes the Request terminal.
+func (s *Store) CommitCheckpoint(
+	ctx context.Context,
+	nodeID, attemptID, checkpointID string,
+	commit CheckpointCommit,
+) error {
+	if commit.Generation <= 0 || !validSHA256Digest(commit.WorkspaceManifestDigest) ||
+		commit.WorkspaceManifestKey != checkpointManifestKey(commit.WorkspaceManifestDigest) ||
+		!validSHA256Digest(commit.WorkspaceObjectDigest) ||
+		commit.WorkspaceObjectSizeBytes <= 0 {
+		return fmt.Errorf("invalid checkpoint commit")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	transition, err := loadCheckpointTransition(ctx, tx, nodeID, attemptID, checkpointID)
+	if err != nil {
+		return err
+	}
+	if transition.State == string(domain.CheckpointCommitted) {
+		if transition.Generation == commit.Generation &&
+			transition.ManifestDigest.String == commit.WorkspaceManifestDigest &&
+			transition.ManifestKey.String == commit.WorkspaceManifestKey &&
+			transition.ObjectDigest.String == commit.WorkspaceObjectDigest &&
+			transition.ObjectSizeBytes.Int64 == commit.WorkspaceObjectSizeBytes {
+			return tx.Commit()
+		}
+		return fmt.Errorf("%w: checkpoint was committed with another artifact", ErrConflict)
+	}
+	if transition.State != string(domain.CheckpointUploading) {
+		return fmt.Errorf("%w: checkpoint is %s", ErrConflict, transition.State)
+	}
+	if err := validateCheckpointFence(transition, attemptID, commit.Generation); err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE checkpoints SET
+			state = 'committed', workspace_manifest_digest = $2,
+			workspace_manifest_key = $3, workspace_object_digest = $4,
+			workspace_object_size_bytes = $5, committed_at = now(),
+			failure_code = NULL, failed_at = NULL
+		WHERE id = $1`, checkpointID, commit.WorkspaceManifestDigest,
+		commit.WorkspaceManifestKey, commit.WorkspaceObjectDigest,
+		commit.WorkspaceObjectSizeBytes); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE requests SET state = $2, completed_at = now(), updated_at = now()
+		WHERE id = $1`, transition.RequestID, transition.TerminalRequestState); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE execution_attempts SET state = 'stopped', stopped_at = now(), updated_at = now()
+		WHERE id = $1`, attemptID); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `
+		UPDATE agent_sessions SET latest_checkpoint_id = $3, active_attempt_id = NULL,
+			version = version + 1, updated_at = now()
+		WHERE id = $1 AND active_attempt_id = $2`, transition.SessionID, attemptID, checkpointID)
+	if err != nil {
+		return err
+	}
+	if rows, _ := result.RowsAffected(); rows != 1 {
+		return fmt.Errorf("%w: session attempt fence changed", ErrConflict)
+	}
+	result, err = tx.ExecContext(ctx, `
+		UPDATE execution_nodes SET state = 'ready', active_attempt_id = NULL, updated_at = now()
+		WHERE id = $1 AND active_attempt_id = $2`, nodeID, attemptID)
+	if err != nil {
+		return err
+	}
+	if rows, _ := result.RowsAffected(); rows != 1 {
+		return fmt.Errorf("%w: node attempt fence changed", ErrConflict)
+	}
+	result, err = tx.ExecContext(ctx, `
+		UPDATE node_commands SET state = 'completed', completed_at = now(), error = NULL
+		WHERE attempt_id = $1 AND kind = 'checkpoint.create'`, attemptID)
+	if err != nil {
+		return err
+	}
+	if rows, _ := result.RowsAffected(); rows != 1 {
+		return fmt.Errorf("%w: checkpoint command is missing", ErrConflict)
+	}
+	checkpointPayload, _ := json.Marshal(map[string]any{
+		"request_id":    transition.RequestID,
+		"checkpoint_id": checkpointID,
+		"generation":    transition.Generation,
+	})
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO lifecycle_events(session_id, attempt_id, kind, payload)
+		VALUES ($1, $2, 'checkpoint.committed', $3)`, transition.SessionID, attemptID, checkpointPayload); err != nil {
+		return err
+	}
+	stoppedPayload, _ := json.Marshal(map[string]any{
+		"request_id": transition.RequestID,
+		"event":      "run.exited",
+	})
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO lifecycle_events(session_id, attempt_id, kind, payload)
+		VALUES ($1, $2, 'attempt.stopped', $3)`, transition.SessionID, attemptID, stoppedPayload); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func validSHA256Digest(value string) bool {
+	if !strings.HasPrefix(value, "sha256:") || len(value) != len("sha256:")+64 {
+		return false
+	}
+	_, err := hex.DecodeString(strings.TrimPrefix(value, "sha256:"))
+	return err == nil
+}
+
+func checkpointManifestKey(digest string) string {
+	return "workspace/manifests/sha256/" + strings.TrimPrefix(digest, "sha256:") + ".json"
+}
+
+// FailCheckpoint records a permanent upload failure without replacing the
+// previous committed restore point.
+func (s *Store) FailCheckpoint(
+	ctx context.Context,
+	nodeID, attemptID, checkpointID string,
+	failure CheckpointFailure,
+) error {
+	if failure.Generation <= 0 || failure.FailureCode == "" {
+		return fmt.Errorf("invalid checkpoint failure")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	transition, err := loadCheckpointTransition(ctx, tx, nodeID, attemptID, checkpointID)
+	if err != nil {
+		return err
+	}
+	if transition.State == string(domain.CheckpointFailed) {
+		if transition.Generation == failure.Generation && transition.FailureCode.String == failure.FailureCode {
+			return tx.Commit()
+		}
+		return fmt.Errorf("%w: checkpoint was failed with another result", ErrConflict)
+	}
+	if transition.State != string(domain.CheckpointUploading) {
+		return fmt.Errorf("%w: checkpoint is %s", ErrConflict, transition.State)
+	}
+	if err := validateCheckpointFence(transition, attemptID, failure.Generation); err != nil {
+		return err
+	}
+	return failCheckpointTransaction(ctx, tx, transition, attemptID, checkpointID, failure.FailureCode, false)
+}
+
+func failCheckpointTransaction(
+	ctx context.Context,
+	tx *sql.Tx,
+	transition checkpointTransition,
+	attemptID, checkpointID, failureCode string,
+	nodeOffline bool,
+) error {
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE checkpoints SET state = 'failed', failure_code = $2, failed_at = now()
+		WHERE id = $1 AND state = 'uploading'`, checkpointID, failureCode); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE requests SET state = 'failed', completed_at = now(), updated_at = now()
+		WHERE id = $1 AND state IN ('accepted', 'running', 'waiting_input')`, transition.RequestID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE execution_attempts SET state = 'lost', stopped_at = now(), updated_at = now()
+		WHERE id = $1`, attemptID); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `
+		UPDATE agent_sessions SET active_attempt_id = NULL, version = version + 1, updated_at = now()
+		WHERE id = $1 AND active_attempt_id = $2`, transition.SessionID, attemptID)
+	if err != nil {
+		return err
+	}
+	if rows, _ := result.RowsAffected(); rows != 1 {
+		return fmt.Errorf("%w: session attempt fence changed", ErrConflict)
+	}
+	nodeState := "ready"
+	if nodeOffline {
+		nodeState = "offline"
+	}
+	result, err = tx.ExecContext(ctx, `
+		UPDATE execution_nodes SET state = $3, active_attempt_id = NULL, updated_at = now()
+		WHERE id = $1 AND active_attempt_id = $2`, transition.NodeID, attemptID, nodeState)
+	if err != nil {
+		return err
+	}
+	if rows, _ := result.RowsAffected(); rows != 1 {
+		return fmt.Errorf("%w: node attempt fence changed", ErrConflict)
+	}
+	result, err = tx.ExecContext(ctx, `
+		UPDATE node_commands SET state = 'failed', completed_at = now(), error = $2
+		WHERE attempt_id = $1 AND kind = 'checkpoint.create'`, attemptID, failureCode)
+	if err != nil {
+		return err
+	}
+	if rows, _ := result.RowsAffected(); rows != 1 {
+		return fmt.Errorf("%w: checkpoint command is missing", ErrConflict)
+	}
+	failurePayload, _ := json.Marshal(map[string]any{
+		"request_id":    transition.RequestID,
+		"checkpoint_id": checkpointID,
+		"failure_code":  failureCode,
+	})
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO lifecycle_events(session_id, attempt_id, kind, payload)
+		VALUES ($1, $2, 'checkpoint.failed', $3)`, transition.SessionID, attemptID, failurePayload); err != nil {
+		return err
+	}
+	lostPayload, _ := json.Marshal(map[string]any{
+		"request_id": transition.RequestID,
+		"event":      "checkpoint.failed",
+	})
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO lifecycle_events(session_id, attempt_id, kind, payload)
+		VALUES ($1, $2, 'attempt.lost', $3)`, transition.SessionID, attemptID, lostPayload); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ReconcileOneStaleNode fences one busy node whose heartbeats have expired.
+// It is intentionally one-at-a-time so multiple control-plane replicas can use
+// SKIP LOCKED without contending on the whole fleet.
+func (s *Store) ReconcileOneStaleNode(ctx context.Context, staleBefore time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var transition checkpointTransition
+	var attemptID string
+	err = tx.QueryRowContext(ctx, `
+		SELECT n.id, a.id, a.session_id, r.id, a.generation, a.state,
+		       COALESCE(a.terminal_request_state, ''),
+		       COALESCE(s.active_attempt_id, ''), COALESCE(n.active_attempt_id, ''),
+		       COALESCE(s.latest_checkpoint_id, ''), COALESCE(latest.generation, 0)
+		FROM execution_nodes n
+		JOIN execution_attempts a ON a.id = n.active_attempt_id
+		JOIN agent_sessions s ON s.id = a.session_id
+		JOIN requests r ON r.attempt_id = a.id
+		LEFT JOIN checkpoints latest
+		  ON latest.id = s.latest_checkpoint_id AND latest.session_id = s.id
+		WHERE n.state = 'busy' AND n.last_heartbeat_at < $1
+		ORDER BY n.last_heartbeat_at, n.id
+		FOR UPDATE OF n, a, s, r SKIP LOCKED
+		LIMIT 1`, staleBefore).Scan(
+		&transition.NodeID, &attemptID, &transition.SessionID, &transition.RequestID,
+		&transition.Generation, &transition.AttemptState, &transition.TerminalRequestState,
+		&transition.SessionActiveAttemptID, &transition.NodeActiveAttemptID,
+		&transition.LatestCheckpointID, &transition.LatestCheckpointGeneration,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNoWork
+	}
+	if err != nil {
+		return err
+	}
+	var checkpointID string
+	err = tx.QueryRowContext(ctx, `
+		SELECT id FROM checkpoints
+		WHERE attempt_id = $1 AND state = 'uploading'
+		FOR UPDATE`, attemptID).Scan(&checkpointID)
+	if err == nil {
+		return failCheckpointTransaction(ctx, tx, transition, attemptID, checkpointID, "node_heartbeat_expired", true)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE requests SET state = 'failed', completed_at = now(), updated_at = now()
+		WHERE id = $1 AND state IN ('accepted', 'running', 'waiting_input')`, transition.RequestID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE execution_attempts SET state = 'lost', stopped_at = now(), updated_at = now()
+		WHERE id = $1`, attemptID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE agent_sessions SET active_attempt_id = NULL, version = version + 1, updated_at = now()
+		WHERE id = $1 AND active_attempt_id = $2`, transition.SessionID, attemptID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE execution_nodes SET state = 'offline', active_attempt_id = NULL, updated_at = now()
+		WHERE id = $1 AND active_attempt_id = $2`, transition.NodeID, attemptID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE node_commands SET state = 'failed', completed_at = now(), error = 'node heartbeat expired'
+		WHERE attempt_id = $1 AND state IN ('pending', 'delivered')`, attemptID); err != nil {
+		return err
+	}
+	lostPayload, _ := json.Marshal(map[string]any{
+		"request_id": transition.RequestID,
+		"event":      "node.heartbeat_expired",
+	})
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO lifecycle_events(session_id, attempt_id, kind, payload)
+		VALUES ($1, $2, 'attempt.lost', $3)`, transition.SessionID, attemptID, lostPayload); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) ListNativeEvents(ctx context.Context, sessionID string, after int64, limit int) ([]NativeEvent, error) {

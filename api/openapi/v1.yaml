@@ -232,7 +232,12 @@ components:
           type: string
           enum: [creating, active, paused, closing, closed, failed]
         active_attempt_id: { type: [string, 'null'] }
-        latest_checkpoint_id: { type: [string, 'null'] }
+        latest_checkpoint_id:
+          type: [string, 'null']
+          description: |
+            Latest atomically committed, portable workspace restore point. A
+            terminal Request that executed in a guest advances this before the
+            Request is exposed as completed, cancelled, or failed.
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
     ModelBinding:
@@ -314,6 +319,10 @@ components:
         state:
           type: string
           enum: [accepted, running, waiting_input, completed, cancelled, failed]
+          description: |
+            For a Request that executed, a terminal state is published only
+            after its quiesced workspace checkpoint is durably committed. A
+            lost attempt may fail while retaining the previous checkpoint.
         attempt_id: { type: [string, 'null'] }
         native_input:
           description: Adapter-native request input as originally accepted.

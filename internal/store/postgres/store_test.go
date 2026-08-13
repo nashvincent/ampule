@@ -72,6 +72,7 @@ func TestMarshalAttemptStartIncludesPiHarnessAndNativeInput(t *testing.T) {
 		"att_1", "ses_1", "req_1", 2, "pi",
 		json.RawMessage(`{"message":"inspect this repository","provider":"anthropic","model":"claude-sonnet-4-5"}`),
 		&domain.ModelBinding{RouteID: "pi-local", Revision: "sha256:test", Protocol: "openai-chat-completions", DefaultModel: "claude-sonnet-4-5", AllowedModels: []string{"claude-sonnet-4-5"}},
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -100,6 +101,7 @@ func TestMarshalAttemptStartIncludesClaudeCodeHarnessAndNativeInput(t *testing.T
 		"att_2", "ses_2", "req_2", 3, "claude-code",
 		json.RawMessage(`{"message":"continue the implementation","model":"claude-sonnet-4-5"}`),
 		&domain.ModelBinding{RouteID: "claude-local", Revision: "sha256:test", Protocol: "anthropic-messages", DefaultModel: "claude-sonnet-4-5", AllowedModels: []string{"claude-sonnet-4-5"}},
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -120,7 +122,7 @@ func TestMarshalAttemptStartIncludesClaudeCodeHarnessAndNativeInput(t *testing.T
 }
 
 func TestMarshalAttemptStartOmitsBindingForRawProcess(t *testing.T) {
-	payload, err := marshalAttemptStart("att_3", "ses_3", "req_3", 1, "raw-process", json.RawMessage(`{"argv":["true"]}`), nil)
+	payload, err := marshalAttemptStart("att_3", "ses_3", "req_3", 1, "raw-process", json.RawMessage(`{"argv":["true"]}`), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,6 +132,28 @@ func TestMarshalAttemptStartOmitsBindingForRawProcess(t *testing.T) {
 	}
 	if _, exists := command["model_binding"]; exists {
 		t.Fatal("raw-process command contains a model binding")
+	}
+}
+
+func TestMarshalAttemptStartIncludesWorkspaceRestore(t *testing.T) {
+	restore := &domain.WorkspaceRestore{
+		CheckpointID: "chk_1", ManifestDigest: "sha256:manifest", ManifestKey: "manifests/sha256/manifest.json",
+	}
+	payload, err := marshalAttemptStart(
+		"att_4", "ses_4", "req_4", 2, "raw-process",
+		json.RawMessage(`{"argv":["true"]}`), nil, restore,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var command struct {
+		WorkspaceRestore *domain.WorkspaceRestore `json:"workspace_restore"`
+	}
+	if err := json.Unmarshal(payload, &command); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(command.WorkspaceRestore, restore) {
+		t.Fatalf("workspace restore = %#v, want %#v", command.WorkspaceRestore, restore)
 	}
 }
 
@@ -145,6 +169,19 @@ func TestModelBindingRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %#v, want %#v", got, want)
+	}
+}
+
+func TestCheckpointContentAddressValidation(t *testing.T) {
+	digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if !validSHA256Digest(digest) {
+		t.Fatal("valid SHA-256 digest was rejected")
+	}
+	if validSHA256Digest("sha256:not-a-digest") {
+		t.Fatal("invalid SHA-256 digest was accepted")
+	}
+	if got, want := checkpointManifestKey(digest), "workspace/manifests/sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json"; got != want {
+		t.Fatalf("manifest key = %q, want %q", got, want)
 	}
 }
 

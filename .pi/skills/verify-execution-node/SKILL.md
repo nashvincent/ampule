@@ -27,6 +27,9 @@ boundary.
 5. Run the harness-specific `make raw-smoke`, `make pi-smoke`, or
    `make claude-code-smoke` target. Run `make mvp-smoke` for shared
    Firecracker, VSOCK, workspace, networking, or cleanup changes.
+6. For checkpoint configuration, caching, restore, or Request-boundary teardown
+   changes, run `make checkpoint-smoke`; a same-node mutable-disk continuation
+   is not sufficient.
 
 ## Pass criteria
 
@@ -43,6 +46,9 @@ boundary.
 - Cancellation reaches `cancelled`, not generic `failed`.
 - The guest emits `run.exited` only after `sync()`; no changed-file scan or
   changed-file platform API is introduced.
+- Firecracker is torn down before the closed workspace is checkpointed. The
+  public Request becomes terminal only after checkpoint commit, and the next
+  attempt restores the exact committed manifest.
 - `pgrep -x firecracker` is empty after terminal cleanup.
 
 ## Diagnose

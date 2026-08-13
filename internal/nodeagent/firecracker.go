@@ -17,18 +17,28 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/ampule-project/ampule/internal/checkpointartifact"
 )
 
 type EventReporter func(context.Context, string, json.RawMessage) error
 
 type StartPayload struct {
-	AttemptID    string          `json:"attempt_id"`
-	SessionID    string          `json:"session_id"`
-	RequestID    string          `json:"request_id"`
-	Generation   int64           `json:"generation"`
-	Harness      string          `json:"harness"`
-	Input        json.RawMessage `json:"input"`
-	ModelBinding *ModelBinding   `json:"model_binding,omitempty"`
+	AttemptID        string                      `json:"attempt_id"`
+	SessionID        string                      `json:"session_id"`
+	RequestID        string                      `json:"request_id"`
+	Generation       int64                       `json:"generation"`
+	Harness          string                      `json:"harness"`
+	Input            json.RawMessage             `json:"input"`
+	ModelBinding     *ModelBinding               `json:"model_binding,omitempty"`
+	WorkspaceRestore *checkpointartifact.Restore `json:"workspace_restore,omitempty"`
+}
+
+type CheckpointPayload struct {
+	CheckpointID string `json:"checkpoint_id"`
+	SessionID    string `json:"session_id"`
+	AttemptID    string `json:"attempt_id"`
+	Generation   int64  `json:"generation"`
 }
 
 type ModelBinding struct {
@@ -56,12 +66,19 @@ type ClaudeCodeInput struct {
 }
 
 type Manager struct {
-	config   Config
-	relay    *modelRelayClient
-	logger   *slog.Logger
-	reporter EventReporter
-	mu       sync.Mutex
-	active   *microVMRun
+	config    Config
+	relay     *modelRelayClient
+	logger    *slog.Logger
+	reporter  EventReporter
+	artifacts *checkpointartifact.Manager
+	mu        sync.Mutex
+	active    *microVMRun
+}
+
+func (m *Manager) SetCheckpointManager(artifacts *checkpointartifact.Manager) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.artifacts = artifacts
 }
 
 type microVMRun struct {
@@ -149,7 +166,7 @@ func (m *Manager) Start(ctx context.Context, payload StartPayload) error {
 		return err
 	}
 
-	if err := m.boot(ctx, run); err != nil {
+	if err := m.boot(ctx, run, payload.WorkspaceRestore); err != nil {
 		m.cleanup(run)
 		return err
 	}
@@ -334,11 +351,11 @@ func (m *Manager) SendControl(attemptID, kind string, payload json.RawMessage) e
 	return run.send(message)
 }
 
-func (m *Manager) boot(ctx context.Context, run *microVMRun) error {
+func (m *Manager) boot(ctx context.Context, run *microVMRun, restore *checkpointartifact.Restore) error {
 	if err := os.MkdirAll(run.directory, 0o750); err != nil {
 		return err
 	}
-	workspace, err := m.ensureWorkspace(ctx, run.sessionID)
+	workspace, err := m.prepareWorkspace(ctx, run.sessionID, restore)
 	if err != nil {
 		return fmt.Errorf("prepare workspace: %w", err)
 	}
@@ -388,34 +405,86 @@ func (m *Manager) boot(ctx context.Context, run *microVMRun) error {
 	return nil
 }
 
-func (m *Manager) ensureWorkspace(ctx context.Context, sessionID string) (string, error) {
+func (m *Manager) prepareWorkspace(ctx context.Context, sessionID string, restore *checkpointartifact.Restore) (string, error) {
+	if !safePathComponent(sessionID) {
+		return "", fmt.Errorf("invalid session identity")
+	}
 	directory := filepath.Join(m.config.DataDir, "sessions", sessionID)
 	if err := os.MkdirAll(directory, 0o750); err != nil {
 		return "", err
 	}
 	path := filepath.Join(directory, "workspace.ext4")
-	if _, err := os.Stat(path); err == nil {
+	if restore != nil {
+		m.mu.Lock()
+		artifacts := m.artifacts
+		m.mu.Unlock()
+		if artifacts == nil {
+			return "", fmt.Errorf("workspace restore requested but checkpoint storage is unavailable")
+		}
+		if err := artifacts.Materialize(ctx, *restore, path); err != nil {
+			return "", err
+		}
 		return path, nil
-	} else if !os.IsNotExist(err) {
-		return "", err
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
+	// No committed restore means a genuinely new workspace. Never silently
+	// reuse a stale node-local disk as session truth.
+	temporary, err := os.CreateTemp(directory, ".workspace-*.partial")
 	if err != nil {
 		return "", err
 	}
-	if err := file.Truncate(256 << 20); err != nil {
+	temporaryPath := temporary.Name()
+	defer os.Remove(temporaryPath)
+	if err := temporary.Truncate(256 << 20); err != nil {
+		temporary.Close()
+		return "", err
+	}
+	if err := temporary.Close(); err != nil {
+		return "", err
+	}
+	command := exec.CommandContext(ctx, "mkfs.ext4", "-F", "-L", "exec-workspace", temporaryPath)
+	if output, err := command.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("mkfs.ext4: %w: %s", err, output)
+	}
+	if err := os.Chmod(temporaryPath, 0o640); err != nil {
+		return "", err
+	}
+	file, err := os.Open(temporaryPath)
+	if err != nil {
+		return "", err
+	}
+	if err := file.Sync(); err != nil {
 		file.Close()
 		return "", err
 	}
 	if err := file.Close(); err != nil {
 		return "", err
 	}
-	command := exec.CommandContext(ctx, "mkfs.ext4", "-F", "-L", "exec-workspace", path)
-	if output, err := command.CombinedOutput(); err != nil {
-		os.Remove(path)
-		return "", fmt.Errorf("mkfs.ext4: %w: %s", err, output)
+	if err := os.Rename(temporaryPath, path); err != nil {
+		return "", err
 	}
 	return path, nil
+}
+
+func (m *Manager) CreateCheckpoint(ctx context.Context, payload CheckpointPayload) (checkpointartifact.Result, error) {
+	if !safePathComponent(payload.CheckpointID) || !safePathComponent(payload.SessionID) || !safePathComponent(payload.AttemptID) || payload.Generation <= 0 {
+		return checkpointartifact.Result{}, fmt.Errorf("checkpoint payload is missing valid identity or generation")
+	}
+	m.mu.Lock()
+	active := m.active
+	artifacts := m.artifacts
+	m.mu.Unlock()
+	if active != nil {
+		return checkpointartifact.Result{}, fmt.Errorf("cannot checkpoint while attempt %s is active", active.attemptID)
+	}
+	if artifacts == nil {
+		return checkpointartifact.Result{}, fmt.Errorf("checkpoint storage is unavailable")
+	}
+	workspace := filepath.Join(m.config.DataDir, "sessions", payload.SessionID, "workspace.ext4")
+	return artifacts.CreateAndUpload(ctx, workspace)
+}
+
+func safePathComponent(value string) bool {
+	return value != "" && value != "." && value != ".." && filepath.Base(value) == value && !strings.ContainsAny(value, "\x00/\\\r\n")
 }
 
 func (m *Manager) readEvents(run *microVMRun) {

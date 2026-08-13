@@ -27,7 +27,7 @@ limactl shell "$lima_instance" -- sudo sh -ec '
 		systemctl is-active --quiet "$service.service"
 	done
 	test "$(stat -c %a:%U:%G /etc/ampule/credentials)" = 700:root:root
-	for credential in pi-upstream-key claude-upstream-key; do
+	for credential in pi-upstream-key claude-upstream-key checkpoint-access-key checkpoint-secret-key; do
 		test "$(stat -c %a:%U:%G /etc/ampule/credentials/$credential)" = 600:root:root
 		test -s "/etc/ampule/credentials/$credential"
 	done
@@ -68,11 +68,38 @@ echo "[5/5] checking credential absence and terminal cleanup"
 limactl shell "$lima_instance" -- sudo sh -ec '
 	api_url=$1
 	shift
-	for credential_name in pi-upstream-key claude-upstream-key; do
-		credential=$(cat "/etc/ampule/credentials/$credential_name")
-		test -n "$credential"
+	temp_dir=$(mktemp -d)
+	trap '\''rm -rf "$temp_dir"'\'' EXIT HUP INT TERM
+	journal_file="$temp_dir/journal"
+	environment_file="$temp_dir/environment"
+	journalctl -u ampule-node-agent.service -u ampule-model-relay.service --no-pager >"$journal_file"
+	systemctl show ampule-node-agent.service --property=Environment --value >"$environment_file"
+	for session_id in "$@"; do
+		stream_file="$temp_dir/$session_id.stream"
+		set +e
+		curl -fsS --max-time 3 "$api_url/v1/sessions/$session_id/stream?cursor=0" >"$stream_file" 2>/dev/null
+		curl_status=$?
+		set -e
+		case "$curl_status" in 0|28) ;; *) exit "$curl_status" ;; esac
+		grep -q "^event:" "$stream_file"
+	done
+	assert_absent_files() {
+		pattern_file=$1
+		message=$2
+		shift 2
+		if grep -aFq -f "$pattern_file" "$@"; then
+			echo "$message" >&2
+			exit 1
+		else
+			status=$?
+			[ "$status" -eq 1 ] || exit "$status"
+		fi
+	}
+	for credential_name in pi-upstream-key claude-upstream-key checkpoint-access-key checkpoint-secret-key; do
+		credential_path="/etc/ampule/credentials/$credential_name"
+		test -s "$credential_path"
 
-		if grep -aFrq -- "$credential" /var/lib/ampule; then
+		if grep -aFrq -f "$credential_path" /var/lib/ampule; then
 			echo "an upstream credential entered execution-node session or attempt data" >&2
 			exit 1
 		else
@@ -82,29 +109,14 @@ limactl shell "$lima_instance" -- sudo sh -ec '
 				exit 1
 			fi
 		fi
-		if grep -Fq -- "$credential" /etc/ampule/model-routes.json /etc/ampule/pi-models.json /etc/systemd/system/ampule-node-agent.service; then
-			echo "an upstream credential entered non-secret route or harness configuration" >&2
-			exit 1
-		fi
+		assert_absent_files "$credential_path" "an upstream credential entered non-secret route or harness configuration" \
+			/etc/ampule/model-routes.json /etc/ampule/pi-models.json /etc/systemd/system/ampule-node-agent.service
 		for session_id in "$@"; do
-			stream=$(curl -sS --max-time 3 "$api_url/v1/sessions/$session_id/stream?cursor=0" 2>/dev/null || true)
-			if ! printf "%s" "$stream" | grep -q "^event:"; then
-				echo "native event replay was unavailable for a verified session" >&2
-				exit 1
-			fi
-			if printf "%s" "$stream" | grep -Fq -- "$credential"; then
-				echo "an upstream credential entered persisted native event replay" >&2
-				exit 1
-			fi
+			assert_absent_files "$credential_path" "an upstream credential entered persisted native event replay" \
+				"$temp_dir/$session_id.stream"
 		done
-		if journalctl -u ampule-node-agent.service -u ampule-model-relay.service --no-pager | grep -Fq -- "$credential"; then
-			echo "an upstream credential entered model-relay or node-agent logs" >&2
-			exit 1
-		fi
-		if systemctl show ampule-node-agent.service --property=Environment --value | grep -Fq -- "$credential"; then
-			echo "an upstream credential entered the node-agent environment" >&2
-			exit 1
-		fi
+		assert_absent_files "$credential_path" "an upstream credential entered model-relay or node-agent logs" "$journal_file"
+		assert_absent_files "$credential_path" "an upstream credential entered the node-agent environment" "$environment_file"
 	done
 	! pgrep -x firecracker >/dev/null
 ' sh "http://host.lima.internal:18080" "$raw_session" "$pi_session" "$claude_session"

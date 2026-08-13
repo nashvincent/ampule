@@ -18,12 +18,25 @@ type ControlClient struct {
 	client  *http.Client
 }
 
+type HTTPStatusError struct {
+	Method     string
+	Path       string
+	StatusCode int
+	Status     string
+	Body       string
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("%s %s returned %s: %s", e.Method, e.Path, e.Status, e.Body)
+}
+
 type Command struct {
-	ID        int64           `json:"id"`
-	NodeID    string          `json:"node_id"`
-	AttemptID string          `json:"attempt_id"`
-	Kind      string          `json:"kind"`
-	Payload   json.RawMessage `json:"payload"`
+	ID            int64           `json:"id"`
+	NodeID        string          `json:"node_id"`
+	AttemptID     string          `json:"attempt_id"`
+	Kind          string          `json:"kind"`
+	Payload       json.RawMessage `json:"payload"`
+	DeliveryCount int             `json:"delivery_count"`
 }
 
 func NewControlClient(baseURL string) *ControlClient {
@@ -38,6 +51,11 @@ func (c *ControlClient) Register(ctx context.Context, config Config) error {
 		"node_id": config.NodeID, "pool": config.Pool, "architecture": config.Architecture,
 		"capacity": map[string]any{"vcpus": 1, "memory_bytes": 256 << 20, "max_microvms": 1},
 	}, nil, http.StatusOK)
+}
+
+func (c *ControlClient) Heartbeat(ctx context.Context, nodeID string) error {
+	path := "/internal/v1/nodes/" + url.PathEscape(nodeID) + "/heartbeat"
+	return c.doJSON(ctx, http.MethodPost, path, nil, nil, http.StatusNoContent)
 }
 
 func (c *ControlClient) PollCommand(ctx context.Context, nodeID string) (Command, bool, error) {
@@ -64,6 +82,11 @@ func (c *ControlClient) AckCommand(ctx context.Context, nodeID string, commandID
 func (c *ControlClient) PostEvent(ctx context.Context, nodeID, attemptID string, payload json.RawMessage) error {
 	path := "/internal/v1/nodes/" + url.PathEscape(nodeID) + "/attempts/" + url.PathEscape(attemptID) + "/events"
 	return c.doJSON(ctx, http.MethodPost, path, payload, nil, http.StatusAccepted)
+}
+
+func (c *ControlClient) PutCheckpointResult(ctx context.Context, nodeID, attemptID, checkpointID string, result any) error {
+	path := "/internal/v1/nodes/" + url.PathEscape(nodeID) + "/attempts/" + url.PathEscape(attemptID) + "/checkpoints/" + url.PathEscape(checkpointID)
+	return c.doJSON(ctx, http.MethodPut, path, result, nil, http.StatusNoContent)
 }
 
 func (c *ControlClient) doJSON(ctx context.Context, method, path string, requestValue, responseValue any, accepted ...int) error {
@@ -98,5 +121,8 @@ func (c *ControlClient) doJSON(ctx context.Context, method, path string, request
 		}
 	}
 	contents, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-	return fmt.Errorf("%s %s returned %s: %s", method, path, response.Status, contents)
+	return &HTTPStatusError{
+		Method: method, Path: path, StatusCode: response.StatusCode,
+		Status: response.Status, Body: string(contents),
+	}
 }

@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -19,6 +20,14 @@ func (s *Server) registerNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "registered"})
+}
+
+func (s *Server) heartbeatNode(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.HeartbeatNode(r.Context(), r.PathValue("node_id")); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) claimCommand(w http.ResponseWriter, r *http.Request) {
@@ -75,4 +84,41 @@ func (s *Server) appendEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]int64{"sequence": sequence})
+}
+
+func (s *Server) checkpointResult(w http.ResponseWriter, r *http.Request) {
+	var envelope struct {
+		State string `json:"state"`
+	}
+	payload, ok := readRawJSON(w, r)
+	if !ok {
+		return
+	}
+	if err := json.Unmarshal(payload, &envelope); err != nil || envelope.State == "" {
+		writeProblem(w, http.StatusUnprocessableEntity, "Invalid checkpoint result", "state is required")
+		return
+	}
+	nodeID := r.PathValue("node_id")
+	attemptID := r.PathValue("attempt_id")
+	checkpointID := r.PathValue("checkpoint_id")
+	var err error
+	switch envelope.State {
+	case "committed":
+		var commit postgres.CheckpointCommit
+		if err = json.Unmarshal(payload, &commit); err == nil {
+			err = s.store.CommitCheckpoint(r.Context(), nodeID, attemptID, checkpointID, commit)
+		}
+	case "failed":
+		var failure postgres.CheckpointFailure
+		if err = json.Unmarshal(payload, &failure); err == nil {
+			err = s.store.FailCheckpoint(r.Context(), nodeID, attemptID, checkpointID, failure)
+		}
+	default:
+		err = errors.New("state must be committed or failed")
+	}
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

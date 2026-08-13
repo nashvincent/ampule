@@ -7,7 +7,7 @@ NAMESPACE ?= ampule-system
 IMAGE_TAG ?= dev
 LIMA_INSTANCE ?= firecracker-lab
 
-.PHONY: fmt fmt-check test vet guest-test mock-test shell-check check build images require-local-context deploy smoke undeploy gateway-up gateway-down guest-build pi-lab-setup pi-lab-status claude-lab-setup claude-lab-status model-relay-build model-relay-lab-setup model-relay-lab-status node-build node-deploy node-status mvp-up raw-smoke pi-smoke claude-code-smoke model-relay-smoke mvp-smoke
+.PHONY: fmt fmt-check test vet guest-test mock-test shell-check helm-check check build images require-local-context deploy smoke undeploy gateway-up gateway-down guest-build pi-lab-setup pi-lab-status claude-lab-setup claude-lab-status model-relay-build model-relay-lab-setup model-relay-lab-status node-build node-deploy node-status mvp-up raw-smoke pi-smoke claude-code-smoke model-relay-smoke checkpoint-smoke mvp-smoke
 
 fmt:
 	gofmt -w $$(find cmd internal pkg -name '*.go' -type f)
@@ -31,9 +31,13 @@ mock-test:
 shell-check:
 	sh -n scripts/require-local-context.sh scripts/start-local-gateway.sh scripts/stop-local-gateway.sh
 	sh -n scripts/setup-lima-pi.sh scripts/setup-lima-claude.sh scripts/setup-lima-model-relay.sh
-	sh -n scripts/verify-local-mvp.sh scripts/verify-pi-harness.sh scripts/verify-claude-code-harness.sh scripts/verify-model-relay.sh
+	sh -n scripts/verify-local-mvp.sh scripts/verify-pi-harness.sh scripts/verify-claude-code-harness.sh scripts/verify-model-relay.sh scripts/verify-portable-checkpoints.sh
 	sh -n deploy/lima/setup-host-only-network.sh deploy/lima/install-mock-llm.sh
 	bash -n scripts/build-guest-image.sh
+
+helm-check:
+	"$(HELM)" --kube-context "$(KUBE_CONTEXT)" lint deploy/helm/ampule
+	"$(HELM)" --kube-context "$(KUBE_CONTEXT)" template ampule deploy/helm/ampule >/dev/null
 
 check: fmt-check test vet guest-test mock-test shell-check
 
@@ -97,6 +101,7 @@ deploy: require-local-context images
 
 smoke: require-local-context
 	$(KUBECTL) --context "$(KUBE_CONTEXT)" -n "$(NAMESPACE)" rollout status statefulset/postgres --timeout=90s
+	$(KUBECTL) --context "$(KUBE_CONTEXT)" -n "$(NAMESPACE)" rollout status statefulset/checkpoint-store --timeout=90s
 	$(KUBECTL) --context "$(KUBE_CONTEXT)" -n "$(NAMESPACE)" rollout status deployment/session-api --timeout=90s
 	$(KUBECTL) --context "$(KUBE_CONTEXT)" -n "$(NAMESPACE)" rollout status deployment/execution-pool-operator --timeout=90s
 	$(KUBECTL) --context "$(KUBE_CONTEXT)" get executionpools.execution.ampule.io local -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' | grep -q True
@@ -140,8 +145,12 @@ claude-code-smoke: require-local-context
 model-relay-smoke: require-local-context
 	./scripts/verify-model-relay.sh
 
+checkpoint-smoke: require-local-context
+	./scripts/verify-portable-checkpoints.sh "$(KUBE_CONTEXT)" "$(NAMESPACE)" "$(KUBECTL)"
+
 mvp-smoke: require-local-context
 	./scripts/verify-model-relay.sh
+	./scripts/verify-portable-checkpoints.sh "$(KUBE_CONTEXT)" "$(NAMESPACE)" "$(KUBECTL)"
 
 undeploy: require-local-context
 	"$(HELM)" --kube-context "$(KUBE_CONTEXT)" uninstall ampule --namespace "$(NAMESPACE)" --ignore-not-found

@@ -28,14 +28,8 @@ the relay injects node-owned authority.
    injection, fixed native endpoint and model authorization, per-attempt
    circuit breakers, byte-preserving request forwarding, early stream
    flushing, redirect pass-through, and no application retries.
-2. Run Helm lint and render:
-
-```sh
-/Applications/Rancher\ Desktop.app/Contents/Resources/resources/darwin/bin/helm \
-  lint deploy/helm/ampule
-/Applications/Rancher\ Desktop.app/Contents/Resources/resources/darwin/bin/helm \
-  template ampule deploy/helm/ampule >/tmp/ampule-rendered.yaml
-```
+2. Run `make helm-check` to lint and render the local chart with an explicit
+   Kubernetes context.
 
 3. For deployment or service changes, run `make model-relay-lab-setup` twice.
    Both runs must preserve the root-owned development credentials and leave
@@ -48,7 +42,8 @@ the relay injects node-owned authority.
 ## Runtime proof
 
 `make model-relay-smoke` runs the raw-process, Pi, and Claude Code verifiers.
-It must observe:
+`make mvp-smoke` additionally runs the portable-checkpoint verifier. It must
+observe:
 
 - a real guest can connect to relay port `18083` but not host ports `22`,
   `18081`, or `18082`, and IPv6 is disabled on both guest and TAP so link-local
@@ -59,6 +54,9 @@ It must observe:
 - neither upstream credential occurs in execution-node data, route/harness
   configuration, persisted native-event replay, node/relay logs, or the
   node-agent environment; and
+- when `make mvp-smoke` runs, neither checkpoint-store credential occurs in
+  PostgreSQL execution data, native replay, node-agent environment/data, or
+  node-agent logs;
 - no Firecracker process remains.
 
 Pi authentication injection and protocol transparency are additionally

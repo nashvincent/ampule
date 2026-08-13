@@ -15,14 +15,22 @@ if [ "$service_type" != "LoadBalancer" ] || [ "$service_port" != "18080" ]; then
   exit 1
 fi
 
+checkpoint_service_type=$($kubectl_bin --context "$context" -n "$namespace" get service checkpoint-store -o jsonpath='{.spec.type}')
+checkpoint_service_port=$($kubectl_bin --context "$context" -n "$namespace" get service checkpoint-store -o jsonpath='{.spec.ports[0].port}')
+if [ "$checkpoint_service_type" != "LoadBalancer" ] || [ "$checkpoint_service_port" != "19090" ]; then
+  echo "Ampule's local checkpoint store is not configured on port 19090" >&2
+  exit 1
+fi
+
 for _attempt in $(seq 1 60); do
-  if curl --fail --silent --show-error --max-time 1 http://127.0.0.1:18080/healthz >/dev/null 2>&1; then
-    echo "Rancher Desktop service gateway ready at http://127.0.0.1:18080"
+  if curl --fail --silent --show-error --max-time 1 http://127.0.0.1:18080/healthz >/dev/null 2>&1 &&
+    curl --fail --silent --show-error --max-time 1 http://127.0.0.1:19090/minio/health/ready >/dev/null 2>&1; then
+    echo "Rancher Desktop service gateways ready at http://127.0.0.1:18080 and http://127.0.0.1:19090"
     exit 0
   fi
   sleep 0.25
 done
 
-echo "Rancher Desktop did not forward Ampule's LoadBalancer service to port 18080" >&2
+echo "Rancher Desktop did not forward Ampule's API/checkpoint LoadBalancer services to ports 18080 and 19090" >&2
 echo "Enable portForwarding.includeKubernetesServices in Rancher Desktop" >&2
 exit 1

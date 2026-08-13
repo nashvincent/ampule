@@ -3,10 +3,13 @@ package nodeagent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
 )
+
+var errRetryCommand = errors.New("retry node command")
 
 type Agent struct {
 	config  Config
@@ -24,6 +27,9 @@ func NewAgent(config Config, logger *slog.Logger) *Agent {
 
 func (a *Agent) Run(ctx context.Context) error {
 	defer a.manager.Close()
+	if err := a.configureCheckpointStorage(ctx); err != nil {
+		return err
+	}
 	for {
 		if err := a.client.Register(ctx, a.config); err != nil {
 			a.logger.Error("node registration failed", "error", err)
@@ -35,6 +41,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.logger.Info("execution node registered", "node_id", a.config.NodeID, "pool", a.config.Pool)
 		break
 	}
+	heartbeatCtx, stopHeartbeat := context.WithCancel(ctx)
+	defer stopHeartbeat()
+	go a.heartbeatLoop(heartbeatCtx)
 
 	for {
 		command, present, err := a.client.PollCommand(ctx, a.config.NodeID)
@@ -58,10 +67,23 @@ func (a *Agent) Run(ctx context.Context) error {
 				_ = a.reportEvent(ctx, command.AttemptID, payload)
 			}
 		}
+		if !commandRequiresAck(command, handleErr) {
+			continue
+		}
 		if err := a.client.AckCommand(ctx, a.config.NodeID, command.ID, handleErr); err != nil {
 			a.logger.Error("command acknowledgement failed", "command_id", command.ID, "error", err)
 		}
 	}
+}
+
+func commandRequiresAck(command Command, handleErr error) bool {
+	if errors.Is(handleErr, errRetryCommand) {
+		return false
+	}
+	// Publishing a successful checkpoint result atomically completes the
+	// command, attempt, Request, and session restore point. A generic ACK would
+	// be a second competing terminal transition.
+	return command.Kind != "checkpoint.create" || handleErr != nil
 }
 
 func (a *Agent) handleCommand(ctx context.Context, command Command) error {
@@ -74,8 +96,38 @@ func (a *Agent) handleCommand(ctx context.Context, command Command) error {
 		return a.manager.Start(ctx, payload)
 	case "request.input", "request.input_eof", "attempt.stop":
 		return a.manager.SendControl(command.AttemptID, command.Kind, command.Payload)
+	case "checkpoint.create":
+		return a.handleCheckpoint(ctx, command)
 	default:
 		return fmt.Errorf("unsupported command %q", command.Kind)
+	}
+}
+
+func (a *Agent) heartbeatLoop(ctx context.Context) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.heartbeatOnce(ctx)
+		}
+	}
+}
+
+func (a *Agent) heartbeatOnce(ctx context.Context) {
+	if err := a.client.Heartbeat(ctx, a.config.NodeID); err != nil {
+		a.logger.Error("independent node heartbeat failed", "error", err)
+		var statusErr *HTTPStatusError
+		if !errors.As(err, &statusErr) || (statusErr.StatusCode != 404 && statusErr.StatusCode != 409) {
+			return
+		}
+		if registerErr := a.client.Register(ctx, a.config); registerErr != nil {
+			a.logger.Error("execution node re-registration failed", "error", registerErr)
+		} else {
+			a.logger.Info("execution node re-registered", "node_id", a.config.NodeID)
+		}
 	}
 }
 
