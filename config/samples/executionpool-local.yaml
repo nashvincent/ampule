@@ -1,0 +1,12 @@
+apiVersion: execution.ampule.io/v1alpha1
+kind: ExecutionPool
+metadata:
+  name: local
+spec:
+  provider: static
+  architecture: arm64
+  limits:
+    maxNodes: 1
+    maxMicroVMsPerNode: 4
+  static:
+    registrationMode: outbound

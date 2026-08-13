@@ -1,0 +1,72 @@
+package domain
+
+import "time"
+
+type SessionState string
+
+const (
+	SessionCreating SessionState = "creating"
+	SessionActive   SessionState = "active"
+	SessionPaused   SessionState = "paused"
+	SessionClosing  SessionState = "closing"
+	SessionClosed   SessionState = "closed"
+	SessionFailed   SessionState = "failed"
+)
+
+type RequestState string
+
+const (
+	RequestAccepted     RequestState = "accepted"
+	RequestRunning      RequestState = "running"
+	RequestWaitingInput RequestState = "waiting_input"
+	RequestCompleted    RequestState = "completed"
+	RequestCancelled    RequestState = "cancelled"
+	RequestFailed       RequestState = "failed"
+)
+
+type AttemptState string
+
+const (
+	AttemptProvisioning  AttemptState = "provisioning"
+	AttemptBooting       AttemptState = "booting"
+	AttemptRunning       AttemptState = "running"
+	AttemptCheckpointing AttemptState = "checkpointing"
+	AttemptStopped       AttemptState = "stopped"
+	AttemptLost          AttemptState = "lost"
+)
+
+type AgentSession struct {
+	ID                 string            `json:"id"`
+	Harness            string            `json:"harness"`
+	State              SessionState      `json:"state"`
+	ActiveAttemptID    string            `json:"active_attempt_id,omitempty"`
+	LatestCheckpointID string            `json:"latest_checkpoint_id,omitempty"`
+	Labels             map[string]string `json:"labels,omitempty"`
+	CreatedAt          time.Time         `json:"created_at"`
+	UpdatedAt          time.Time         `json:"updated_at"`
+}
+
+type Request struct {
+	ID              string       `json:"id"`
+	SessionID       string       `json:"session_id"`
+	ClientToken     string       `json:"client_token"`
+	State           RequestState `json:"state"`
+	NativeInput     []byte       `json:"native_input"`
+	AttemptID       string       `json:"attempt_id,omitempty"`
+	NativeStreamKey string       `json:"native_stream_key,omitempty"`
+	CreatedAt       time.Time    `json:"created_at"`
+	UpdatedAt       time.Time    `json:"updated_at"`
+}
+
+type ExecutionAttempt struct {
+	ID                   string       `json:"id"`
+	SessionID            string       `json:"session_id"`
+	Generation           int64        `json:"generation"`
+	State                AttemptState `json:"state"`
+	NodeID               string       `json:"node_id,omitempty"`
+	RestoredCheckpointID string       `json:"restored_checkpoint_id,omitempty"`
+	StartedAt            *time.Time   `json:"started_at,omitempty"`
+	StoppedAt            *time.Time   `json:"stopped_at,omitempty"`
+	CreatedAt            time.Time    `json:"created_at"`
+	UpdatedAt            time.Time    `json:"updated_at"`
+}

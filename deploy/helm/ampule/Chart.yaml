@@ -1,0 +1,6 @@
+apiVersion: v2
+name: ampule
+description: Local M0 control plane for durable AgentSessions
+type: application
+version: 0.1.0
+appVersion: 0.1.0-m0

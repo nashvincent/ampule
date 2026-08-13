@@ -1,0 +1,25 @@
+image:
+  tag: dev
+  pullPolicy: IfNotPresent
+
+sessionApi:
+  repository: ampule/session-api
+  replicas: 1
+  resources:
+    requests:
+      cpu: 10m
+      memory: 24Mi
+    limits:
+      cpu: 250m
+      memory: 128Mi
+
+operator:
+  repository: ampule/execution-pool-operator
+  replicas: 1
+  resources:
+    requests:
+      cpu: 10m
+      memory: 24Mi
+    limits:
+      cpu: 250m
+      memory: 128Mi

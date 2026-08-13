@@ -1,0 +1,78 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: executionpools.execution.ampule.io
+spec:
+  group: execution.ampule.io
+  scope: Cluster
+  names:
+    plural: executionpools
+    singular: executionpool
+    kind: ExecutionPool
+    shortNames: [epool]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Provider
+          type: string
+          jsonPath: .spec.provider
+        - name: Architecture
+          type: string
+          jsonPath: .spec.architecture
+        - name: Ready
+          type: string
+          jsonPath: .status.conditions[?(@.type=="Ready")].status
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [provider, architecture, limits]
+              properties:
+                provider:
+                  type: string
+                  enum: [static]
+                architecture:
+                  type: string
+                  enum: [amd64, arm64]
+                limits:
+                  type: object
+                  required: [maxNodes, maxMicroVMsPerNode]
+                  properties:
+                    maxNodes:
+                      type: integer
+                      minimum: 0
+                    maxMicroVMsPerNode:
+                      type: integer
+                      minimum: 1
+                static:
+                  type: object
+                  properties:
+                    registrationMode:
+                      type: string
+                      enum: [outbound]
+            status:
+              type: object
+              properties:
+                observedGeneration:
+                  type: integer
+                  format: int64
+                conditions:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [type]
+                  items:
+                    type: object
+                    required: [type, status, reason, message, lastTransitionTime]
+                    properties:
+                      type: { type: string }
+                      status: { type: string, enum: ['True', 'False', Unknown] }
+                      reason: { type: string }
+                      message: { type: string }
+                      lastTransitionTime: { type: string, format: date-time }

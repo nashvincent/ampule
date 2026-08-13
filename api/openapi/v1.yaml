@@ -1,0 +1,294 @@
+openapi: 3.1.0
+info:
+  title: Ampule API
+  version: 0.1.0-m0
+  description: |
+    Public contract for durable interactive AgentSessions. Harness records in the
+    stream are native JSONL and are not translated into a platform event schema.
+servers:
+  - url: /v1
+paths:
+  /sessions:
+    post:
+      operationId: createSession
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateSession' }
+      responses:
+        '202':
+          description: Session creation accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperationAccepted' }
+        default: { $ref: '#/components/responses/Problem' }
+  /sessions/{session_id}:
+    parameters:
+      - $ref: '#/components/parameters/SessionID'
+    get:
+      operationId: getSession
+      responses:
+        '200':
+          description: Session
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentSession' }
+        default: { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: deleteSession
+      responses:
+        '202':
+          description: Retained session data deletion accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperationAccepted' }
+        default: { $ref: '#/components/responses/Problem' }
+  /sessions/{session_id}/requests:
+    parameters:
+      - $ref: '#/components/parameters/SessionID'
+    post:
+      operationId: createRequest
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateRequest' }
+      responses:
+        '202':
+          description: Request accepted with a stable request ID
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentRequest' }
+        default: { $ref: '#/components/responses/Problem' }
+    get:
+      operationId: listRequests
+      responses:
+        '200':
+          description: Requests in creation order
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/AgentRequest' }
+        default: { $ref: '#/components/responses/Problem' }
+  /sessions/{session_id}/requests/{request_id}:
+    parameters:
+      - $ref: '#/components/parameters/SessionID'
+      - $ref: '#/components/parameters/RequestID'
+    get:
+      operationId: getRequest
+      responses:
+        '200':
+          description: Request
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentRequest' }
+        default: { $ref: '#/components/responses/Problem' }
+  /sessions/{session_id}/requests/{request_id}/input:
+    parameters:
+      - $ref: '#/components/parameters/SessionID'
+      - $ref: '#/components/parameters/RequestID'
+    post:
+      operationId: sendRequestInput
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [input]
+              properties:
+                input: {}
+      responses:
+        '202': { description: Input accepted }
+        default: { $ref: '#/components/responses/Problem' }
+  /sessions/{session_id}/requests/{request_id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/SessionID'
+      - $ref: '#/components/parameters/RequestID'
+    post:
+      operationId: cancelRequest
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          description: Cancellation accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperationAccepted' }
+        default: { $ref: '#/components/responses/Problem' }
+  /sessions/{session_id}/stream:
+    parameters:
+      - $ref: '#/components/parameters/SessionID'
+    get:
+      operationId: streamSession
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: string }
+          description: Opaque replay cursor.
+      responses:
+        '200':
+          description: |
+            Server-sent stream containing native harness JSONL records and a
+            separate, minimal platform lifecycle channel.
+          content:
+            text/event-stream:
+              schema: { type: string }
+        default: { $ref: '#/components/responses/Problem' }
+  /sessions/{session_id}/pause:
+    post:
+      operationId: pauseSession
+      parameters:
+        - $ref: '#/components/parameters/SessionID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          description: Checkpoint and compute release accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperationAccepted' }
+        default: { $ref: '#/components/responses/Problem' }
+  /sessions/{session_id}/resume:
+    post:
+      operationId: resumeSession
+      parameters:
+        - $ref: '#/components/parameters/SessionID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          description: Restore into a new attempt accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperationAccepted' }
+        default: { $ref: '#/components/responses/Problem' }
+  /sessions/{session_id}/close:
+    post:
+      operationId: closeSession
+      parameters:
+        - $ref: '#/components/parameters/SessionID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          description: Terminal close accepted; retention policy still applies
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperationAccepted' }
+        default: { $ref: '#/components/responses/Problem' }
+  /harnesses:
+    get:
+      operationId: listHarnesses
+      responses:
+        '200':
+          description: Installed harness adapters and capabilities
+  /operations/{operation_id}:
+    get:
+      operationId: getOperation
+      parameters:
+        - name: operation_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Long-running operation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Operation' }
+        default: { $ref: '#/components/responses/Problem' }
+components:
+  parameters:
+    SessionID:
+      name: session_id
+      in: path
+      required: true
+      schema: { type: string }
+    RequestID:
+      name: request_id
+      in: path
+      required: true
+      schema: { type: string }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 255 }
+  responses:
+    Problem:
+      description: RFC 9457 problem detail
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+  schemas:
+    CreateSession:
+      type: object
+      required: [harness]
+      properties:
+        harness: { type: string }
+        labels:
+          type: object
+          additionalProperties: { type: string }
+    AgentSession:
+      type: object
+      required: [id, harness, state, created_at, updated_at]
+      properties:
+        id: { type: string }
+        harness: { type: string }
+        state:
+          type: string
+          enum: [creating, active, paused, closing, closed, failed]
+        active_attempt_id: { type: [string, 'null'] }
+        latest_checkpoint_id: { type: [string, 'null'] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    CreateRequest:
+      type: object
+      required: [input]
+      properties:
+        input:
+          description: Adapter-native request input; the platform does not normalize it.
+    AgentRequest:
+      type: object
+      required: [id, session_id, state, created_at, updated_at]
+      properties:
+        id: { type: string }
+        session_id: { type: string }
+        state:
+          type: string
+          enum: [accepted, running, waiting_input, completed, cancelled, failed]
+        attempt_id: { type: [string, 'null'] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    OperationAccepted:
+      type: object
+      required: [operation_id]
+      properties:
+        operation_id: { type: string }
+    Operation:
+      type: object
+      required: [id, kind, state]
+      properties:
+        id: { type: string }
+        kind: { type: string }
+        state: { type: string, enum: [pending, running, succeeded, failed] }
+        error: { $ref: '#/components/schemas/Problem' }
+    Problem:
+      type: object
+      required: [type, title, status]
+      properties:
+        type: { type: string, format: uri-reference }
+        title: { type: string }
+        status: { type: integer, minimum: 400, maximum: 599 }
+        detail: { type: string }
+        instance: { type: string, format: uri-reference }
