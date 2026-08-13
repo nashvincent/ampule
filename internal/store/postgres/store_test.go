@@ -3,7 +3,10 @@ package postgres
 import (
 	"bytes"
 	"encoding/json"
+	"reflect"
 	"testing"
+
+	"github.com/ampule-project/ampule/internal/domain"
 )
 
 func TestSameJSONIgnoresObjectFormatting(t *testing.T) {
@@ -68,13 +71,15 @@ func TestMarshalAttemptStartIncludesPiHarnessAndNativeInput(t *testing.T) {
 	payload, err := marshalAttemptStart(
 		"att_1", "ses_1", "req_1", 2, "pi",
 		json.RawMessage(`{"message":"inspect this repository","provider":"anthropic","model":"claude-sonnet-4-5"}`),
+		&domain.ModelBinding{RouteID: "pi-local", Revision: "sha256:test", Protocol: "openai-chat-completions", DefaultModel: "claude-sonnet-4-5", AllowedModels: []string{"claude-sonnet-4-5"}},
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var command struct {
-		Harness string          `json:"harness"`
-		Input   json.RawMessage `json:"input"`
+		Harness      string               `json:"harness"`
+		Input        json.RawMessage      `json:"input"`
+		ModelBinding *domain.ModelBinding `json:"model_binding"`
 	}
 	if err := json.Unmarshal(payload, &command); err != nil {
 		t.Fatal(err)
@@ -85,12 +90,16 @@ func TestMarshalAttemptStartIncludesPiHarnessAndNativeInput(t *testing.T) {
 	if !sameJSON(command.Input, []byte(`{"message":"inspect this repository","provider":"anthropic","model":"claude-sonnet-4-5"}`)) {
 		t.Fatalf("native Pi input changed: %s", command.Input)
 	}
+	if command.ModelBinding == nil || command.ModelBinding.RouteID != "pi-local" {
+		t.Fatalf("model binding = %#v", command.ModelBinding)
+	}
 }
 
 func TestMarshalAttemptStartIncludesClaudeCodeHarnessAndNativeInput(t *testing.T) {
 	payload, err := marshalAttemptStart(
 		"att_2", "ses_2", "req_2", 3, "claude-code",
 		json.RawMessage(`{"message":"continue the implementation","model":"claude-sonnet-4-5"}`),
+		&domain.ModelBinding{RouteID: "claude-local", Revision: "sha256:test", Protocol: "anthropic-messages", DefaultModel: "claude-sonnet-4-5", AllowedModels: []string{"claude-sonnet-4-5"}},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -107,5 +116,54 @@ func TestMarshalAttemptStartIncludesClaudeCodeHarnessAndNativeInput(t *testing.T
 	}
 	if !sameJSON(command.Input, []byte(`{"message":"continue the implementation","model":"claude-sonnet-4-5"}`)) {
 		t.Fatalf("native Claude Code input changed: %s", command.Input)
+	}
+}
+
+func TestMarshalAttemptStartOmitsBindingForRawProcess(t *testing.T) {
+	payload, err := marshalAttemptStart("att_3", "ses_3", "req_3", 1, "raw-process", json.RawMessage(`{"argv":["true"]}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var command map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &command); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := command["model_binding"]; exists {
+		t.Fatal("raw-process command contains a model binding")
+	}
+}
+
+func TestModelBindingRoundTrip(t *testing.T) {
+	want := &domain.ModelBinding{RouteID: "claude", Revision: "sha256:test", Protocol: "anthropic-messages", DefaultModel: "sonnet", AllowedModels: []string{"haiku", "sonnet"}}
+	encoded, err := encodeModelBinding(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got *domain.ModelBinding
+	if err := decodeModelBinding(encoded.([]byte), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v, want %#v", got, want)
+	}
+}
+
+func TestSessionCreateMatchesHarnessAndSemanticBinding(t *testing.T) {
+	binding := &domain.ModelBinding{
+		RouteID: "claude", Revision: "sha256:test", Protocol: "anthropic-messages",
+		DefaultModel: "sonnet", AllowedModels: []string{"haiku", "sonnet"},
+	}
+	existing := domain.AgentSession{Harness: "claude-code", ModelBinding: binding}
+	copyOfBinding := *binding
+	copyOfBinding.AllowedModels = append([]string(nil), binding.AllowedModels...)
+	if !sessionCreateMatches(existing, "claude-code", &copyOfBinding) {
+		t.Fatal("equivalent create input did not match the stored session")
+	}
+	if sessionCreateMatches(existing, "pi", &copyOfBinding) {
+		t.Fatal("different harness matched the stored session")
+	}
+	copyOfBinding.Revision = "sha256:different"
+	if sessionCreateMatches(existing, "claude-code", &copyOfBinding) {
+		t.Fatal("different route revision matched the stored session")
 	}
 }

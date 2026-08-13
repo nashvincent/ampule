@@ -28,10 +28,11 @@ EKS or other remote context.
   template ampule deploy/helm/ampule >/tmp/ampule-rendered.yaml
 ```
 
-4. Run `make pi-lab-setup` and `make claude-lab-setup` twice. Both runs must
-   preserve pinned runtimes and leave the TAP/model services active.
-5. Run `make mvp-up IMAGE_TAG=verify`, then `make smoke`, `make raw-smoke`,
-   `make pi-smoke`, and `make claude-code-smoke`.
+4. Run `make model-relay-lab-setup` twice. Both runs must preserve pinned
+   runtimes and root-owned development credentials while leaving the TAP,
+   loopback mocks, and relay active.
+5. Run `make mvp-up IMAGE_TAG=verify`, then `make smoke` and
+   `make model-relay-smoke`.
 
 ## Pass criteria
 
@@ -40,8 +41,8 @@ EKS or other remote context.
 - The Lima systemd unit is active and the API is reachable from Lima.
 - The pinned Pi service and strict Anthropic Messages mock pass their health
   and broken-history rejection checks.
-- The Ampule-owned TAP firewall has one scoped input jump, allows only the two
-  model ports, and is proven from a real guest rather than by rule inspection alone.
+- The Ampule-owned TAP firewall has one scoped input jump, allows only relay
+  port `18083`, and is proven from a real guest rather than by rule inspection alone.
 - All real-Firecracker verifiers pass the stages documented in `README.md`.
 - A second `make guest-build` succeeds without overwriting the versioned image.
 

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/ampule-project/ampule/internal/domain"
 )
 
 func TestValidateRawProcessInput(t *testing.T) {
@@ -71,15 +73,15 @@ func TestValidatePiInput(t *testing.T) {
 		wantErr bool
 	}{
 		{"message only", `{"message":"inspect the repository"}`, false},
-		{"provider and model", `{"message":"continue","provider":"anthropic","model":"claude-sonnet-4-5","thinking":"high"}`, false},
-		{"missing message", `{"provider":"anthropic"}`, true},
+		{"model and thinking", `{"message":"continue","model":"claude-sonnet-4-5","thinking":"high"}`, false},
+		{"missing message", `{"model":"claude-sonnet-4-5"}`, true},
 		{"blank message", `{"message":"  "}`, true},
 		{"invalid thinking", `{"message":"continue","thinking":"enormous"}`, true},
 		{"max thinking", `{"message":"continue","thinking":"max"}`, false},
 		{"unknown field", `{"message":"continue","temperature":0.2}`, true},
 		{"not an object", `["continue"]`, true},
 		{"null", `null`, true},
-		{"wrong provider type", `{"message":"continue","provider":7}`, true},
+		{"provider is server owned", `{"message":"continue","provider":"anthropic"}`, true},
 		{"message NUL", `{"message":"continue\u0000now"}`, true},
 	}
 	for _, tt := range tests {
@@ -116,6 +118,30 @@ func TestValidateClaudeCodeInput(t *testing.T) {
 			err := validateClaudeCodeInput(json.RawMessage(tt.input))
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("validateClaudeCodeInput() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateRequestedModelUsesImmutableSessionBinding(t *testing.T) {
+	session := domain.AgentSession{
+		Harness: "claude-code",
+		ModelBinding: &domain.ModelBinding{
+			RouteID: "corp-claude", AllowedModels: []string{"claude-haiku", "claude-sonnet"},
+		},
+	}
+	for _, test := range []struct {
+		name, input string
+		wantErr     bool
+	}{
+		{"default model", `{"message":"continue"}`, false},
+		{"allowed model", `{"message":"continue","model":"claude-sonnet"}`, false},
+		{"forbidden model", `{"message":"continue","model":"claude-opus"}`, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateRequestedModel(session, json.RawMessage(test.input))
+			if (err != nil) != test.wantErr {
+				t.Fatalf("error = %v, wantErr %v", err, test.wantErr)
 			}
 		})
 	}

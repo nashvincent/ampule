@@ -5,7 +5,6 @@ api_url=${AMPULE_API_URL:-http://127.0.0.1:18080}
 lima_instance=${LIMA_INSTANCE:-firecracker-lab}
 run_token="pi-verify-$(date +%s)-$$"
 continuity_token="AMPULE_PI_${run_token}"
-provider=ampule-local
 model=ampule-pi-mock
 
 for command in curl jq limactl; do
@@ -45,9 +44,8 @@ create_pi_request() {
 	message=$3
 	body=$(jq -nc \
 		--arg message "$message" \
-		--arg provider "$provider" \
 		--arg model "$model" \
-		'{input:{message:$message,provider:$provider,model:$model,thinking:"off"}}')
+		'{input:{message:$message,model:$model,thinking:"off"}}')
 	curl -fsS -X POST "$api_url/v1/sessions/$session_id/requests" \
 		-H 'Content-Type: application/json' \
 		-H "Idempotency-Key: $idempotency_key" \
@@ -62,7 +60,11 @@ verify_guest_host_firewall() {
 		-H "Idempotency-Key: $run_token-firewall-session" \
 		--data '{"harness":"raw-process"}')
 	probe_session=$(printf '%s' "$probe_session_json" | jq -er .id)
-	probe_code='import socket,sys; allowed=socket.create_connection(("172.16.0.1",18081),2); allowed.close(); print("ampule-firewall-allowed:18081"); connection=socket.socket(); connection.settimeout(2); result=connection.connect_ex(("172.16.0.1",22)); connection.close(); print(f"ampule-firewall-blocked:{result}"); sys.exit(1 if result == 0 else 0)'
+probe_code='import socket,sys; allowed=socket.create_connection(("172.16.0.1",18083),2); allowed.close(); print("ampule-firewall-allowed:18083"); blocked=[]
+for port in (22,18081,18082):
+ connection=socket.socket(); connection.settimeout(2); result=connection.connect_ex(("172.16.0.1",port)); connection.close(); print(f"ampule-firewall-blocked:{port}:{result}"); blocked.append(result != 0)
+ipv6_disabled=open("/proc/sys/net/ipv6/conf/eth0/disable_ipv6").read().strip()=="1"; connection=socket.socket(socket.AF_INET6); connection.settimeout(2); ipv6_result=connection.connect_ex(("fe80::1",22,0,socket.if_nametoindex("eth0"))); connection.close(); print(f"ampule-ipv6-disabled:{ipv6_disabled}:{ipv6_result}")
+sys.exit(0 if all(blocked) and ipv6_disabled and ipv6_result != 0 else 1)'
 	probe_body=$(jq -nc --arg code "$probe_code" \
 		'{input:{argv:["/usr/bin/python3","-c",$code],cwd:"/workspace"}}')
 	probe_json=$(curl -fsS -X POST "$api_url/v1/sessions/$probe_session/requests" \
@@ -72,20 +74,26 @@ verify_guest_host_firewall() {
 	probe_request=$(printf '%s' "$probe_json" | jq -er .id)
 	wait_for_request_state "$probe_session" "$probe_request" completed 120
 	probe_stream=$(curl -sS --max-time 3 "$api_url/v1/sessions/$probe_session/stream?cursor=0" 2>/dev/null || true)
-	printf '%s' "$probe_stream" | grep -F 'ampule-firewall-allowed:18081' >/dev/null || {
-		echo "guest could not reach the allowed Pi model endpoint" >&2
+	printf '%s' "$probe_stream" | grep -F 'ampule-firewall-allowed:18083' >/dev/null || {
+		echo "guest could not reach the allowed model relay" >&2
 		exit 1
 	}
-	printf '%s' "$probe_stream" | grep -F 'ampule-firewall-blocked:' >/dev/null || {
-		echo "guest did not prove that the listening host SSH port was blocked" >&2
+	for port in 22 18081 18082; do
+		printf '%s' "$probe_stream" | grep -F "ampule-firewall-blocked:$port:" >/dev/null || {
+			echo "guest did not prove that host port $port was blocked" >&2
+			exit 1
+		}
+	done
+	printf '%s' "$probe_stream" | grep -F 'ampule-ipv6-disabled:True:' >/dev/null || {
+		echo "guest IPv6 was not disabled" >&2
 		exit 1
 	}
 }
 
 reset_mock_scenario() {
 	limactl shell "$lima_instance" -- sh -ec '
-		curl -fsS -X DELETE http://172.16.0.1:18081/config >/dev/null
-		curl -fsS -X POST http://172.16.0.1:18081/config \
+		curl -fsS -X DELETE http://127.0.0.1:19081/config >/dev/null
+		curl -fsS -X POST http://127.0.0.1:19081/config \
 			-H "Content-Type: application/x-yaml" \
 			--data-binary @/etc/ampule/mock-llm.yaml >/dev/null
 	'
@@ -94,22 +102,22 @@ reset_mock_scenario() {
 echo "[1/5] checking the isolated Lima model endpoint and guest-to-host firewall"
 reset_mock_scenario
 limactl shell "$lima_instance" -- sh -ec \
-	'test "$(cat /proc/sys/net/ipv4/ip_forward)" = 0; ip -4 addr show dev ampule-tap0 | grep -q "172.16.0.1/30"; ! ip -4 route show dev ampule-tap0 | grep -q "^default "; curl -fsS http://172.16.0.1:18081/health; curl -fsS http://172.16.0.1:18081/ready; curl -fsS http://172.16.0.1:18081/v1/models' \
-	| jq -se '.[0].status == "healthy" and .[1].status == "ready" and .[2].data[0].id == "ampule-pi-mock"' >/dev/null
+	'test "$(cat /proc/sys/net/ipv4/ip_forward)" = 0; test "$(cat /proc/sys/net/ipv6/conf/ampule-tap0/disable_ipv6)" = 1; ! ip -6 addr show dev ampule-tap0 scope link | grep -q "inet6 "; ip -4 addr show dev ampule-tap0 | grep -q "172.16.0.1/30"; ! ip -4 route show dev ampule-tap0 | grep -q "^default "; curl -fsS http://127.0.0.1:19081/health; curl -fsS http://127.0.0.1:19081/ready; curl -fsS http://127.0.0.1:19081/v1/models; sudo curl -fsS --unix-socket /run/ampule/model-relay.sock http://localhost/healthz' \
+	| jq -se '.[0].status == "healthy" and .[1].status == "ready" and .[2].data[0].id == "ampule-pi-mock" and .[3].status == "ok"' >/dev/null
 verify_guest_host_firewall
 
 negative_token="AMPULE_PI_NEGATIVE_${run_token}"
 first_probe=$(jq -nc --arg token "$negative_token" --arg model "$model" \
 	'{model:$model,stream:false,messages:[{role:"user",content:[{type:"text",text:$token}]}]}')
 first_probe_body=$(limactl shell "$lima_instance" -- curl -fsS \
-	-X POST http://172.16.0.1:18081/v1/chat/completions \
+	-X POST http://127.0.0.1:19081/v1/chat/completions \
 	-H 'Content-Type: application/json' --data "$first_probe")
 printf '%s' "$first_probe_body" | jq -e --arg ack "PI_FIRST_ACK:$negative_token" \
 	'.choices[0].message.content == $ack' >/dev/null
 broken_resume=$(jq -nc --arg token "$negative_token" --arg model "$model" \
 	'{model:$model,stream:false,messages:[{role:"user",content:[{type:"text",text:$token}]},{role:"user",content:[{type:"text",text:"AMPULE_PI_RESUME"}]}]}')
 broken_result=$(limactl shell "$lima_instance" -- curl -sS -w '\n%{http_code}' \
-	-X POST http://172.16.0.1:18081/v1/chat/completions \
+	-X POST http://127.0.0.1:19081/v1/chat/completions \
 	-H 'Content-Type: application/json' --data "$broken_resume")
 broken_status=$(printf '%s\n' "$broken_result" | tail -n 1)
 broken_body=$(printf '%s\n' "$broken_result" | sed '$d')

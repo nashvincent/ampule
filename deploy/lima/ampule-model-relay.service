@@ -1,0 +1,33 @@
+[Unit]
+Description=Ampule attempt-bound model relay
+After=network-online.target ampule-host-only-network.service ampule-pi-mock.service ampule-claude-mock.service
+Wants=network-online.target
+Requires=ampule-host-only-network.service ampule-pi-mock.service ampule-claude-mock.service
+
+[Service]
+Type=simple
+User=ampule-relay
+Group=ampule-relay
+UMask=0007
+RuntimeDirectory=ampule
+RuntimeDirectoryMode=0750
+Environment=AMPULE_MODEL_ROUTES_PATH=/etc/ampule/model-routes.json
+Environment=AMPULE_MODEL_RELAY_LISTEN=172.16.0.1:18083
+Environment=AMPULE_MODEL_RELAY_CONTROL_SOCKET=/run/ampule/model-relay.sock
+LoadCredential=pi-upstream-key:/etc/ampule/credentials/pi-upstream-key
+LoadCredential=claude-upstream-key:/etc/ampule/credentials/claude-upstream-key
+ExecStart=/usr/local/bin/ampule-model-relay
+Restart=on-failure
+RestartSec=1
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

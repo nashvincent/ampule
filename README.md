@@ -16,11 +16,14 @@ The eventual product runs Claude Code, Codex, Pi, or a custom Linux process in a
 - Pause and resume at request boundaries.
 - Run Pi 0.84.1 from the immutable guest image and preserve its native session files under `/workspace/.ampule/pi`.
 - Continue the same Pi conversation in a replacement microVM and replay Pi's native JSONL as `event: harness` records.
-- Give Pi deterministic local model access through a pinned `dwmkerr/mock-llm` service reachable only over a host-only TAP.
+- Give Pi deterministic local model access through a pinned `dwmkerr/mock-llm` service behind an attempt-bound relay.
 - Run the official Claude Code 2.1.227 CLI headlessly with `claude -p`, while preserving its native stream-JSON records unchanged.
 - Preserve Claude Code's config, transcript, and session state under `/workspace/.ampule/claude` and explicitly resume it in a replacement microVM.
-- Give Claude Code deterministic Anthropic Messages access through a strict host-only development endpoint.
-- Restrict guest-to-host traffic at the TAP to the Pi and Claude model ports; even Lima's listening SSH service is unreachable from a guest.
+- Give Claude Code deterministic Anthropic Messages access through a strict loopback-only development endpoint behind the same relay.
+- Bind each model-using attempt to one immutable route revision and model allowlist.
+- Strip guest-provided authority at the relay and inject node-owned credentials from systemd credential files.
+- Restrict credentialed relay traffic to the selected protocol's inference endpoint and allowed model, with small per-attempt concurrency/rate circuit breakers.
+- Restrict guest-to-host traffic at the TAP to relay port `18083`; IPv6 is disabled on both sides so link-local traffic cannot bypass the policy, and the upstream mocks, Lima SSH, and every other listening host service are unreachable from a guest.
 
 The guest calls `sync()` before `run.exited`. That terminal event therefore means the workspace boundary is durable on the local execution node before Firecracker is torn down.
 
@@ -32,17 +35,32 @@ Rancher Desktop Kubernetes
 └── execution-pool-operator ── watches ExecutionPool
           ↑ outbound HTTP polling
 Lima firecracker-lab (not a Kubernetes node)
-├── pinned mock-llm 0.1.29 on 172.16.0.1:18081
-├── strict Anthropic Messages mock on 172.16.0.1:18082
+├── pinned mock-llm 0.1.29 on loopback 127.0.0.1:19081
+├── strict Anthropic Messages mock on loopback 127.0.0.1:19082
+├── model relay on TAP 172.16.0.1:18083
+│   ├── Unix control socket: bind source IP + attempt to one route revision
+│   └── systemd credentials: inject upstream authority outside the microVM
 └── ampule-node-agent + firewalled host-only TAP 172.16.0.0/30
     └── Firecracker → one request microVM at a time
         ├── immutable Ampule guest image
         ├── VSOCK guest supervisor
         ├── persistent per-session /workspace disk
-        └── raw process, Pi, or Claude Code → host-only model endpoint
+        └── Pi or Claude Code → assigned relay path only
 ```
 
 Kubernetes manages the slow infrastructure configuration. Session, request, attempt, command, and native-event truth lives in PostgreSQL—not CRDs.
+
+The administrator route catalog is shared by the session API and relay. The
+session API persists only a safe binding: route ID, deterministic revision,
+protocol, default model, and allowed models. It does not persist the upstream
+URL or credential reference. Before boot, the node agent asks the relay over a
+Unix socket to bind the guest source IP and exact attempt to that revision. The
+relay then preserves the harness's native HTTP protocol and streaming while
+removing guest authority and adding the configured upstream credential.
+It does not translate protocols or become an organizational model gateway. It
+only recognizes the native inference endpoint and top-level `model` field needed
+to keep an untrusted guest inside its assigned route; tenant quotas, usage
+accounting, and broader policy stay with the organization's existing gateway.
 
 ## Prerequisites
 
@@ -59,12 +77,13 @@ The current local service unit names the Lima user and ARM64 artifact paths expl
 ```sh
 make check
 make mvp-up IMAGE_TAG=local
-make mvp-smoke
+make model-relay-smoke
 ```
 
 `make mvp-up` builds the versioned guest image in Lima, builds/deploys the control plane to Rancher Desktop, installs the node agent as a systemd service, and checks the Kubernetes workloads.
 
-`make mvp-smoke` runs the raw-process, Pi, and Claude Code suites sequentially. It boots real microVMs and proves:
+`make model-relay-smoke` (also used by `make mvp-smoke`) runs the raw-process,
+Pi, and Claude Code suites sequentially. It boots real microVMs and proves:
 
 1. request one writes a unique marker to `/workspace`;
 2. request two uses a different attempt and reads that marker;
@@ -77,28 +96,32 @@ make mvp-smoke
 9. Pi request two uses a different microVM and receives the prior user and assistant history; and
 10. the Pi provider rejects a forged resume that omits the prior assistant response;
 11. Claude Code request one stores its native session under `/workspace`;
-12. Claude Code request two uses a different microVM and sends the prior user and assistant history to the model endpoint; and
-13. the Claude model endpoint rejects a forged resume that omits the prior assistant response; and
-14. a real guest can reach the allowlisted model endpoints but not another listening Lima-host port.
+12. Claude Code request two uses a different microVM and sends the prior user and assistant history to the model endpoint;
+13. the Claude model endpoint rejects a forged resume that omits the prior assistant response;
+14. a real guest can reach the relay but not SSH or the retired direct model ports, including over IPv6 link-local traffic;
+15. Claude's upstream accepts only the exact node-owned credential injected by the relay;
+16. upstream credentials do not occur in execution data, non-secret configuration, native-event replay, logs, or the node-agent environment; and
+17. no Firecracker process remains after the combined proof.
 
 The API is available at `http://127.0.0.1:18080` after startup. Its implemented contract is [api/openapi/v1.yaml](api/openapi/v1.yaml).
 
 ## Useful commands
 
 ```sh
-make guest-build    # build the immutable v0.7.0 guest image in Lima
+make guest-build    # build the immutable v0.7.2 guest image in Lima
 make deploy         # deploy only the Kubernetes control plane
-make pi-lab-setup   # install the host-only TAP and pinned local model service
-make pi-lab-status  # inspect the host-only network and model services
-make claude-lab-setup   # install the host-only Anthropic Messages model service
-make claude-lab-status  # inspect the Claude model service
+make model-relay-lab-setup   # install the TAP, loopback mocks, relay, and dev credentials
+make model-relay-lab-status  # inspect the host-only network, mocks, and relay
+make pi-lab-setup             # compatibility alias for the shared relay setup
+make claude-lab-setup         # compatibility alias for the shared relay setup
 make node-deploy    # rebuild/install/restart the Lima node agent
 make node-status    # inspect the node-agent systemd unit
 make smoke          # verify Kubernetes workloads and ExecutionPool
 make raw-smoke      # run the raw-process Firecracker proof
 make pi-smoke       # run the two-microVM Pi continuation proof
 make claude-code-smoke  # run the two-microVM Claude Code continuation proof
-make mvp-smoke      # run all end-to-end suites sequentially
+make model-relay-smoke  # run all suites plus credential/firewall assertions
+make mvp-smoke      # alias for the full relay-aware end-to-end proof
 ```
 
 Every Kubernetes command pins `--context rancher-desktop`. The safety script also requires its API server to be on loopback, so these local targets refuse an EKS or other remote context.
@@ -109,10 +132,11 @@ Every Kubernetes command pins `--context rancher-desktop`. The safety script als
 - one fixed ARM64 Lima execution node with one active attempt;
 - workspace durability is node-local, not uploaded to S3 and not crash-safe across node loss;
 - no layered checkpoints, periodic dirty-block sealing, or mid-request recovery yet;
-- Pi and Claude Code use deterministic local model responses, not real provider credentials;
+- Pi and Claude Code use deterministic local model responses; the development credentials prove relay ownership but are not real provider credentials;
 - harness continuation occurs at Request boundaries; mid-request approvals and interactive input are not implemented yet;
-- the guest has no external egress and can reach only the two host model endpoints; credential brokerage is not implemented yet;
-- no auth or tenant isolation policy;
+- the guest has no external egress and can reach only the node-local model relay;
+- the first relay slice supports static-header authentication and fixed per-attempt circuit breakers only, not workload identity, mTLS, rotating credentials, tenant quotas, or usage accounting;
+- route and model policy exists, but tenant identity, per-tenant policy, and tenant isolation are not implemented yet;
 - UTF-8 JSON/SSE streams only, not binary PTY/WebSocket traffic;
 - local PostgreSQL credentials and LoadBalancer exposure are development-only;
 - close/delete/retention APIs are not implemented in this slice.

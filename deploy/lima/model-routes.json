@@ -1,0 +1,37 @@
+{
+  "defaultRoutes": {
+    "pi": "pi-local",
+    "claude-code": "claude-local"
+  },
+  "routes": [
+    {
+      "id": "pi-local",
+      "protocol": "openai-chat-completions",
+      "localPath": "/pi",
+      "upstreamURL": "http://127.0.0.1:19081",
+      "authentication": {
+        "type": "static-header",
+        "header": "Authorization",
+        "scheme": "Bearer",
+        "credentialRef": "pi-upstream-key"
+      },
+      "compatibleHarnesses": ["pi"],
+      "defaultModel": "ampule-pi-mock",
+      "allowedModels": ["ampule-pi-mock"]
+    },
+    {
+      "id": "claude-local",
+      "protocol": "anthropic-messages",
+      "localPath": "/claude",
+      "upstreamURL": "http://127.0.0.1:19082",
+      "authentication": {
+        "type": "static-header",
+        "header": "x-api-key",
+        "credentialRef": "claude-upstream-key"
+      },
+      "compatibleHarnesses": ["claude-code"],
+      "defaultModel": "ampule-claude-mock",
+      "allowedModels": ["ampule-claude-mock"]
+    }
+  ]
+}

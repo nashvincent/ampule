@@ -30,10 +30,17 @@ if ! ip link show dev "$tap_name" >/dev/null 2>&1; then
 	ip tuntap add dev "$tap_name" mode tap user "$tap_owner"
 fi
 ip addr replace "$host_cidr" dev "$tap_name"
+# Disable IPv6 on this interface before bringing it up. Merely disabling IPv6
+# forwarding does not stop a guest from reaching host services over link-local
+# addresses and bypassing the IPv4 INPUT chain below.
+if [ -e "/proc/sys/net/ipv6/conf/$tap_name/disable_ipv6" ]; then
+	sysctl -q -w "net.ipv6.conf.$tap_name.disable_ipv6=1" >/dev/null
+	ip -6 address flush dev "$tap_name" scope link || true
+fi
 ip link set dev "$tap_name" up
 
 # The TAP is intentionally more restrictive than an ordinary host-only
-# network. A guest may reach only the two local development model endpoints;
+# network. A guest may reach only the attempt-bound model relay;
 # host SSH and every other service remain outside the sandbox boundary. Keep
 # all policy in an Ampule-owned chain and attach it before unrelated INPUT
 # rules so an existing broad host allow rule cannot bypass this boundary.
@@ -46,10 +53,7 @@ iptables -w 5 -A "$firewall_chain" \
 	-s "$guest_cidr" -d "$host_address" \
 	-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 iptables -w 5 -A "$firewall_chain" \
-	-s "$guest_cidr" -d "$host_address" -p tcp --dport 18081 \
-	-m conntrack --ctstate NEW -j ACCEPT
-iptables -w 5 -A "$firewall_chain" \
-	-s "$guest_cidr" -d "$host_address" -p tcp --dport 18082 \
+	-s "$guest_cidr" -d "$host_address" -p tcp --dport 18083 \
 	-m conntrack --ctstate NEW -j ACCEPT
 iptables -w 5 -A "$firewall_chain" -j REJECT --reject-with icmp-port-unreachable
 
@@ -61,10 +65,11 @@ iptables -w 5 -I INPUT 1 -i "$tap_name" -j "$firewall_chain"
 # Do not create a default route, forwarding rule, bridge, or NAT rule here.
 ip -4 route show dev "$tap_name" | grep -q '^172\.16\.0\.0/30 '
 test "$(cat /proc/sys/net/ipv4/ip_forward)" = 0
+if [ -e "/proc/sys/net/ipv6/conf/$tap_name/disable_ipv6" ]; then
+	test "$(cat "/proc/sys/net/ipv6/conf/$tap_name/disable_ipv6")" = 1
+	! ip -6 address show dev "$tap_name" scope link | grep -q 'inet6 '
+fi
 iptables -w 5 -C INPUT -i "$tap_name" -j "$firewall_chain"
 iptables -w 5 -C "$firewall_chain" \
-	-s "$guest_cidr" -d "$host_address" -p tcp --dport 18081 \
-	-m conntrack --ctstate NEW -j ACCEPT
-iptables -w 5 -C "$firewall_chain" \
-	-s "$guest_cidr" -d "$host_address" -p tcp --dport 18082 \
+	-s "$guest_cidr" -d "$host_address" -p tcp --dport 18083 \
 	-m conntrack --ctstate NEW -j ACCEPT

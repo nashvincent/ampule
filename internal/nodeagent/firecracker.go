@@ -22,12 +22,21 @@ import (
 type EventReporter func(context.Context, string, json.RawMessage) error
 
 type StartPayload struct {
-	AttemptID  string          `json:"attempt_id"`
-	SessionID  string          `json:"session_id"`
-	RequestID  string          `json:"request_id"`
-	Generation int64           `json:"generation"`
-	Harness    string          `json:"harness"`
-	Input      json.RawMessage `json:"input"`
+	AttemptID    string          `json:"attempt_id"`
+	SessionID    string          `json:"session_id"`
+	RequestID    string          `json:"request_id"`
+	Generation   int64           `json:"generation"`
+	Harness      string          `json:"harness"`
+	Input        json.RawMessage `json:"input"`
+	ModelBinding *ModelBinding   `json:"model_binding,omitempty"`
+}
+
+type ModelBinding struct {
+	RouteID       string   `json:"route_id"`
+	Revision      string   `json:"revision"`
+	Protocol      string   `json:"protocol"`
+	DefaultModel  string   `json:"default_model"`
+	AllowedModels []string `json:"allowed_models"`
 }
 
 type RawProcessInput struct {
@@ -37,7 +46,6 @@ type RawProcessInput struct {
 
 type PiInput struct {
 	Message  string `json:"message"`
-	Provider string `json:"provider,omitempty"`
 	Model    string `json:"model,omitempty"`
 	Thinking string `json:"thinking,omitempty"`
 }
@@ -49,6 +57,7 @@ type ClaudeCodeInput struct {
 
 type Manager struct {
 	config   Config
+	relay    *modelRelayClient
 	logger   *slog.Logger
 	reporter EventReporter
 	mu       sync.Mutex
@@ -70,11 +79,15 @@ type microVMRun struct {
 	writer      *bufio.Writer
 	writeMu     sync.Mutex
 	cleanupOnce sync.Once
+	relayBound  bool
 	done        chan struct{}
 }
 
 func NewManager(config Config, logger *slog.Logger, reporter EventReporter) *Manager {
-	return &Manager{config: config, logger: logger, reporter: reporter}
+	return &Manager{
+		config: config, logger: logger, reporter: reporter,
+		relay: newModelRelayClient(config.ModelRelaySocket, config.GuestSourceIP),
+	}
 }
 
 func (m *Manager) Close() {
@@ -96,10 +109,6 @@ func (m *Manager) Start(ctx context.Context, payload StartPayload) error {
 	if payload.AttemptID == "" || payload.SessionID == "" || payload.RequestID == "" {
 		return fmt.Errorf("start payload is missing identity")
 	}
-	startMessage, err := m.buildStartMessage(payload)
-	if err != nil {
-		return err
-	}
 
 	run := &microVMRun{
 		attemptID: payload.AttemptID,
@@ -120,6 +129,26 @@ func (m *Manager) Start(ctx context.Context, payload StartPayload) error {
 	m.active = run
 	m.mu.Unlock()
 
+	localModelBaseURL := ""
+	if payload.Harness == "pi" || payload.Harness == "claude-code" {
+		if payload.ModelBinding == nil {
+			m.cleanup(run)
+			return fmt.Errorf("%s attempt is missing model binding", payload.Harness)
+		}
+		var err error
+		localModelBaseURL, err = m.relay.activate(ctx, payload.AttemptID, *payload.ModelBinding)
+		if err != nil {
+			m.cleanup(run)
+			return err
+		}
+		run.relayBound = true
+	}
+	startMessage, err := m.buildStartMessage(payload, localModelBaseURL)
+	if err != nil {
+		m.cleanup(run)
+		return err
+	}
+
 	if err := m.boot(ctx, run); err != nil {
 		m.cleanup(run)
 		return err
@@ -132,7 +161,7 @@ func (m *Manager) Start(ctx context.Context, payload StartPayload) error {
 	return nil
 }
 
-func (m *Manager) buildStartMessage(payload StartPayload) (map[string]any, error) {
+func (m *Manager) buildStartMessage(payload StartPayload, localModelBaseURL string) (map[string]any, error) {
 	startMessage := map[string]any{
 		"type": "run.start", "run_id": payload.RequestID, "session_id": payload.SessionID,
 		"harness": payload.Harness, "input": json.RawMessage(payload.Input),
@@ -148,28 +177,101 @@ func (m *Manager) buildStartMessage(payload StartPayload) (map[string]any, error
 		if err := json.Unmarshal(payload.Input, &input); err != nil || strings.TrimSpace(input.Message) == "" {
 			return nil, fmt.Errorf("invalid pi input")
 		}
+		if err := validateBoundModel(payload.ModelBinding, input.Model); err != nil {
+			return nil, err
+		}
 		if len(m.config.PiModelsJSON) > 0 {
-			startMessage["pi_models"] = json.RawMessage(m.config.PiModelsJSON)
+			models, providerName, err := piModelsForRelay(m.config.PiModelsJSON, localModelBaseURL)
+			if err != nil {
+				return nil, err
+			}
+			startMessage["pi_models"] = models
+			var effective map[string]any
+			if err := json.Unmarshal(payload.Input, &effective); err != nil {
+				return nil, fmt.Errorf("decode effective Pi input: %w", err)
+			}
+			effective["provider"] = providerName
+			if input.Model == "" {
+				effective["model"] = payload.ModelBinding.DefaultModel
+			}
+			startMessage["input"] = effective
 		}
 	case "claude-code":
 		if err := validateClaudeCodeInput(payload.Input); err != nil {
 			return nil, err
 		}
-		if m.config.ClaudeBaseURL == "" || m.config.ClaudeAPIKey == "" {
-			return nil, fmt.Errorf("Claude Code provider configuration is incomplete")
+		var input ClaudeCodeInput
+		_ = json.Unmarshal(payload.Input, &input)
+		if err := validateBoundModel(payload.ModelBinding, input.Model); err != nil {
+			return nil, err
+		}
+		if localModelBaseURL == "" {
+			return nil, fmt.Errorf("Claude Code model relay is inactive")
 		}
 		provider := map[string]string{
-			"base_url": m.config.ClaudeBaseURL,
-			"api_key":  m.config.ClaudeAPIKey,
+			"base_url": localModelBaseURL,
+			// Claude Code requires a non-empty API key value, but the relay
+			// discards this public placeholder and injects upstream authority.
+			"api_key": "ampule-relay-placeholder",
 		}
-		if m.config.ClaudeModel != "" {
-			provider["default_model"] = m.config.ClaudeModel
+		if payload.ModelBinding != nil && payload.ModelBinding.DefaultModel != "" {
+			provider["default_model"] = payload.ModelBinding.DefaultModel
 		}
 		startMessage["claude_config"] = provider
 	default:
 		return nil, fmt.Errorf("unsupported harness %q", payload.Harness)
 	}
 	return startMessage, nil
+}
+
+func validateBoundModel(binding *ModelBinding, requested string) error {
+	if binding == nil {
+		return fmt.Errorf("model binding is required")
+	}
+	if requested == "" {
+		requested = binding.DefaultModel
+	}
+	for _, allowed := range binding.AllowedModels {
+		if requested == allowed {
+			return nil
+		}
+	}
+	return fmt.Errorf("model %q is not allowed by route %q", requested, binding.RouteID)
+}
+
+func piModelsForRelay(template []byte, localBaseURL string) (json.RawMessage, string, error) {
+	if localBaseURL == "" {
+		return nil, "", fmt.Errorf("Pi model relay is inactive")
+	}
+	var document map[string]any
+	if err := json.Unmarshal(template, &document); err != nil {
+		return nil, "", fmt.Errorf("decode Pi models template: %w", err)
+	}
+	providers, ok := document["providers"].(map[string]any)
+	if !ok || len(providers) == 0 {
+		return nil, "", fmt.Errorf("Pi models template has no providers")
+	}
+	if len(providers) != 1 {
+		return nil, "", fmt.Errorf("Pi model route requires exactly one server-owned provider configuration")
+	}
+	providerName := ""
+	for name := range providers {
+		providerName = name
+	}
+	provider, ok := providers[providerName].(map[string]any)
+	if !ok {
+		return nil, "", fmt.Errorf("Pi provider %q is not configured", providerName)
+	}
+	provider["baseUrl"] = strings.TrimRight(localBaseURL, "/") + "/v1"
+	// Pi requires a key in its provider document. This is deliberately public:
+	// the relay strips it and injects the upstream credential outside the VM.
+	provider["apiKey"] = "ampule-relay-placeholder"
+	provider["authHeader"] = true
+	encoded, err := json.Marshal(document)
+	if err != nil {
+		return nil, "", fmt.Errorf("encode Pi relay configuration: %w", err)
+	}
+	return encoded, providerName, nil
 }
 
 func validateClaudeCodeInput(raw json.RawMessage) error {
@@ -376,6 +478,14 @@ func (m *Manager) cleanup(run *microVMRun) {
 		}
 		if run.console != nil {
 			_ = run.console.Close()
+		}
+		if run.relayBound {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := m.relay.deactivate(ctx, run.attemptID); err != nil {
+				m.logger.Error("model relay binding cleanup failed", "attempt_id", run.attemptID, "error", err)
+			}
+			cancel()
+			run.relayBound = false
 		}
 		for _, path := range []string{run.rootfs, run.apiSocket, run.vsock, filepath.Join(run.directory, "firecracker.pid")} {
 			_ = os.Remove(path)

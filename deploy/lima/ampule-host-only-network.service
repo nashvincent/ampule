@@ -1,6 +1,6 @@
 [Unit]
 Description=Ampule host-only Firecracker TAP
-Before=ampule-pi-mock.service ampule-node-agent.service
+Before=ampule-pi-mock.service ampule-claude-mock.service ampule-model-relay.service ampule-node-agent.service
 
 [Service]
 Type=oneshot
@@ -12,4 +12,3 @@ RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
-

@@ -7,6 +7,10 @@ Requires=ampule-host-only-network.service
 [Service]
 Type=simple
 DynamicUser=true
+Environment=AMPULE_MOCK_HOST=127.0.0.1
+Environment=AMPULE_MOCK_PORT=19082
+Environment=AMPULE_EXPECTED_AUTH_CREDENTIAL=claude-upstream-key
+LoadCredential=claude-upstream-key:/etc/ampule/credentials/claude-upstream-key
 ExecStart=/usr/bin/python3 -I /usr/local/libexec/ampule/anthropic-mock
 Restart=on-failure
 RestartSec=1

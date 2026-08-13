@@ -1,6 +1,6 @@
 ---
 name: verify-pi-harness
-description: Verify Pi guest packaging, host-only model access, native JSON replay, and durable continuation across replacement microVMs.
+description: Verify Pi guest packaging, relayed model access, native JSON replay, and durable continuation across replacement microVMs.
 ---
 
 # Verify Ampule's Pi harness
@@ -16,15 +16,15 @@ the Pi portions of the OpenAPI contract.
 The proof is not “Pi printed text.” Request one and request two must run in
 different Firecracker microVMs. The second response is accepted only when Pi's
 session under `/workspace/.ampule/pi` contains both the prior user input and the
-prior assistant acknowledgement. The guest may reach the host-only model
-service but has no general external egress.
+prior assistant acknowledgement. The guest may reach only its attempt-bound
+model-relay route and has no general external egress.
 
 ## Validation loop
 
 1. Run `make check`.
 2. For guest packaging or supervisor changes, run `make guest-build`.
-3. Run `make pi-lab-setup` twice; installation must be idempotent.
-4. Run `make node-deploy`, then `make pi-lab-status` and `make node-status`.
+3. Run `make model-relay-lab-setup` twice; installation must be idempotent.
+4. Run `make node-deploy`, then `make model-relay-lab-status` and `make node-status`.
 5. Run `make pi-smoke`.
 6. For shared Firecracker, VSOCK, workspace, or cleanup changes, also run
    `make raw-smoke`.
@@ -39,9 +39,11 @@ with two distinct attempt IDs and the continuity token.
 ## Pass criteria
 
 - Pi 0.84.1 and its pinned Node runtime are present in the immutable guest.
-- `mock-llm` 0.1.29 serves only on `172.16.0.1:18081` and forwarding is off.
-- The guest-to-host firewall allows the model endpoint and rejects the
-  listening Lima SSH port from a real raw-process probe.
+- `mock-llm` 0.1.29 serves only on loopback `127.0.0.1:19081`.
+- The guest-to-host firewall allows only relay port `18083` and rejects Lima
+  SSH plus retired direct ports `18081` and `18082` from a real guest.
+- Pi receives only the relay URL and a public placeholder credential; relay
+  unit tests prove node-owned upstream authorization injection.
 - The negative resume probe is rejected before the real microVM run.
 - Both Requests complete and use different attempt IDs.
 - Native Pi JSON is retained and replayed through `event: harness` unchanged.
@@ -52,6 +54,7 @@ with two distinct attempt IDs and the continuity token.
 
 ```sh
 limactl shell firecracker-lab -- journalctl -u ampule-node-agent.service --no-pager -n 200
+limactl shell firecracker-lab -- journalctl -u ampule-model-relay.service --no-pager -n 200
 limactl shell firecracker-lab -- journalctl -u ampule-pi-mock.service --no-pager -n 200
 limactl shell firecracker-lab -- find /var/lib/ampule/attempts -name console.log -print
 ```

@@ -1,6 +1,6 @@
 ---
 name: verify-claude-code-harness
-description: Verify Claude Code guest packaging, host-only Anthropic Messages access, native stream-JSON replay, and durable continuation across replacement microVMs.
+description: Verify Claude Code guest packaging, relayed Anthropic Messages access, native stream-JSON replay, and durable continuation across replacement microVMs.
 ---
 
 # Verify Ampule's Claude Code harness
@@ -18,16 +18,16 @@ The proof is not “Claude printed text.” Request one and request two must run
 different Firecracker microVMs. Claude Code's native session state must survive
 under `/workspace/.ampule/claude`, and the second model request is accepted only
 when it contains the first user message and exact assistant acknowledgement.
-The guest may reach the host-only Anthropic Messages service but has no general
-external egress.
+The guest may reach only its attempt-bound model-relay route and has no general
+external egress. The upstream credential remains on the execution host.
 
 ## Validation loop
 
 1. Run `make check`.
 2. For guest packaging or supervisor changes, run `make guest-build` twice. The
    second run must reuse the immutable versioned image rather than overwrite it.
-3. Run `make claude-lab-setup` twice; installation must be idempotent.
-4. Run `make node-deploy`, then `make claude-lab-status` and
+3. Run `make model-relay-lab-setup` twice; installation must be idempotent.
+4. Run `make node-deploy`, then `make model-relay-lab-status` and
    `make node-status`.
 5. Run `make claude-code-smoke`.
 6. For shared Firecracker, VSOCK, workspace, event, or cleanup changes, also
@@ -49,9 +49,11 @@ continuity token.
   TUI/PTY emulation or platform event normalization.
 - Claude runs unprivileged; unattended tool approval relies on the Firecracker
   and host-only-network boundary.
-- The Anthropic mock listens only on `172.16.0.1:18082` and forwarding is off.
-- The guest-to-host firewall allows the model endpoint and rejects the
-  listening Lima SSH port from a real raw-process probe.
+- The Anthropic mock listens only on loopback `127.0.0.1:19082`.
+- The guest-to-host firewall allows only relay port `18083` and rejects Lima
+  SSH plus the retired direct ports `18081` and `18082` from a real guest.
+- The strict mock accepts only the exact node-owned `x-api-key`; the guest
+  receives a public placeholder rather than the upstream credential.
 - The negative resume probe is rejected before the real microVM run.
 - Both Requests complete and use different attempt IDs.
 - The second stream contains
@@ -62,6 +64,7 @@ continuity token.
 
 ```sh
 limactl shell firecracker-lab -- journalctl -u ampule-node-agent.service --no-pager -n 200
+limactl shell firecracker-lab -- journalctl -u ampule-model-relay.service --no-pager -n 200
 limactl shell firecracker-lab -- journalctl -u ampule-claude-mock.service --no-pager -n 200
 limactl shell firecracker-lab -- find /var/lib/ampule/attempts -name console.log -print
 kubectl --context rancher-desktop -n ampule-system logs deployment/session-api --tail=200

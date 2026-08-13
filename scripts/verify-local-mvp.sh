@@ -61,7 +61,11 @@ session_json=$(curl -fsS -X POST "$api_url/v1/sessions" \
 session_id=$(printf '%s' "$session_json" | jq -er .id)
 
 echo "[3/7] writing the workspace in microVM attempt one"
-firewall_probe='import socket,sys; allowed=socket.create_connection(("172.16.0.1",18082),2); allowed.close(); print("ampule-firewall-allowed:18082"); connection=socket.socket(); connection.settimeout(2); result=connection.connect_ex(("172.16.0.1",22)); connection.close(); print(f"ampule-firewall-blocked:{result}"); sys.exit(1 if result == 0 else 0)'
+firewall_probe='import socket,sys; allowed=socket.create_connection(("172.16.0.1",18083),2); allowed.close(); print("ampule-firewall-allowed:18083"); blocked=[]
+for port in (22,18081,18082):
+ connection=socket.socket(); connection.settimeout(2); result=connection.connect_ex(("172.16.0.1",port)); connection.close(); print(f"ampule-firewall-blocked:{port}:{result}"); blocked.append(result != 0)
+ipv6_disabled=open("/proc/sys/net/ipv6/conf/eth0/disable_ipv6").read().strip()=="1"; connection=socket.socket(socket.AF_INET6); connection.settimeout(2); ipv6_result=connection.connect_ex(("fe80::1",22,0,socket.if_nametoindex("eth0"))); connection.close(); print(f"ampule-ipv6-disabled:{ipv6_disabled}:{ipv6_result}")
+sys.exit(0 if all(blocked) and ipv6_disabled and ipv6_result != 0 else 1)'
 first_body=$(jq -nc --arg marker "$marker" --arg probe "$firewall_probe" \
 	'{input:{argv:["/bin/sh","-lc",("/usr/bin/python3 -c " + ($probe|@sh) + " && printf %s " + ($marker|@sh) + " > /workspace/persisted.txt; cat /workspace/persisted.txt")],cwd:"/workspace"}}')
 first_json=$(create_request "$session_id" "$run_token-request-1" "$first_body")
@@ -113,8 +117,11 @@ curl -fsS -X POST "$api_url/v1/sessions/$session_id/requests/$cancel_request/can
 echo "[7/7] checking replay, pause/resume, and teardown"
 stream=$(curl -sS --max-time 3 "$api_url/v1/sessions/$session_id/stream?cursor=0" 2>/dev/null || true)
 printf '%s' "$stream" | grep -F "$marker" >/dev/null
-printf '%s' "$stream" | grep -F 'ampule-firewall-allowed:18082' >/dev/null
-printf '%s' "$stream" | grep -F 'ampule-firewall-blocked:' >/dev/null
+printf '%s' "$stream" | grep -F 'ampule-firewall-allowed:18083' >/dev/null
+for port in 22 18081 18082; do
+	printf '%s' "$stream" | grep -F "ampule-firewall-blocked:$port:" >/dev/null
+done
+printf '%s' "$stream" | grep -F 'ampule-ipv6-disabled:True:' >/dev/null
 printf '%s' "$stream" | grep -F 'got:hello-from-input' >/dev/null
 if printf '%s' "$stream" | grep -F 'run.changed_files' >/dev/null; then
 	echo "guest unexpectedly emitted removed changed-file tracking" >&2

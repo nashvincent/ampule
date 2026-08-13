@@ -58,7 +58,11 @@ verify_guest_host_firewall() {
 		-H "Idempotency-Key: $run_token-firewall-session" \
 		--data '{"harness":"raw-process"}')
 	probe_session=$(printf '%s' "$probe_session_json" | jq -er .id)
-	probe_code='import socket,sys; allowed=socket.create_connection(("172.16.0.1",18082),2); allowed.close(); print("ampule-firewall-allowed:18082"); connection=socket.socket(); connection.settimeout(2); result=connection.connect_ex(("172.16.0.1",22)); connection.close(); print(f"ampule-firewall-blocked:{result}"); sys.exit(1 if result == 0 else 0)'
+probe_code='import socket,sys; allowed=socket.create_connection(("172.16.0.1",18083),2); allowed.close(); print("ampule-firewall-allowed:18083"); blocked=[]
+for port in (22,18081,18082):
+ connection=socket.socket(); connection.settimeout(2); result=connection.connect_ex(("172.16.0.1",port)); connection.close(); print(f"ampule-firewall-blocked:{port}:{result}"); blocked.append(result != 0)
+ipv6_disabled=open("/proc/sys/net/ipv6/conf/eth0/disable_ipv6").read().strip()=="1"; connection=socket.socket(socket.AF_INET6); connection.settimeout(2); ipv6_result=connection.connect_ex(("fe80::1",22,0,socket.if_nametoindex("eth0"))); connection.close(); print(f"ampule-ipv6-disabled:{ipv6_disabled}:{ipv6_result}")
+sys.exit(0 if all(blocked) and ipv6_disabled and ipv6_result != 0 else 1)'
 	probe_body=$(jq -nc --arg code "$probe_code" \
 		'{input:{argv:["/usr/bin/python3","-c",$code],cwd:"/workspace"}}')
 	probe_json=$(curl -fsS -X POST "$api_url/v1/sessions/$probe_session/requests" \
@@ -68,36 +72,40 @@ verify_guest_host_firewall() {
 	probe_request=$(printf '%s' "$probe_json" | jq -er .id)
 	wait_for_request_state "$probe_session" "$probe_request" completed 120
 	probe_stream=$(curl -sS --max-time 3 "$api_url/v1/sessions/$probe_session/stream?cursor=0" 2>/dev/null || true)
-	printf '%s' "$probe_stream" | grep -F 'ampule-firewall-allowed:18082' >/dev/null || {
-		echo "guest could not reach the allowed Claude model endpoint" >&2
+	printf '%s' "$probe_stream" | grep -F 'ampule-firewall-allowed:18083' >/dev/null || {
+		echo "guest could not reach the allowed model relay" >&2
 		exit 1
 	}
-	printf '%s' "$probe_stream" | grep -F 'ampule-firewall-blocked:' >/dev/null || {
-		echo "guest did not prove that the listening host SSH port was blocked" >&2
+	for port in 22 18081 18082; do
+		printf '%s' "$probe_stream" | grep -F "ampule-firewall-blocked:$port:" >/dev/null || {
+			echo "guest did not prove that host port $port was blocked" >&2
+			exit 1
+		}
+	done
+	printf '%s' "$probe_stream" | grep -F 'ampule-ipv6-disabled:True:' >/dev/null || {
+		echo "guest IPv6 was not disabled" >&2
 		exit 1
 	}
 }
 
 echo "[1/5] checking the strict host-only Anthropic Messages mock and guest-to-host firewall"
 limactl shell "$lima_instance" -- sh -ec \
-	'test "$(cat /proc/sys/net/ipv4/ip_forward)" = 0; ip -4 addr show dev ampule-tap0 | grep -q "172.16.0.1/30"; ! ip -4 route show dev ampule-tap0 | grep -q "^default "; curl -fsS http://172.16.0.1:18082/healthz' \
-	| jq -e '.status == "ok" and .model == "ampule-claude-mock"' >/dev/null
+	'test "$(cat /proc/sys/net/ipv4/ip_forward)" = 0; test "$(cat /proc/sys/net/ipv6/conf/ampule-tap0/disable_ipv6)" = 1; ! ip -6 addr show dev ampule-tap0 scope link | grep -q "inet6 "; ip -4 addr show dev ampule-tap0 | grep -q "172.16.0.1/30"; ! ip -4 route show dev ampule-tap0 | grep -q "^default "; curl -fsS http://127.0.0.1:19082/healthz; sudo curl -fsS --unix-socket /run/ampule/model-relay.sock http://localhost/healthz' \
+	| jq -se '.[0].status == "ok" and .[0].model == "ampule-claude-mock" and .[1].status == "ok"' >/dev/null
 verify_guest_host_firewall
 
 first_probe=$(jq -nc --arg token "$continuity_token" --arg model "$model" \
 	'{model:$model,max_tokens:64,stream:true,messages:[{role:"user",content:$token}]}')
-first_probe_body=$(limactl shell "$lima_instance" -- curl -fsS \
-	-X POST http://172.16.0.1:18082/v1/messages \
-	-H 'Content-Type: application/json' --data "$first_probe")
+first_probe_body=$(limactl shell "$lima_instance" -- sudo sh -ec \
+	'key=$(cat /etc/ampule/credentials/claude-upstream-key); curl -fsS -X POST http://127.0.0.1:19082/v1/messages -H "Content-Type: application/json" -H "x-api-key: $key" --data "$1"' sh "$first_probe")
 printf '%s' "$first_probe_body" | grep -F 'event: message_start' >/dev/null
 printf '%s' "$first_probe_body" | grep -F "CLAUDE_FIRST_ACK:$continuity_token" >/dev/null
 printf '%s' "$first_probe_body" | grep -F 'event: message_stop' >/dev/null
 
 broken_resume=$(jq -nc --arg token "$continuity_token" --arg model "$model" \
 	'{model:$model,max_tokens:64,stream:true,messages:[{role:"user",content:$token},{role:"user",content:"AMPULE_CLAUDE_RESUME"}]}')
-broken_result=$(limactl shell "$lima_instance" -- curl -sS -w '\n%{http_code}' \
-	-X POST http://172.16.0.1:18082/v1/messages \
-	-H 'Content-Type: application/json' --data "$broken_resume")
+broken_result=$(limactl shell "$lima_instance" -- sudo sh -ec \
+	'key=$(cat /etc/ampule/credentials/claude-upstream-key); curl -sS -w "\n%{http_code}" -X POST http://127.0.0.1:19082/v1/messages -H "Content-Type: application/json" -H "x-api-key: $key" --data "$1"' sh "$broken_resume")
 broken_status=$(printf '%s\n' "$broken_result" | tail -n 1)
 broken_body=$(printf '%s\n' "$broken_result" | sed '$d')
 [ "$broken_status" = 409 ] || {

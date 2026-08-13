@@ -211,12 +211,23 @@ components:
         harness:
           type: string
           enum: [raw-process, pi, claude-code]
+        model_route:
+          type: string
+          minLength: 1
+          description: |
+            Optional administrator-defined model route. Omit to use the harness
+            default. Raw-process sessions cannot bind a model route.
     AgentSession:
       type: object
       required: [id, harness, state, created_at, updated_at]
       properties:
         id: { type: string }
         harness: { type: string }
+        model_binding:
+          anyOf:
+            - $ref: '#/components/schemas/ModelBinding'
+            - type: 'null'
+          description: Immutable, non-secret model route selected for the session.
         state:
           type: string
           enum: [creating, active, paused, closing, closed, failed]
@@ -224,6 +235,23 @@ components:
         latest_checkpoint_id: { type: [string, 'null'] }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+    ModelBinding:
+      type: object
+      additionalProperties: false
+      required: [route_id, revision, protocol, default_model, allowed_models]
+      properties:
+        route_id: { type: string }
+        revision:
+          type: string
+          description: Content revision of the administrator route configuration.
+        protocol:
+          type: string
+          description: Native harness-to-model wire protocol.
+        default_model: { type: string }
+        allowed_models:
+          type: array
+          minItems: 1
+          items: { type: string }
     CreateRequest:
       type: object
       required: [input]
@@ -233,7 +261,8 @@ components:
           description: |
             Adapter-native request input selected by the session's harness. Claude
             Code accepts a required message and optional model. Pi accepts a required
-            message plus optional provider, model and thinking.
+            message plus optional model and thinking. Provider routing is selected by
+            the session's administrator-defined model route, not by request input.
           anyOf:
             - $ref: '#/components/schemas/RawProcessInput'
             - $ref: '#/components/schemas/PiInput'
@@ -257,12 +286,9 @@ components:
         message:
           type: string
           minLength: 1
-        provider:
-          type: string
-          description: Optional Pi provider name. Uses Pi's configured default when omitted.
         model:
           type: string
-          description: Optional Pi model ID. Uses Pi's configured default when omitted.
+          description: Optional model from the session binding's allowed_models; uses default_model when omitted.
         thinking:
           type: string
           enum: [off, minimal, low, medium, high, xhigh, max]
@@ -278,7 +304,7 @@ components:
         model:
           type: string
           minLength: 1
-          description: Optional Claude Code model ID. Uses the node's configured default when omitted.
+          description: Optional model from the session binding's allowed_models; uses default_model when omitted.
     AgentRequest:
       type: object
       required: [id, session_id, state, created_at, updated_at]

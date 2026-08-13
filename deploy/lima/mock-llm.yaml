@@ -9,7 +9,7 @@ streaming:
 oauth:
   protectedPaths: []
   metadata:
-    issuerOverride: "http://localhost:18081/"
+    issuerOverride: "http://localhost:19081/"
 
 # Rules are evaluated in order and the last match wins. Keep the failure rule
 # first so only the two exact, ordered Pi calls below can advance the scenario.

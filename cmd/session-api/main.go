@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ampule-project/ampule/internal/controlplane"
+	"github.com/ampule-project/ampule/internal/modelaccess"
 	"github.com/ampule-project/ampule/internal/store/postgres"
 )
 
@@ -30,8 +31,25 @@ func main() {
 		logger.Error("database migration failed", "error", err)
 		os.Exit(1)
 	}
+	modelRoutesPath := envOr("AMPULE_MODEL_ROUTES_PATH", "/etc/ampule/model-routes/routes.json")
+	modelRoutes, err := modelaccess.Load(modelRoutesPath)
+	if err != nil {
+		logger.Error("model-route catalog unavailable", "error", err, "path", modelRoutesPath)
+		os.Exit(1)
+	}
+	for _, harness := range []string{"pi", "claude-code"} {
+		binding, err := modelRoutes.Resolve(harness, "")
+		if err != nil {
+			logger.Error("default model route unavailable", "error", err, "harness", harness)
+			os.Exit(1)
+		}
+		if err := store.BackfillLegacyModelBinding(ctx, harness, binding); err != nil {
+			logger.Error("legacy session model binding failed", "error", err, "harness", harness)
+			os.Exit(1)
+		}
+	}
 
-	control := controlplane.New(store, logger)
+	control := controlplane.New(store, logger, modelRoutes)
 	go control.RunScheduler(ctx)
 	server := &http.Server{
 		Addr:              envOr("HTTP_ADDR", ":8080"),

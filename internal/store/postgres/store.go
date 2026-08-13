@@ -18,9 +18,10 @@ import (
 )
 
 var (
-	ErrNotFound = errors.New("not found")
-	ErrConflict = errors.New("conflict")
-	ErrNoWork   = errors.New("no schedulable work")
+	ErrNotFound           = errors.New("not found")
+	ErrConflict           = errors.New("conflict")
+	ErrNoWork             = errors.New("no schedulable work")
+	ErrLegacyModelBinding = errors.New("legacy session is missing model binding")
 )
 
 type Store struct {
@@ -114,45 +115,43 @@ func (s *Store) Migrate(ctx context.Context) error {
 	return tx.Commit()
 }
 
-func (s *Store) CreateSession(ctx context.Context, id, token, harness string) (domain.AgentSession, error) {
-	var existing domain.AgentSession
-	var labels []byte
-	err := s.db.QueryRowContext(ctx, `
-		SELECT id, harness, state, COALESCE(active_attempt_id, ''), COALESCE(latest_checkpoint_id, ''), labels, created_at, updated_at
-		FROM agent_sessions WHERE create_token = $1`, token).Scan(
-		&existing.ID, &existing.Harness, &existing.State, &existing.ActiveAttemptID,
-		&existing.LatestCheckpointID, &labels, &existing.CreatedAt, &existing.UpdatedAt,
-	)
-	if err == nil {
-		if err := json.Unmarshal(labels, &existing.Labels); err != nil {
-			return domain.AgentSession{}, fmt.Errorf("decode session labels: %w", err)
-		}
-		if existing.Harness != harness {
-			return domain.AgentSession{}, fmt.Errorf("%w: idempotency key was used with another harness", ErrConflict)
-		}
-		return existing, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+func (s *Store) CreateSession(ctx context.Context, id, token, harness string, binding *domain.ModelBinding) (domain.AgentSession, error) {
+	now := time.Now().UTC()
+	bindingValue, err := encodeModelBinding(binding)
+	if err != nil {
 		return domain.AgentSession{}, err
 	}
-
-	now := time.Now().UTC()
-	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO agent_sessions(id, create_token, harness, state, labels, created_at, updated_at)
-		VALUES ($1, $2, $3, 'active', '{}'::jsonb, $4, $4)`, id, token, harness, now)
+	result, err := s.db.ExecContext(ctx, `
+		INSERT INTO agent_sessions(id, create_token, harness, model_binding, state, labels, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, 'active', '{}'::jsonb, $5, $5)
+		ON CONFLICT (create_token) DO NOTHING`, id, token, harness, bindingValue, now)
 	if err != nil {
 		return domain.AgentSession{}, fmt.Errorf("insert session: %w", err)
 	}
-	return s.GetSession(ctx, id)
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return domain.AgentSession{}, fmt.Errorf("inspect session insert: %w", err)
+	}
+	if rows == 1 {
+		return s.GetSession(ctx, id)
+	}
+	existing, err := s.getSessionByCreateToken(ctx, token)
+	if err != nil {
+		return domain.AgentSession{}, err
+	}
+	if !sessionCreateMatches(existing, harness, binding) {
+		return domain.AgentSession{}, fmt.Errorf("%w: idempotency key was used with another harness or model route", ErrConflict)
+	}
+	return existing, nil
 }
 
-func (s *Store) GetSession(ctx context.Context, id string) (domain.AgentSession, error) {
+func (s *Store) getSessionByCreateToken(ctx context.Context, token string) (domain.AgentSession, error) {
 	var session domain.AgentSession
-	var labels []byte
+	var labels, binding []byte
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, harness, state, COALESCE(active_attempt_id, ''), COALESCE(latest_checkpoint_id, ''), labels, created_at, updated_at
-		FROM agent_sessions WHERE id = $1`, id).Scan(
-		&session.ID, &session.Harness, &session.State, &session.ActiveAttemptID,
+		SELECT id, harness, model_binding, state, COALESCE(active_attempt_id, ''), COALESCE(latest_checkpoint_id, ''), labels, created_at, updated_at
+		FROM agent_sessions WHERE create_token = $1`, token).Scan(
+		&session.ID, &session.Harness, &binding, &session.State, &session.ActiveAttemptID,
 		&session.LatestCheckpointID, &labels, &session.CreatedAt, &session.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -161,10 +160,62 @@ func (s *Store) GetSession(ctx context.Context, id string) (domain.AgentSession,
 	if err != nil {
 		return domain.AgentSession{}, err
 	}
+	if err := decodeModelBinding(binding, &session.ModelBinding); err != nil {
+		return domain.AgentSession{}, err
+	}
 	if err := json.Unmarshal(labels, &session.Labels); err != nil {
 		return domain.AgentSession{}, fmt.Errorf("decode session labels: %w", err)
 	}
 	return session, nil
+}
+
+func sessionCreateMatches(existing domain.AgentSession, harness string, binding *domain.ModelBinding) bool {
+	return existing.Harness == harness && reflect.DeepEqual(existing.ModelBinding, binding)
+}
+
+func (s *Store) GetSession(ctx context.Context, id string) (domain.AgentSession, error) {
+	var session domain.AgentSession
+	var labels, binding []byte
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, harness, model_binding, state, COALESCE(active_attempt_id, ''), COALESCE(latest_checkpoint_id, ''), labels, created_at, updated_at
+		FROM agent_sessions WHERE id = $1`, id).Scan(
+		&session.ID, &session.Harness, &binding, &session.State, &session.ActiveAttemptID,
+		&session.LatestCheckpointID, &labels, &session.CreatedAt, &session.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.AgentSession{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.AgentSession{}, err
+	}
+	if err := decodeModelBinding(binding, &session.ModelBinding); err != nil {
+		return domain.AgentSession{}, err
+	}
+	if err := json.Unmarshal(labels, &session.Labels); err != nil {
+		return domain.AgentSession{}, fmt.Errorf("decode session labels: %w", err)
+	}
+	return session, nil
+}
+
+// BackfillLegacyModelBinding makes pre-model-route sessions schedulable after
+// upgrade. It only fills NULL bindings and therefore never changes a decision
+// already made for a session.
+func (s *Store) BackfillLegacyModelBinding(ctx context.Context, harness string, binding *domain.ModelBinding) error {
+	if harness == "raw-process" || binding == nil {
+		return fmt.Errorf("legacy model binding requires a model-backed harness and binding")
+	}
+	encoded, err := encodeModelBinding(binding)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE agent_sessions
+		SET model_binding = $2, version = version + 1, updated_at = now()
+		WHERE harness = $1 AND model_binding IS NULL`, harness, encoded)
+	if err != nil {
+		return fmt.Errorf("backfill legacy %s model bindings: %w", harness, err)
+	}
+	return nil
 }
 
 func (s *Store) SetSessionPaused(ctx context.Context, id string, paused bool) (domain.AgentSession, error) {
@@ -302,16 +353,32 @@ func (s *Store) ScheduleOne(ctx context.Context) error {
 	defer tx.Rollback()
 
 	var requestID, sessionID, harness string
-	var input []byte
+	var input, bindingJSON []byte
 	err = tx.QueryRowContext(ctx, `
-		SELECT r.id, r.session_id, r.native_input, s.harness
+		SELECT r.id, r.session_id, r.native_input, s.harness, s.model_binding
 		FROM requests r
 		JOIN agent_sessions s ON s.id = r.session_id
 		WHERE r.state = 'accepted' AND r.attempt_id IS NULL AND s.state = 'active' AND s.active_attempt_id IS NULL
+		  AND (s.harness = 'raw-process' OR s.model_binding IS NOT NULL)
 		ORDER BY r.created_at, r.id
 		FOR UPDATE OF r, s SKIP LOCKED
-		LIMIT 1`).Scan(&requestID, &sessionID, &input, &harness)
+		LIMIT 1`).Scan(&requestID, &sessionID, &input, &harness, &bindingJSON)
 	if errors.Is(err, sql.ErrNoRows) {
+		var legacySessionID, legacyHarness string
+		legacyErr := tx.QueryRowContext(ctx, `
+			SELECT s.id, s.harness
+			FROM requests r
+			JOIN agent_sessions s ON s.id = r.session_id
+			WHERE r.state = 'accepted' AND r.attempt_id IS NULL AND s.state = 'active'
+			  AND s.active_attempt_id IS NULL AND s.harness <> 'raw-process' AND s.model_binding IS NULL
+			ORDER BY r.created_at, r.id
+			LIMIT 1`).Scan(&legacySessionID, &legacyHarness)
+		if legacyErr == nil {
+			return fmt.Errorf("%w: session %s uses harness %s", ErrLegacyModelBinding, legacySessionID, legacyHarness)
+		}
+		if !errors.Is(legacyErr, sql.ErrNoRows) {
+			return legacyErr
+		}
 		return ErrNoWork
 	}
 	if err != nil {
@@ -354,7 +421,11 @@ func (s *Store) ScheduleOne(ctx context.Context) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE execution_nodes SET state = 'busy', active_attempt_id = $2, updated_at = now() WHERE id = $1`, nodeID, attemptID); err != nil {
 		return err
 	}
-	payload, err := marshalAttemptStart(attemptID, sessionID, requestID, generation, harness, input)
+	var binding *domain.ModelBinding
+	if err := decodeModelBinding(bindingJSON, &binding); err != nil {
+		return err
+	}
+	payload, err := marshalAttemptStart(attemptID, sessionID, requestID, generation, harness, input, binding)
 	if err != nil {
 		return err
 	}
@@ -367,15 +438,43 @@ func (s *Store) ScheduleOne(ctx context.Context) error {
 	return tx.Commit()
 }
 
-func marshalAttemptStart(attemptID, sessionID, requestID string, generation int64, harness string, input json.RawMessage) ([]byte, error) {
-	return json.Marshal(map[string]any{
+func marshalAttemptStart(attemptID, sessionID, requestID string, generation int64, harness string, input json.RawMessage, binding *domain.ModelBinding) ([]byte, error) {
+	payload := map[string]any{
 		"attempt_id": attemptID,
 		"session_id": sessionID,
 		"request_id": requestID,
 		"generation": generation,
 		"harness":    harness,
 		"input":      json.RawMessage(input),
-	})
+	}
+	if binding != nil {
+		payload["model_binding"] = binding
+	}
+	return json.Marshal(payload)
+}
+
+func encodeModelBinding(binding *domain.ModelBinding) (any, error) {
+	if binding == nil {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(binding)
+	if err != nil {
+		return nil, fmt.Errorf("encode model binding: %w", err)
+	}
+	return encoded, nil
+}
+
+func decodeModelBinding(encoded []byte, target **domain.ModelBinding) error {
+	if len(encoded) == 0 || string(encoded) == "null" {
+		*target = nil
+		return nil
+	}
+	var binding domain.ModelBinding
+	if err := json.Unmarshal(encoded, &binding); err != nil {
+		return fmt.Errorf("decode model binding: %w", err)
+	}
+	*target = &binding
+	return nil
 }
 
 func (s *Store) ClaimCommand(ctx context.Context, nodeID string) (Command, error) {

@@ -34,6 +34,12 @@ spec:
                 secretKeyRef:
                   name: ampule-postgres
                   key: database-url
+            - name: AMPULE_MODEL_ROUTES_PATH
+              value: /etc/ampule/model-routes/routes.json
+          volumeMounts:
+            - name: model-routes
+              mountPath: /etc/ampule/model-routes
+              readOnly: true
           readinessProbe:
             httpGet: { path: /readyz, port: http }
             periodSeconds: 2
@@ -47,6 +53,10 @@ spec:
               drop: [ALL]
           resources:
             {{- toYaml .Values.sessionApi.resources | nindent 12 }}
+      volumes:
+        - name: model-routes
+          configMap:
+            name: ampule-model-routes
 ---
 apiVersion: v1
 kind: Service

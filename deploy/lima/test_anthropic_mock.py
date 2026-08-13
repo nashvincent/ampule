@@ -18,6 +18,25 @@ SPEC.loader.exec_module(MOCK)
 
 
 class AnthropicStreamShapeTest(unittest.TestCase):
+    def test_expected_auth_strips_only_newline(self) -> None:
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as credential:
+            credential.write("upstream-secret\n")
+            credential.flush()
+            previous_name = MOCK.EXPECTED_AUTH_CREDENTIAL
+            previous_directory = MOCK.os.environ.get("CREDENTIALS_DIRECTORY")
+            try:
+                MOCK.EXPECTED_AUTH_CREDENTIAL = Path(credential.name).name
+                MOCK.os.environ["CREDENTIALS_DIRECTORY"] = str(Path(credential.name).parent)
+                self.assertEqual(MOCK.expected_auth(), "upstream-secret")
+            finally:
+                MOCK.EXPECTED_AUTH_CREDENTIAL = previous_name
+                if previous_directory is None:
+                    MOCK.os.environ.pop("CREDENTIALS_DIRECTORY", None)
+                else:
+                    MOCK.os.environ["CREDENTIALS_DIRECTORY"] = previous_directory
+
     def test_stream_event_sequence_and_payloads(self) -> None:
         response_text = "CLAUDE_FIRST_ACK:AMPULE_CLAUDE_TEST"
         events = MOCK.Handler.stream_events(response_text)

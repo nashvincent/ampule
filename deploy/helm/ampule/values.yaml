@@ -13,6 +13,37 @@ sessionApi:
       cpu: 250m
       memory: 128Mi
 
+# Slow-moving, non-secret administrator configuration. Upstream credentials are
+# referenced by name and resolved only by trusted execution-node components.
+modelRoutes:
+  defaultRoutes:
+    pi: pi-local
+    claude-code: claude-local
+  routes:
+    - id: pi-local
+      protocol: openai-chat-completions
+      localPath: /pi
+      upstreamURL: http://127.0.0.1:19081
+      authentication:
+        type: static-header
+        credentialRef: pi-upstream-key
+        header: Authorization
+        scheme: Bearer
+      compatibleHarnesses: [pi]
+      defaultModel: ampule-pi-mock
+      allowedModels: [ampule-pi-mock]
+    - id: claude-local
+      protocol: anthropic-messages
+      localPath: /claude
+      upstreamURL: http://127.0.0.1:19082
+      authentication:
+        type: static-header
+        credentialRef: claude-upstream-key
+        header: x-api-key
+      compatibleHarnesses: [claude-code]
+      defaultModel: ampule-claude-mock
+      allowedModels: [ampule-claude-mock]
+
 operator:
   repository: ampule/execution-pool-operator
   replicas: 1

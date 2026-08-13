@@ -20,9 +20,8 @@ boundary.
 1. Run `make check` for Go, guest-supervisor, and shell tests (`Makefile`).
 2. For guest changes, run `make guest-build`. The build must
    checksum the immutable Ubuntu base and produce the versioned ext4 image.
-3. For Pi or guest-network changes, run `make pi-lab-setup` twice. For Claude
-   Code changes, run `make claude-lab-setup` twice. Each setup must be
-   idempotent.
+3. For harness or guest-network changes, run `make model-relay-lab-setup`
+   twice. The shared relay setup must be idempotent.
 4. Run `make node-deploy`, then `make node-status`. The
    systemd service must be active and registered without repeated poll errors.
 5. Run the harness-specific `make raw-smoke`, `make pi-smoke`, or
@@ -39,8 +38,8 @@ boundary.
 - Claude Code's second attempt uses a different microVM and only receives
   `CLAUDE_RESUME_ACK` when its durable native session includes the first user
   and assistant records.
-- A real guest reaches the allowlisted model port but is rejected from the
-  listening Lima SSH port; forwarding remains disabled.
+- A real guest reaches relay port `18083` but is rejected from Lima SSH and
+  retired direct model ports `18081`/`18082`; forwarding remains disabled.
 - Cancellation reaches `cancelled`, not generic `failed`.
 - The guest emits `run.exited` only after `sync()`; no changed-file scan or
   changed-file platform API is introduced.
@@ -50,6 +49,7 @@ boundary.
 
 ```sh
 limactl shell firecracker-lab -- journalctl -u ampule-node-agent.service --no-pager -n 200
+limactl shell firecracker-lab -- journalctl -u ampule-model-relay.service --no-pager -n 200
 limactl shell firecracker-lab -- journalctl -u ampule-pi-mock.service --no-pager -n 200
 limactl shell firecracker-lab -- journalctl -u ampule-claude-mock.service --no-pager -n 200
 limactl shell firecracker-lab -- find /var/lib/ampule/attempts -name console.log -print

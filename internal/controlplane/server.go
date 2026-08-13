@@ -4,18 +4,20 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/ampule-project/ampule/internal/modelaccess"
 	"github.com/ampule-project/ampule/internal/store/postgres"
 )
 
 const maxBodyBytes = 1 << 20
 
 type Server struct {
-	store  *postgres.Store
-	logger *slog.Logger
+	store       *postgres.Store
+	logger      *slog.Logger
+	modelRoutes *modelaccess.Catalog
 }
 
-func New(store *postgres.Store, logger *slog.Logger) *Server {
-	return &Server{store: store, logger: logger}
+func New(store *postgres.Store, logger *slog.Logger, modelRoutes *modelaccess.Catalog) *Server {
+	return &Server{store: store, logger: logger, modelRoutes: modelRoutes}
 }
 
 func (s *Server) Handler() http.Handler {

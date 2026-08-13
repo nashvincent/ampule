@@ -5,10 +5,10 @@ set -euo pipefail
 # writable; Ampule always builds a versioned copy.
 lab_root="${MICROVM_LAB_ROOT:-$HOME/microvm-lab}"
 source_image="$lab_root/artifacts/ubuntu-24.04.ext4"
-target_image="$lab_root/images/execution-plane-ubuntu-v0.7.0.ext4"
-guest_source="${AMPULE_GUEST_SOURCE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/guest/v0.7.0}"
+target_image="$lab_root/images/execution-plane-ubuntu-v0.7.2.ext4"
+guest_source="${AMPULE_GUEST_SOURCE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/guest/v0.7.2}"
 download_dir="$lab_root/downloads"
-mount_dir=/mnt/ampule-guest-v0.7.0-build
+mount_dir=/mnt/ampule-guest-v0.7.2-build
 expected_base_sha256=45d1f6563924279cd2b074c0e0a7b3134d11800c24e72a92c8d40b4c3c142c41
 target_image_size=2G
 node_version=22.23.2
@@ -131,7 +131,7 @@ fsck_exit=$?
 set -e
 [ "$fsck_exit" -le 1 ] || exit "$fsck_exit"
 sudo resize2fs "$target_image"
-sudo tune2fs -U random -L ampule-v0.7.0 "$target_image"
+sudo tune2fs -U random -L ampule-v0.7.2 "$target_image"
 sudo mkdir -p "$mount_dir"
 sudo mount -t ext4 -o loop,rw "$target_image" "$mount_dir"
 mounted=true

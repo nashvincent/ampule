@@ -10,8 +10,9 @@ User=nobody
 Group=nogroup
 WorkingDirectory=/opt/ampule/mock-llm/0.1.29-82901f8
 Environment=NODE_ENV=production
-Environment=HOST=172.16.0.1
-Environment=PORT=18081
+Environment=HOST=127.0.0.1
+Environment=PORT=19081
+LoadCredential=pi-upstream-key:/etc/ampule/credentials/pi-upstream-key
 ExecStart=/opt/ampule/node-v22.23.2/bin/node --jitless /opt/ampule/mock-llm/0.1.29-82901f8/dist/main.js --config /etc/ampule/mock-llm.yaml
 Restart=on-failure
 RestartSec=1

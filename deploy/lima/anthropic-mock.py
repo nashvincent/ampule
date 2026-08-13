@@ -13,10 +13,21 @@ from typing import Any
 from urllib.parse import urlparse
 
 
-LISTEN_HOST = os.environ.get("AMPULE_MOCK_HOST", "172.16.0.1")
-LISTEN_PORT = int(os.environ.get("AMPULE_MOCK_PORT", "18082"))
+LISTEN_HOST = os.environ.get("AMPULE_MOCK_HOST", "127.0.0.1")
+LISTEN_PORT = int(os.environ.get("AMPULE_MOCK_PORT", "19082"))
+EXPECTED_AUTH_CREDENTIAL = os.environ.get("AMPULE_EXPECTED_AUTH_CREDENTIAL", "")
 MODEL = "ampule-claude-mock"
 TOKEN_PATTERN = re.compile(r"AMPULE_CLAUDE_[A-Za-z0-9_.:-]+")
+
+
+def expected_auth() -> str:
+    if not EXPECTED_AUTH_CREDENTIAL:
+        return ""
+    credential_path = os.path.join(
+        os.environ["CREDENTIALS_DIRECTORY"], EXPECTED_AUTH_CREDENTIAL
+    )
+    with open(credential_path, encoding="utf-8") as credential:
+        return credential.read().rstrip("\r\n")
 
 
 def content_text(content: Any) -> str:
@@ -92,6 +103,24 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(
                 HTTPStatus.NOT_FOUND,
                 {"type": "error", "error": {"type": "not_found_error", "message": "not found"}},
+            )
+            return
+
+        configured_auth = expected_auth()
+        if configured_auth and (
+            self.headers.get("x-api-key") != configured_auth
+            or self.headers.get("Authorization") is not None
+            or self.headers.get("Proxy-Authorization") is not None
+        ):
+            self.send_json(
+                HTTPStatus.UNAUTHORIZED,
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "authentication_error",
+                        "message": "relay-owned authentication is required",
+                    },
+                },
             )
             return
 

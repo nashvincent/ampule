@@ -3,6 +3,7 @@ package nodeagent
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -10,21 +11,20 @@ import (
 )
 
 type Config struct {
-	NodeID          string
-	Pool            string
-	Architecture    string
-	ControlPlaneURL string
-	LabRoot         string
-	DataDir         string
-	FirecrackerPath string
-	KernelPath      string
-	GuestImagePath  string
-	NetworkTap      string
-	PiModelsPath    string
-	PiModelsJSON    []byte
-	ClaudeBaseURL   string
-	ClaudeAPIKey    string
-	ClaudeModel     string
+	NodeID           string
+	Pool             string
+	Architecture     string
+	ControlPlaneURL  string
+	LabRoot          string
+	DataDir          string
+	FirecrackerPath  string
+	KernelPath       string
+	GuestImagePath   string
+	NetworkTap       string
+	GuestSourceIP    string
+	PiModelsPath     string
+	PiModelsJSON     []byte
+	ModelRelaySocket string
 }
 
 func LoadConfig() (Config, error) {
@@ -34,20 +34,19 @@ func LoadConfig() (Config, error) {
 	}
 	labRoot := envOr("AMPULE_LAB_ROOT", filepath.Join(home, "microvm-lab"))
 	config := Config{
-		NodeID:          envOr("AMPULE_NODE_ID", "local-lima"),
-		Pool:            envOr("AMPULE_POOL", "local"),
-		Architecture:    envOr("AMPULE_ARCHITECTURE", runtime.GOARCH),
-		ControlPlaneURL: envOr("AMPULE_CONTROL_PLANE_URL", "http://host.lima.internal:18080"),
-		LabRoot:         labRoot,
-		DataDir:         envOr("AMPULE_DATA_DIR", filepath.Join(home, ".local", "share", "ampule")),
-		FirecrackerPath: envOr("AMPULE_FIRECRACKER_PATH", filepath.Join(labRoot, "bin", "firecracker")),
-		KernelPath:      envOr("AMPULE_KERNEL_PATH", filepath.Join(labRoot, "artifacts", "vmlinux-6.1.155")),
-		GuestImagePath:  envOr("AMPULE_GUEST_IMAGE_PATH", filepath.Join(labRoot, "images", "execution-plane-ubuntu-v0.7.0.ext4")),
-		NetworkTap:      envOr("AMPULE_NETWORK_TAP", "ampule-tap0"),
-		PiModelsPath:    os.Getenv("AMPULE_PI_MODELS_PATH"),
-		ClaudeBaseURL:   envOr("AMPULE_CLAUDE_BASE_URL", "http://172.16.0.1:18082"),
-		ClaudeAPIKey:    envOr("AMPULE_CLAUDE_API_KEY", "ampule-local-development-only"),
-		ClaudeModel:     os.Getenv("AMPULE_CLAUDE_MODEL"),
+		NodeID:           envOr("AMPULE_NODE_ID", "local-lima"),
+		Pool:             envOr("AMPULE_POOL", "local"),
+		Architecture:     envOr("AMPULE_ARCHITECTURE", runtime.GOARCH),
+		ControlPlaneURL:  envOr("AMPULE_CONTROL_PLANE_URL", "http://host.lima.internal:18080"),
+		LabRoot:          labRoot,
+		DataDir:          envOr("AMPULE_DATA_DIR", filepath.Join(home, ".local", "share", "ampule")),
+		FirecrackerPath:  envOr("AMPULE_FIRECRACKER_PATH", filepath.Join(labRoot, "bin", "firecracker")),
+		KernelPath:       envOr("AMPULE_KERNEL_PATH", filepath.Join(labRoot, "artifacts", "vmlinux-6.1.155")),
+		GuestImagePath:   envOr("AMPULE_GUEST_IMAGE_PATH", filepath.Join(labRoot, "images", "execution-plane-ubuntu-v0.7.2.ext4")),
+		NetworkTap:       envOr("AMPULE_NETWORK_TAP", "ampule-tap0"),
+		GuestSourceIP:    envOr("AMPULE_GUEST_SOURCE_IP", "172.16.0.2"),
+		PiModelsPath:     os.Getenv("AMPULE_PI_MODELS_PATH"),
+		ModelRelaySocket: envOr("AMPULE_MODEL_RELAY_CONTROL_SOCKET", "/run/ampule/model-relay.sock"),
 	}
 	if config.PiModelsPath != "" {
 		contents, err := os.ReadFile(config.PiModelsPath)
@@ -69,18 +68,21 @@ func (c Config) Validate() error {
 	if c.NodeID == "" || c.Pool == "" {
 		return fmt.Errorf("node ID and pool are required")
 	}
-	if c.NetworkTap == "" {
-		return fmt.Errorf("network TAP is required")
+	if c.GuestSourceIP == "" {
+		c.GuestSourceIP = "172.16.0.2"
+	}
+	if c.ModelRelaySocket == "" {
+		c.ModelRelaySocket = "/run/ampule/model-relay.sock"
+	}
+	if c.NetworkTap == "" || net.ParseIP(c.GuestSourceIP) == nil {
+		return fmt.Errorf("network TAP and valid guest source IP are required")
 	}
 	parsed, err := url.Parse(c.ControlPlaneURL)
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return fmt.Errorf("invalid control-plane URL %q", c.ControlPlaneURL)
 	}
-	if c.ClaudeBaseURL != "" {
-		parsed, err := url.Parse(c.ClaudeBaseURL)
-		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-			return fmt.Errorf("invalid Claude base URL %q", c.ClaudeBaseURL)
-		}
+	if !filepath.IsAbs(c.ModelRelaySocket) {
+		return fmt.Errorf("model relay control socket must be absolute: %s", c.ModelRelaySocket)
 	}
 	for label, path := range map[string]string{
 		"lab root": c.LabRoot, "data directory": c.DataDir, "Firecracker": c.FirecrackerPath,

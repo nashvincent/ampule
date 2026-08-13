@@ -2,6 +2,7 @@ package nodeagent
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -37,15 +38,12 @@ func TestValidateClaudeCodeInput(t *testing.T) {
 }
 
 func TestBuildClaudeCodeStartMessageAddsServerOwnedProviderConfiguration(t *testing.T) {
-	manager := &Manager{config: Config{
-		ClaudeBaseURL: "http://172.16.0.1:18082",
-		ClaudeAPIKey:  "server-owned-dummy",
-		ClaudeModel:   "claude-default",
-	}}
+	manager := &Manager{}
 	message, err := manager.buildStartMessage(StartPayload{
 		SessionID: "ses_test", RequestID: "req_test", Harness: "claude-code",
-		Input: json.RawMessage(`{"message":"continue","model":"claude-request-model"}`),
-	})
+		Input:        json.RawMessage(`{"message":"continue","model":"claude-request-model"}`),
+		ModelBinding: &ModelBinding{DefaultModel: "claude-default", AllowedModels: []string{"claude-default", "claude-request-model"}},
+	}, "http://172.16.0.1:18083/claude")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +51,7 @@ func TestBuildClaudeCodeStartMessageAddsServerOwnedProviderConfiguration(t *test
 	if !ok {
 		t.Fatalf("claude_config = %#v, want map[string]string", message["claude_config"])
 	}
-	if provider["base_url"] != "http://172.16.0.1:18082" || provider["api_key"] != "server-owned-dummy" {
+	if provider["base_url"] != "http://172.16.0.1:18083/claude" || provider["api_key"] != "ampule-relay-placeholder" {
 		t.Fatalf("claude_config = %#v", provider)
 	}
 	if provider["default_model"] != "claude-default" {
@@ -65,13 +63,83 @@ func TestBuildClaudeCodeStartMessageAddsServerOwnedProviderConfiguration(t *test
 }
 
 func TestBuildClaudeCodeStartMessageRejectsPublicProviderConfiguration(t *testing.T) {
-	manager := &Manager{config: Config{ClaudeBaseURL: "http://172.16.0.1:18082", ClaudeAPIKey: "server-owned-dummy"}}
+	manager := &Manager{}
 	_, err := manager.buildStartMessage(StartPayload{
 		Harness: "claude-code",
 		Input:   json.RawMessage(`{"message":"continue","api_key":"public-secret"}`),
-	})
+	}, "http://172.16.0.1:18083/claude")
 	if err == nil {
 		t.Fatal("public provider credential was accepted")
+	}
+}
+
+func TestClaudeStartEnvelopeContainsOnlyPublicRelayPlaceholder(t *testing.T) {
+	manager := &Manager{}
+	message, err := manager.buildStartMessage(StartPayload{
+		SessionID: "ses_test", RequestID: "req_test", Harness: "claude-code",
+		Input:        json.RawMessage(`{"message":"inspect"}`),
+		ModelBinding: &ModelBinding{RouteID: "route", DefaultModel: "default", AllowedModels: []string{"default"}},
+	}, "http://172.16.0.1:18083/claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(encoded, []byte("UPSTREAM_SECRET_SENTINEL")) {
+		t.Fatal("upstream secret crossed the VSOCK start envelope")
+	}
+	if !bytes.Contains(encoded, []byte("ampule-relay-placeholder")) {
+		t.Fatalf("relay placeholder missing from start envelope: %s", encoded)
+	}
+}
+
+func TestPiModelsForRelayReplacesEndpointAndCredential(t *testing.T) {
+	template := []byte(`{"providers":{"ampule-local":{"baseUrl":"http://direct.example/v1","api":"openai-completions","apiKey":"template-key","authHeader":true,"models":[{"id":"test"}]}}}`)
+	models, provider, err := piModelsForRelay(template, "http://172.16.0.1:18083/pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(models, []byte("direct.example")) || bytes.Contains(models, []byte("template-key")) {
+		t.Fatalf("direct provider material remained in Pi config: %s", models)
+	}
+	if !bytes.Contains(models, []byte("http://172.16.0.1:18083/pi/v1")) || !bytes.Contains(models, []byte("ampule-relay-placeholder")) {
+		t.Fatalf("Pi relay config is incomplete: %s", models)
+	}
+	if provider != "ampule-local" {
+		t.Fatalf("Pi server-owned provider = %q", provider)
+	}
+}
+
+func TestBuildPiStartMessageAddsServerOwnedProviderAndDefaultModel(t *testing.T) {
+	manager := &Manager{config: Config{PiModelsJSON: []byte(`{"providers":{"ampule-local":{"baseUrl":"http://direct.example/v1","api":"openai-completions","apiKey":"template-key","models":[{"id":"default"}]}}}`)}}
+	message, err := manager.buildStartMessage(StartPayload{
+		SessionID: "ses_test", RequestID: "req_test", Harness: "pi",
+		Input:        json.RawMessage(`{"message":"continue","thinking":"off"}`),
+		ModelBinding: &ModelBinding{RouteID: "route", DefaultModel: "default", AllowedModels: []string{"default"}},
+	}, "http://172.16.0.1:18083/pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	effective, ok := message["input"].(map[string]any)
+	if !ok {
+		t.Fatalf("effective Pi input = %#v", message["input"])
+	}
+	if effective["provider"] != "ampule-local" || effective["model"] != "default" {
+		t.Fatalf("server-owned Pi selection = %#v", effective)
+	}
+}
+
+func TestValidateBoundModel(t *testing.T) {
+	binding := &ModelBinding{RouteID: "route", DefaultModel: "default", AllowedModels: []string{"default", "other"}}
+	for _, model := range []string{"", "default", "other"} {
+		if err := validateBoundModel(binding, model); err != nil {
+			t.Fatalf("model %q rejected: %v", model, err)
+		}
+	}
+	if err := validateBoundModel(binding, "forbidden"); err == nil {
+		t.Fatal("forbidden model accepted")
 	}
 }
 

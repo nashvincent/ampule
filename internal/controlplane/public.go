@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ampule-project/ampule/internal/domain"
 	"github.com/ampule-project/ampule/internal/identity"
 )
 
@@ -19,7 +20,8 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Harness string `json:"harness"`
+		Harness    string          `json:"harness"`
+		ModelRoute json.RawMessage `json:"model_route"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
@@ -28,12 +30,30 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusUnprocessableEntity, "Unsupported harness", "supported harnesses are raw-process, pi, and claude-code")
 		return
 	}
+	requestedRoute := ""
+	if body.ModelRoute != nil {
+		var routeValue string
+		if string(body.ModelRoute) == "null" || json.Unmarshal(body.ModelRoute, &routeValue) != nil {
+			writeProblem(w, http.StatusUnprocessableEntity, "Invalid model route", "model_route must be a string when provided")
+			return
+		}
+		requestedRoute = strings.TrimSpace(routeValue)
+		if requestedRoute == "" {
+			writeProblem(w, http.StatusUnprocessableEntity, "Invalid model route", "model_route must be non-empty when provided")
+			return
+		}
+	}
+	binding, err := s.modelRoutes.Resolve(body.Harness, requestedRoute)
+	if err != nil {
+		writeProblem(w, http.StatusUnprocessableEntity, "Invalid model route", err.Error())
+		return
+	}
 	id, err := identity.New("ses")
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	session, err := s.store.CreateSession(r.Context(), id, token, body.Harness)
+	session, err := s.store.CreateSession(r.Context(), id, token, body.Harness, binding)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -70,6 +90,10 @@ func (s *Server) createRequest(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusUnprocessableEntity, "Invalid harness input", err.Error())
 		return
 	}
+	if err := validateRequestedModel(session, body.Input); err != nil {
+		writeProblem(w, http.StatusUnprocessableEntity, "Model is not allowed", err.Error())
+		return
+	}
 	id, err := identity.New("req")
 	if err != nil {
 		writeError(w, err)
@@ -81,6 +105,24 @@ func (s *Server) createRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, request)
+}
+
+func validateRequestedModel(session domain.AgentSession, input json.RawMessage) error {
+	if session.ModelBinding == nil || session.Harness == "raw-process" {
+		return nil
+	}
+	var requested struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(input, &requested); err != nil || requested.Model == "" {
+		return nil
+	}
+	for _, allowed := range session.ModelBinding.AllowedModels {
+		if requested.Model == allowed {
+			return nil
+		}
+	}
+	return fmt.Errorf("model %q is not allowed by model route %q", requested.Model, session.ModelBinding.RouteID)
 }
 
 func validateHarnessInput(harness string, raw json.RawMessage) error {
@@ -147,7 +189,7 @@ func validatePiInput(raw json.RawMessage) error {
 	}
 	for name := range fields {
 		switch name {
-		case "message", "provider", "model", "thinking":
+		case "message", "model", "thinking":
 		default:
 			return fmt.Errorf("Pi input contains unknown field %q", name)
 		}
@@ -155,7 +197,6 @@ func validatePiInput(raw json.RawMessage) error {
 
 	var input struct {
 		Message  string `json:"message"`
-		Provider string `json:"provider"`
 		Model    string `json:"model"`
 		Thinking string `json:"thinking"`
 	}
@@ -165,7 +206,7 @@ func validatePiInput(raw json.RawMessage) error {
 	if strings.TrimSpace(input.Message) == "" {
 		return errors.New("Pi input requires a non-empty message")
 	}
-	for label, value := range map[string]string{"message": input.Message, "provider": input.Provider, "model": input.Model} {
+	for label, value := range map[string]string{"message": input.Message, "model": input.Model} {
 		if strings.IndexByte(value, 0) >= 0 {
 			return fmt.Errorf("%s must not contain NUL bytes", label)
 		}

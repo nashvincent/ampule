@@ -52,15 +52,39 @@ func TestAgentHarnessesAndNativeStreamChannelsAreDocumented(t *testing.T) {
 		"PiInput:",
 		"ClaudeCodeInput:",
 		"required: [message]",
-		"provider:",
 		"model:",
 		"thinking:",
+		"model_route:",
+		"ModelBinding:",
+		"allowed_models:",
 		"`event: harness`",
 		"`event: lifecycle`",
 	}
 	for _, marker := range required {
 		if !strings.Contains(contract, marker) {
 			t.Errorf("agent harness contract is missing %s", marker)
+		}
+	}
+}
+
+func TestPublicModelBindingDoesNotExposeRouteTransportOrCredentials(t *testing.T) {
+	contents, err := os.ReadFile("v1.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contract := string(contents)
+	start := strings.Index(contract, "    ModelBinding:")
+	if start < 0 {
+		t.Fatal("ModelBinding schema not found")
+	}
+	end := strings.Index(contract[start+1:], "\n    AgentRequest:")
+	if end < 0 {
+		t.Fatal("ModelBinding schema not found")
+	}
+	binding := contract[start : start+1+end]
+	for _, forbidden := range []string{"upstream", "base_url", "credential", "api_key"} {
+		if strings.Contains(binding, forbidden) {
+			t.Errorf("public ModelBinding exposes %q", forbidden)
 		}
 	}
 }

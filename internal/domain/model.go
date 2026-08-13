@@ -41,12 +41,24 @@ const (
 type AgentSession struct {
 	ID                 string            `json:"id"`
 	Harness            string            `json:"harness"`
+	ModelBinding       *ModelBinding     `json:"model_binding,omitempty"`
 	State              SessionState      `json:"state"`
 	ActiveAttemptID    string            `json:"active_attempt_id,omitempty"`
 	LatestCheckpointID string            `json:"latest_checkpoint_id,omitempty"`
 	Labels             map[string]string `json:"labels,omitempty"`
 	CreatedAt          time.Time         `json:"created_at"`
 	UpdatedAt          time.Time         `json:"updated_at"`
+}
+
+// ModelBinding is the non-secret, immutable model-access decision made when a
+// session is created. Route endpoints and credentials deliberately do not cross
+// this product-data boundary.
+type ModelBinding struct {
+	RouteID       string   `json:"route_id"`
+	Revision      string   `json:"revision"`
+	Protocol      string   `json:"protocol"`
+	DefaultModel  string   `json:"default_model"`
+	AllowedModels []string `json:"allowed_models"`
 }
 
 type Request struct {

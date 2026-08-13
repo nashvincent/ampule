@@ -7,7 +7,7 @@ NAMESPACE ?= ampule-system
 IMAGE_TAG ?= dev
 LIMA_INSTANCE ?= firecracker-lab
 
-.PHONY: fmt fmt-check test vet guest-test mock-test shell-check check build images require-local-context deploy smoke undeploy gateway-up gateway-down guest-build pi-lab-setup pi-lab-status claude-lab-setup claude-lab-status node-build node-deploy node-status mvp-up raw-smoke pi-smoke claude-code-smoke mvp-smoke
+.PHONY: fmt fmt-check test vet guest-test mock-test shell-check check build images require-local-context deploy smoke undeploy gateway-up gateway-down guest-build pi-lab-setup pi-lab-status claude-lab-setup claude-lab-status model-relay-build model-relay-lab-setup model-relay-lab-status node-build node-deploy node-status mvp-up raw-smoke pi-smoke claude-code-smoke model-relay-smoke mvp-smoke
 
 fmt:
 	gofmt -w $$(find cmd internal pkg -name '*.go' -type f)
@@ -23,15 +23,15 @@ vet:
 	go vet ./...
 
 guest-test:
-	python3 -m unittest discover -s guest/v0.7.0 -p 'test_*.py'
+	python3 -m unittest discover -s guest/v0.7.2 -p 'test_*.py'
 
 mock-test:
 	python3 -m unittest -v deploy/lima/test_anthropic_mock.py
 
 shell-check:
 	sh -n scripts/require-local-context.sh scripts/start-local-gateway.sh scripts/stop-local-gateway.sh
-	sh -n scripts/setup-lima-pi.sh scripts/setup-lima-claude.sh
-	sh -n scripts/verify-local-mvp.sh scripts/verify-pi-harness.sh scripts/verify-claude-code-harness.sh
+	sh -n scripts/setup-lima-pi.sh scripts/setup-lima-claude.sh scripts/setup-lima-model-relay.sh
+	sh -n scripts/verify-local-mvp.sh scripts/verify-pi-harness.sh scripts/verify-claude-code-harness.sh scripts/verify-model-relay.sh
 	sh -n deploy/lima/setup-host-only-network.sh deploy/lima/install-mock-llm.sh
 	bash -n scripts/build-guest-image.sh
 
@@ -42,36 +42,46 @@ build:
 	go build -o bin/session-api ./cmd/session-api
 	go build -o bin/execution-pool-operator ./cmd/execution-pool-operator
 	go build -o bin/node-agent ./cmd/node-agent
+	go build -o bin/model-relay ./cmd/model-relay
 
 node-build:
 	mkdir -p bin
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o bin/node-agent-linux-arm64 ./cmd/node-agent
 
+model-relay-build:
+	mkdir -p bin
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o bin/model-relay-linux-arm64 ./cmd/model-relay
+
 guest-build:
 	limactl start "$(LIMA_INSTANCE)"
-	limactl shell "$(LIMA_INSTANCE)" -- mkdir -p /tmp/ampule-guest-v0.7.0
-	limactl copy guest/v0.7.0/execution-plane-supervisor "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.0/execution-plane-supervisor"
-	limactl copy guest/v0.7.0/execution-plane-supervisor.service "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.0/execution-plane-supervisor.service"
-	limactl copy guest/v0.7.0/ampule-network-setup "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.0/ampule-network-setup"
-	limactl copy guest/v0.7.0/ampule-network.service "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.0/ampule-network.service"
-	limactl copy guest/v0.7.0/workspace.mount "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.0/workspace.mount"
-	limactl copy guest/v0.7.0/image-manifest.json "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.0/image-manifest.json"
+	limactl shell "$(LIMA_INSTANCE)" -- mkdir -p /tmp/ampule-guest-v0.7.2
+	limactl copy guest/v0.7.2/execution-plane-supervisor "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.2/execution-plane-supervisor"
+	limactl copy guest/v0.7.2/execution-plane-supervisor.service "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.2/execution-plane-supervisor.service"
+	limactl copy guest/v0.7.2/ampule-network-setup "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.2/ampule-network-setup"
+	limactl copy guest/v0.7.2/ampule-network.service "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.2/ampule-network.service"
+	limactl copy guest/v0.7.2/workspace.mount "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.2/workspace.mount"
+	limactl copy guest/v0.7.2/image-manifest.json "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.2/image-manifest.json"
 	limactl copy scripts/build-guest-image.sh "$(LIMA_INSTANCE):/tmp/ampule-build-guest-image.sh"
-	limactl shell "$(LIMA_INSTANCE)" -- env AMPULE_GUEST_SOURCE=/tmp/ampule-guest-v0.7.0 bash /tmp/ampule-build-guest-image.sh
+	limactl shell "$(LIMA_INSTANCE)" -- env AMPULE_GUEST_SOURCE=/tmp/ampule-guest-v0.7.2 bash /tmp/ampule-build-guest-image.sh
 
-pi-lab-setup:
+pi-lab-setup: model-relay-build
 	limactl start "$(LIMA_INSTANCE)"
 	./scripts/setup-lima-pi.sh
 
-pi-lab-status:
-	limactl shell "$(LIMA_INSTANCE)" -- systemctl --no-pager --full status ampule-host-only-network.service ampule-pi-mock.service
+pi-lab-status: model-relay-lab-status
 
-claude-lab-setup:
+claude-lab-setup: model-relay-build
 	limactl start "$(LIMA_INSTANCE)"
 	./scripts/setup-lima-claude.sh
 
-claude-lab-status:
-	limactl shell "$(LIMA_INSTANCE)" -- systemctl --no-pager --full status ampule-host-only-network.service ampule-claude-mock.service
+claude-lab-status: model-relay-lab-status
+
+model-relay-lab-setup: model-relay-build
+	limactl start "$(LIMA_INSTANCE)"
+	./scripts/setup-lima-model-relay.sh
+
+model-relay-lab-status:
+	limactl shell "$(LIMA_INSTANCE)" -- systemctl --no-pager --full status ampule-host-only-network.service ampule-pi-mock.service ampule-claude-mock.service ampule-model-relay.service
 
 images:
 	docker build --build-arg COMMAND=session-api -t ampule/session-api:$(IMAGE_TAG) .
@@ -97,10 +107,9 @@ gateway-up: require-local-context
 gateway-down:
 	./scripts/stop-local-gateway.sh
 
-node-deploy: node-build
+node-deploy: node-build model-relay-build
 	$(MAKE) gateway-up
-	$(MAKE) pi-lab-setup
-	$(MAKE) claude-lab-setup
+	$(MAKE) model-relay-lab-setup
 	limactl start "$(LIMA_INSTANCE)"
 	limactl copy bin/node-agent-linux-arm64 "$(LIMA_INSTANCE):/tmp/ampule-node-agent"
 	limactl copy deploy/lima/ampule-node-agent.service "$(LIMA_INSTANCE):/tmp/ampule-node-agent.service"
@@ -128,10 +137,11 @@ pi-smoke: require-local-context
 claude-code-smoke: require-local-context
 	./scripts/verify-claude-code-harness.sh
 
+model-relay-smoke: require-local-context
+	./scripts/verify-model-relay.sh
+
 mvp-smoke: require-local-context
-	./scripts/verify-local-mvp.sh
-	./scripts/verify-pi-harness.sh
-	./scripts/verify-claude-code-harness.sh
+	./scripts/verify-model-relay.sh
 
 undeploy: require-local-context
 	"$(HELM)" --kube-context "$(KUBE_CONTEXT)" uninstall ampule --namespace "$(NAMESPACE)" --ignore-not-found
