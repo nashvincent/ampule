@@ -93,10 +93,14 @@ secrets must not enter VSOCK, the guest, the workspace, or native event logs.
 13. Harness-native JSONL remains native JSONL.
 14. Automatic re-run after a lost request is forbidden because provider and
     tool side effects are not exactly-once.
+15. Every internal node call negotiates one exact shared protocol version
+    before its body is read or state can change.
 
 The decisions behind these rules are in [adr/](adr/). Start with
 [ADR 0006](adr/0006-portable-content-addressed-workspace-checkpoints.md) and
 [ADR 0007](adr/0007-execution-profile-incarnation-drain.md).
+Internal node wire compatibility and its coordinated upgrade rule are defined
+by [ADR 0008](adr/0008-version-the-internal-node-protocol.md).
 
 ## Present trust boundary
 
@@ -104,4 +108,3 @@ Process incarnation IDs prevent stale node processes from mutating current
 work. They are not credentials. The internal node HTTP routes do not yet have
 cryptographic node enrollment or mTLS. Treat the local deployment as a
 development system, not a production security boundary.
-

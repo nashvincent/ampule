@@ -40,11 +40,7 @@ type DiskDescriptor struct {
 	Format    string `json:"format"`
 }
 
-type Restore struct {
-	CheckpointID   string `json:"checkpoint_id"`
-	ManifestDigest string `json:"manifest_digest"`
-	ManifestKey    string `json:"manifest_key"`
-}
+type Restore = domain.WorkspaceRestore
 
 type Result struct {
 	ManifestDigest        string

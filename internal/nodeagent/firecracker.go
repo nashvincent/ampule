@@ -21,36 +21,16 @@ import (
 	"github.com/ampule-project/ampule/internal/checkpointartifact"
 	"github.com/ampule-project/ampule/internal/domain"
 	"github.com/ampule-project/ampule/internal/executionprofile"
+	nodev1 "github.com/ampule-project/ampule/pkg/protocol/node/v1"
 )
 
 type EventReporter func(context.Context, string, json.RawMessage) error
 
-type StartPayload struct {
-	AttemptID        string                      `json:"attempt_id"`
-	SessionID        string                      `json:"session_id"`
-	RequestID        string                      `json:"request_id"`
-	Generation       int64                       `json:"generation"`
-	Harness          string                      `json:"harness"`
-	Input            json.RawMessage             `json:"input"`
-	ModelBinding     *ModelBinding               `json:"model_binding,omitempty"`
-	ExecutionProfile *domain.ExecutionProfile    `json:"execution_profile,omitempty"`
-	WorkspaceRestore *checkpointartifact.Restore `json:"workspace_restore,omitempty"`
-}
+type StartPayload = nodev1.AttemptStart
 
-type CheckpointPayload struct {
-	CheckpointID string `json:"checkpoint_id"`
-	SessionID    string `json:"session_id"`
-	AttemptID    string `json:"attempt_id"`
-	Generation   int64  `json:"generation"`
-}
+type CheckpointPayload = nodev1.CheckpointCreate
 
-type ModelBinding struct {
-	RouteID       string   `json:"route_id"`
-	Revision      string   `json:"revision"`
-	Protocol      string   `json:"protocol"`
-	DefaultModel  string   `json:"default_model"`
-	AllowedModels []string `json:"allowed_models"`
-}
+type ModelBinding = domain.ModelBinding
 
 type RawProcessInput struct {
 	Argv []string `json:"argv"`
@@ -126,8 +106,8 @@ func (m *Manager) Close() {
 }
 
 func (m *Manager) Start(ctx context.Context, payload StartPayload) error {
-	if payload.AttemptID == "" || payload.SessionID == "" || payload.RequestID == "" {
-		return fmt.Errorf("start payload is missing identity")
+	if err := payload.Validate(); err != nil {
+		return fmt.Errorf("invalid start payload: %w", err)
 	}
 	if payload.ExecutionProfile == nil || executionprofile.Validate(*payload.ExecutionProfile) != nil ||
 		!executionprofile.Equal(*payload.ExecutionProfile, m.config.ExecutionProfile) ||

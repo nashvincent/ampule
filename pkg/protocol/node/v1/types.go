@@ -1,62 +1,176 @@
+// Package nodev1 defines the complete Ampule control-plane to execution-node
+// wire contract. Both endpoints must use these types. This protocol is an
+// internal, coordinated-upgrade API; it is not part of the public product API.
 package nodev1
 
 import (
 	"encoding/json"
 	"errors"
-	"time"
+	"fmt"
+	"strings"
+
+	"github.com/ampule-project/ampule/internal/domain"
 )
-
-const Version = "1"
-
-type Kind string
 
 const (
-	KindRegister          Kind = "node.register"
-	KindHeartbeat         Kind = "node.heartbeat"
-	KindStartAttempt      Kind = "attempt.start"
-	KindStopAttempt       Kind = "attempt.stop"
-	KindCheckpointAttempt Kind = "attempt.checkpoint"
-	KindAttemptStatus     Kind = "attempt.status"
+	Version           = "1"
+	VersionHeader     = "X-Ampule-Node-Protocol-Version"
+	IncarnationHeader = "X-Ampule-Node-Incarnation"
 )
 
-type Envelope struct {
-	Version   string          `json:"version"`
-	Kind      Kind            `json:"kind"`
-	MessageID string          `json:"message_id"`
-	SentAt    time.Time       `json:"sent_at"`
-	Payload   json.RawMessage `json:"payload"`
-}
+type CommandKind string
 
-func (e Envelope) Validate() error {
-	if e.Version != Version {
-		return errors.New("unsupported node protocol version")
-	}
-	if e.MessageID == "" || e.Kind == "" {
-		return errors.New("message_id and kind are required")
-	}
-	return nil
-}
+const (
+	CommandAttemptStart     CommandKind = "attempt.start"
+	CommandRequestInput     CommandKind = "request.input"
+	CommandRequestInputEOF  CommandKind = "request.input_eof"
+	CommandAttemptStop      CommandKind = "attempt.stop"
+	CommandCheckpointCreate CommandKind = "checkpoint.create"
+)
 
-type Register struct {
-	NodeID       string            `json:"node_id"`
-	Pool         string            `json:"pool"`
-	Architecture string            `json:"architecture"`
-	Capacity     Capacity          `json:"capacity"`
-	Labels       map[string]string `json:"labels,omitempty"`
+func (k CommandKind) Known() bool {
+	switch k {
+	case CommandAttemptStart, CommandRequestInput, CommandRequestInputEOF, CommandAttemptStop, CommandCheckpointCreate:
+		return true
+	default:
+		return false
+	}
 }
 
 type Capacity struct {
 	VCPUs       int   `json:"vcpus"`
 	MemoryBytes int64 `json:"memory_bytes"`
-	DiskBytes   int64 `json:"disk_bytes"`
+	MaxMicroVMs int   `json:"max_microvms"`
 }
 
-type StartAttempt struct {
-	AttemptID           string `json:"attempt_id"`
-	SessionID           string `json:"session_id"`
-	Generation          int64  `json:"generation"`
-	GuestImage          string `json:"guest_image"`
-	WorkspaceCheckpoint string `json:"workspace_checkpoint,omitempty"`
-	SessionCheckpoint   string `json:"session_checkpoint,omitempty"`
-	SupervisorAuthToken string `json:"supervisor_auth_token"`
+func (c Capacity) Validate() error {
+	if c.VCPUs <= 0 || c.MemoryBytes <= 0 || c.MaxMicroVMs <= 0 {
+		return errors.New("vcpus, memory_bytes, and max_microvms must be positive")
+	}
+	return nil
+}
+
+type RegisterRequest struct {
+	ID               string                  `json:"node_id"`
+	IncarnationID    string                  `json:"incarnation_id"`
+	Pool             string                  `json:"pool"`
+	Architecture     string                  `json:"architecture"`
+	Capacity         Capacity                `json:"capacity"`
+	ExecutionProfile domain.ExecutionProfile `json:"execution_profile"`
+}
+
+func (r RegisterRequest) Validate() error {
+	if strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.IncarnationID) == "" ||
+		strings.TrimSpace(r.Pool) == "" || strings.TrimSpace(r.Architecture) == "" {
+		return errors.New("node_id, incarnation_id, pool, and architecture are required")
+	}
+	return r.Capacity.Validate()
+}
+
+type RegisterResponse struct {
+	Status          string `json:"status"`
+	ProtocolVersion string `json:"protocol_version"`
+}
+
+func (r RegisterResponse) Validate() error {
+	if r.Status != "registered" || r.ProtocolVersion != Version {
+		return errors.New("registration response does not confirm the negotiated protocol")
+	}
+	return nil
+}
+
+type Command struct {
+	ID            int64           `json:"id"`
+	NodeID        string          `json:"node_id"`
+	AttemptID     string          `json:"attempt_id,omitempty"`
+	Kind          CommandKind     `json:"kind"`
+	Payload       json.RawMessage `json:"payload"`
+	DeliveryCount int             `json:"delivery_count"`
+}
+
+func (c Command) Validate() error {
+	if c.ID <= 0 || c.NodeID == "" || c.Kind == "" || c.DeliveryCount <= 0 || !json.Valid(c.Payload) {
+		return errors.New("command id, node_id, kind, delivery_count, and valid payload are required")
+	}
+	if c.AttemptID == "" {
+		return errors.New("attempt_id is required")
+	}
+	return nil
+}
+
+type AckRequest struct {
+	Error string `json:"error"`
+}
+
+type EventAccepted struct {
+	Sequence int64 `json:"sequence"`
+}
+
+type AttemptStart struct {
+	AttemptID        string                   `json:"attempt_id"`
+	SessionID        string                   `json:"session_id"`
+	RequestID        string                   `json:"request_id"`
+	Generation       int64                    `json:"generation"`
+	Harness          string                   `json:"harness"`
+	Input            json.RawMessage          `json:"input"`
+	ModelBinding     *domain.ModelBinding     `json:"model_binding,omitempty"`
+	ExecutionProfile *domain.ExecutionProfile `json:"execution_profile,omitempty"`
+	WorkspaceRestore *domain.WorkspaceRestore `json:"workspace_restore,omitempty"`
+}
+
+func (p AttemptStart) Validate() error {
+	if p.AttemptID == "" || p.SessionID == "" || p.RequestID == "" || p.Generation <= 0 ||
+		p.Harness == "" || !json.Valid(p.Input) {
+		return errors.New("attempt start identity, generation, harness, and valid input are required")
+	}
+	return nil
+}
+
+type RequestInput struct {
+	DataUTF8 string `json:"data_utf8"`
+}
+
+type CheckpointCreate struct {
+	CheckpointID string `json:"checkpoint_id"`
+	SessionID    string `json:"session_id"`
+	AttemptID    string `json:"attempt_id"`
+	Generation   int64  `json:"generation"`
+}
+
+func (p CheckpointCreate) Validate() error {
+	if p.CheckpointID == "" || p.SessionID == "" || p.AttemptID == "" || p.Generation <= 0 {
+		return errors.New("checkpoint_id, session_id, attempt_id, and positive generation are required")
+	}
+	return nil
+}
+
+type CheckpointResult struct {
+	Generation               int64  `json:"generation"`
+	State                    string `json:"state"`
+	WorkspaceManifestDigest  string `json:"workspace_manifest_digest,omitempty"`
+	WorkspaceManifestKey     string `json:"workspace_manifest_key,omitempty"`
+	WorkspaceObjectDigest    string `json:"workspace_object_digest,omitempty"`
+	WorkspaceObjectSizeBytes int64  `json:"workspace_object_size_bytes,omitempty"`
+	FailureCode              string `json:"failure_code,omitempty"`
+}
+
+func (r CheckpointResult) Validate() error {
+	if r.Generation <= 0 {
+		return errors.New("positive generation is required")
+	}
+	switch r.State {
+	case "committed":
+		if r.WorkspaceManifestDigest == "" || r.WorkspaceManifestKey == "" ||
+			r.WorkspaceObjectDigest == "" || r.WorkspaceObjectSizeBytes <= 0 || r.FailureCode != "" {
+			return errors.New("committed checkpoint result requires artifact fields and no failure_code")
+		}
+	case "failed":
+		if r.FailureCode == "" || r.WorkspaceManifestDigest != "" || r.WorkspaceManifestKey != "" ||
+			r.WorkspaceObjectDigest != "" || r.WorkspaceObjectSizeBytes != 0 {
+			return errors.New("failed checkpoint result requires only failure_code")
+		}
+	default:
+		return fmt.Errorf("unsupported checkpoint result state %q", r.State)
+	}
+	return nil
 }

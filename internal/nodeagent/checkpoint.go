@@ -6,19 +6,12 @@ import (
 	"fmt"
 
 	"github.com/ampule-project/ampule/internal/checkpointartifact"
+	nodev1 "github.com/ampule-project/ampule/pkg/protocol/node/v1"
 )
 
 const maxCheckpointDeliveries = 3
 
-type checkpointResult struct {
-	Generation               int64  `json:"generation"`
-	State                    string `json:"state"`
-	WorkspaceManifestDigest  string `json:"workspace_manifest_digest,omitempty"`
-	WorkspaceManifestKey     string `json:"workspace_manifest_key,omitempty"`
-	WorkspaceObjectDigest    string `json:"workspace_object_digest,omitempty"`
-	WorkspaceObjectSizeBytes int64  `json:"workspace_object_size_bytes,omitempty"`
-	FailureCode              string `json:"failure_code,omitempty"`
-}
+type checkpointResult = nodev1.CheckpointResult
 
 func (a *Agent) configureCheckpointStorage(ctx context.Context) error {
 	var store checkpointartifact.Store
@@ -53,6 +46,9 @@ func (a *Agent) handleCheckpoint(ctx context.Context, command Command) error {
 	var payload CheckpointPayload
 	if err := json.Unmarshal(command.Payload, &payload); err != nil {
 		return fmt.Errorf("decode checkpoint command: %w", err)
+	}
+	if err := payload.Validate(); err != nil {
+		return fmt.Errorf("invalid checkpoint command: %w", err)
 	}
 	if payload.AttemptID != command.AttemptID {
 		return fmt.Errorf("checkpoint command attempt identity mismatch")

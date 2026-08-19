@@ -5,8 +5,29 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
+
+func TestDecodeJSONRejectsUnknownFieldsAndTrailingValues(t *testing.T) {
+	tests := []string{
+		`{"known":"ok","future":true}`,
+		`{"known":"ok"} {"second":true}`,
+	}
+	for _, body := range tests {
+		response := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "/internal/v1/test", strings.NewReader(body))
+		var target struct {
+			Known string `json:"known"`
+		}
+		if decodeJSON(response, request, &target) {
+			t.Fatalf("malformed body was accepted: %s", body)
+		}
+		if response.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d", response.Code)
+		}
+	}
+}
 
 func TestRequestLoggerSuppressesOnlySuccessfulNoise(t *testing.T) {
 	tests := []struct {

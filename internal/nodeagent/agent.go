@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
+
+	nodev1 "github.com/ampule-project/ampule/pkg/protocol/node/v1"
 )
 
 var errRetryCommand = errors.New("retry node command")
@@ -45,6 +47,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.logger.Info("execution node registered", "node_id", a.config.NodeID, "pool", a.config.Pool)
 		break
 	}
+	defer a.retireNode()
 	runCtx, stopRun := context.WithCancel(ctx)
 	defer stopRun()
 	heartbeatCtx, stopHeartbeat := context.WithCancel(runCtx)
@@ -66,7 +69,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		handleErr := a.handleCommand(ctx, command)
 		if handleErr != nil {
 			a.logger.Error("command failed", "command_id", command.ID, "kind", command.Kind, "error", handleErr)
-			if command.Kind == "attempt.start" {
+			if command.Kind == nodev1.CommandAttemptStart {
 				payload, _ := json.Marshal(map[string]any{
 					"sequence": 1, "event": "service.transport_lost", "reason": handleErr.Error(),
 				})
@@ -82,6 +85,24 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 }
 
+// retireNode closes the scheduling gate before an idle agent process exits.
+// Drain succeeds for both idle and busy nodes; Offline succeeds only after the
+// active attempt has cleared. On a busy shutdown the stale-node reconciler
+// remains the authoritative hard-loss path.
+func (a *Agent) retireNode() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := a.client.Drain(ctx, a.config.NodeID); err != nil {
+		a.logger.Error("execution node drain on shutdown failed", "error", err)
+		return
+	}
+	if err := a.client.Offline(ctx, a.config.NodeID); err != nil {
+		a.logger.Info("execution node remains draining after shutdown", "error", err)
+		return
+	}
+	a.logger.Info("execution node retired on shutdown", "node_id", a.config.NodeID)
+}
+
 func commandRequiresAck(command Command, handleErr error) bool {
 	if errors.Is(handleErr, errRetryCommand) {
 		return false
@@ -89,20 +110,20 @@ func commandRequiresAck(command Command, handleErr error) bool {
 	// Publishing a successful checkpoint result atomically completes the
 	// command, attempt, Request, and session restore point. A generic ACK would
 	// be a second competing terminal transition.
-	return command.Kind != "checkpoint.create" || handleErr != nil
+	return command.Kind != nodev1.CommandCheckpointCreate || handleErr != nil
 }
 
 func (a *Agent) handleCommand(ctx context.Context, command Command) error {
 	switch command.Kind {
-	case "attempt.start":
+	case nodev1.CommandAttemptStart:
 		var payload StartPayload
 		if err := json.Unmarshal(command.Payload, &payload); err != nil {
 			return fmt.Errorf("decode start command: %w", err)
 		}
 		return a.manager.Start(ctx, payload)
-	case "request.input", "request.input_eof", "attempt.stop":
-		return a.manager.SendControl(command.AttemptID, command.Kind, command.Payload)
-	case "checkpoint.create":
+	case nodev1.CommandRequestInput, nodev1.CommandRequestInputEOF, nodev1.CommandAttemptStop:
+		return a.manager.SendControl(command.AttemptID, string(command.Kind), command.Payload)
+	case nodev1.CommandCheckpointCreate:
 		return a.handleCheckpoint(ctx, command)
 	default:
 		return fmt.Errorf("unsupported command %q", command.Kind)

@@ -17,6 +17,7 @@ import (
 	"github.com/ampule-project/ampule/internal/domain"
 	"github.com/ampule-project/ampule/internal/executionprofile"
 	"github.com/ampule-project/ampule/internal/identity"
+	nodev1 "github.com/ampule-project/ampule/pkg/protocol/node/v1"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -52,23 +53,9 @@ func nodeFenceError(ctx context.Context, query rowQueryer, nodeID, incarnationID
 	return ErrNotFound
 }
 
-type NodeRegistration struct {
-	ID               string                  `json:"node_id"`
-	IncarnationID    string                  `json:"incarnation_id"`
-	Pool             string                  `json:"pool"`
-	Architecture     string                  `json:"architecture"`
-	Capacity         json.RawMessage         `json:"capacity"`
-	ExecutionProfile domain.ExecutionProfile `json:"execution_profile"`
-}
+type NodeRegistration = nodev1.RegisterRequest
 
-type Command struct {
-	ID            int64           `json:"id"`
-	NodeID        string          `json:"node_id"`
-	AttemptID     string          `json:"attempt_id,omitempty"`
-	Kind          string          `json:"kind"`
-	Payload       json.RawMessage `json:"payload"`
-	DeliveryCount int             `json:"delivery_count"`
-}
+type Command = nodev1.Command
 
 type NativeEvent struct {
 	Sequence int64           `json:"sequence"`
@@ -77,16 +64,16 @@ type NativeEvent struct {
 }
 
 type CheckpointCommit struct {
-	Generation               int64  `json:"generation"`
-	WorkspaceManifestDigest  string `json:"workspace_manifest_digest"`
-	WorkspaceManifestKey     string `json:"workspace_manifest_key"`
-	WorkspaceObjectDigest    string `json:"workspace_object_digest"`
-	WorkspaceObjectSizeBytes int64  `json:"workspace_object_size_bytes"`
+	Generation               int64
+	WorkspaceManifestDigest  string
+	WorkspaceManifestKey     string
+	WorkspaceObjectDigest    string
+	WorkspaceObjectSizeBytes int64
 }
 
 type CheckpointFailure struct {
-	Generation  int64  `json:"generation"`
-	FailureCode string `json:"failure_code"`
+	Generation  int64
+	FailureCode string
 }
 
 type guestEvent struct {
@@ -363,9 +350,13 @@ func (s *Store) ListRequests(ctx context.Context, sessionID string) ([]domain.Re
 }
 
 func (s *Store) RegisterNode(ctx context.Context, registration NodeRegistration) error {
-	if registration.ID == "" || registration.IncarnationID == "" || registration.Pool == "" || registration.Architecture == "" || !json.Valid(registration.Capacity) ||
+	if registration.Validate() != nil ||
 		executionprofile.Validate(registration.ExecutionProfile) != nil || registration.ExecutionProfile.Architecture != registration.Architecture {
 		return fmt.Errorf("invalid node registration")
+	}
+	capacityJSON, err := json.Marshal(registration.Capacity)
+	if err != nil {
+		return err
 	}
 	profileJSON, err := json.Marshal(registration.ExecutionProfile)
 	if err != nil {
@@ -389,7 +380,7 @@ func (s *Store) RegisterNode(ctx context.Context, registration NodeRegistration)
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO execution_nodes(id, incarnation_id, pool, architecture, execution_profile, state, capacity, last_heartbeat_at)
 			VALUES ($1, $2, $3, $4, $5, 'ready', $6, now())`, registration.ID,
-			registration.IncarnationID, registration.Pool, registration.Architecture, profileJSON, []byte(registration.Capacity))
+			registration.IncarnationID, registration.Pool, registration.Architecture, profileJSON, capacityJSON)
 		if err != nil {
 			return err
 		}
@@ -479,7 +470,7 @@ func (s *Store) RegisterNode(ctx context.Context, registration NodeRegistration)
 			drained_at = CASE WHEN $9 THEN NULL ELSE execution_nodes.drained_at END,
 			last_heartbeat_at = now(),
 			updated_at = now()`, registration.ID, registration.IncarnationID, registration.Pool, registration.Architecture,
-		profileJSON, nextState, []byte(registration.Capacity), activeAttemptID, incarnationChanged)
+		profileJSON, nextState, capacityJSON, activeAttemptID, incarnationChanged)
 	if err != nil {
 		return err
 	}
@@ -704,22 +695,13 @@ func marshalAttemptStart(
 	profile *domain.ExecutionProfile,
 	restore *domain.WorkspaceRestore,
 ) ([]byte, error) {
-	payload := map[string]any{
-		"attempt_id": attemptID,
-		"session_id": sessionID,
-		"request_id": requestID,
-		"generation": generation,
-		"harness":    harness,
-		"input":      json.RawMessage(input),
+	payload := nodev1.AttemptStart{
+		AttemptID: attemptID, SessionID: sessionID, RequestID: requestID,
+		Generation: generation, Harness: harness, Input: json.RawMessage(input),
+		ModelBinding: binding, ExecutionProfile: profile, WorkspaceRestore: restore,
 	}
-	if binding != nil {
-		payload["model_binding"] = binding
-	}
-	if profile != nil {
-		payload["execution_profile"] = profile
-	}
-	if restore != nil {
-		payload["workspace_restore"] = restore
+	if err := payload.Validate(); err != nil {
+		return nil, err
 	}
 	return json.Marshal(payload)
 }
@@ -1025,11 +1007,9 @@ func (s *Store) AppendNativeEvent(ctx context.Context, nodeID, incarnationID, at
 			checkpointID, sessionID, attemptID, generation, fmt.Sprint(sequence)); err != nil {
 			return 0, err
 		}
-		commandPayload, err := json.Marshal(map[string]any{
-			"checkpoint_id": checkpointID,
-			"session_id":    sessionID,
-			"attempt_id":    attemptID,
-			"generation":    generation,
+		commandPayload, err := json.Marshal(nodev1.CheckpointCreate{
+			CheckpointID: checkpointID, SessionID: sessionID,
+			AttemptID: attemptID, Generation: generation,
 		})
 		if err != nil {
 			return 0, err

@@ -11,15 +11,18 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	nodev1 "github.com/ampule-project/ampule/pkg/protocol/node/v1"
 )
 
 type ControlClient struct {
 	baseURL     string
 	incarnation string
+	protocol    string
 	client      *http.Client
 }
 
-const nodeIncarnationHeader = "X-Ampule-Node-Incarnation"
+const nodeIncarnationHeader = nodev1.IncarnationHeader
 
 type HTTPStatusError struct {
 	Method     string
@@ -29,18 +32,20 @@ type HTTPStatusError struct {
 	Body       string
 }
 
+type ProtocolVersionError struct {
+	Sent     string
+	Received string
+}
+
+func (e *ProtocolVersionError) Error() string {
+	return fmt.Sprintf("node protocol negotiation failed: sent %q, received %q", e.Sent, e.Received)
+}
+
 func (e *HTTPStatusError) Error() string {
 	return fmt.Sprintf("%s %s returned %s: %s", e.Method, e.Path, e.Status, e.Body)
 }
 
-type Command struct {
-	ID            int64           `json:"id"`
-	NodeID        string          `json:"node_id"`
-	AttemptID     string          `json:"attempt_id"`
-	Kind          string          `json:"kind"`
-	Payload       json.RawMessage `json:"payload"`
-	DeliveryCount int             `json:"delivery_count"`
-}
+type Command = nodev1.Command
 
 func NewControlClient(baseURL string, incarnation ...string) *ControlClient {
 	incarnationID := ""
@@ -50,6 +55,7 @@ func NewControlClient(baseURL string, incarnation ...string) *ControlClient {
 	return &ControlClient{
 		baseURL:     strings.TrimRight(baseURL, "/"),
 		incarnation: incarnationID,
+		protocol:    nodev1.Version,
 		client:      &http.Client{Timeout: 30 * time.Second},
 	}
 }
@@ -61,12 +67,20 @@ func (c *ControlClient) Register(ctx context.Context, config Config) error {
 	if c.incarnation != config.NodeIncarnationID {
 		return fmt.Errorf("control client incarnation does not match node registration")
 	}
-	return c.doJSON(ctx, http.MethodPost, "/internal/v1/nodes/register", map[string]any{
-		"node_id": config.NodeID, "incarnation_id": config.NodeIncarnationID,
-		"pool": config.Pool, "architecture": config.Architecture,
-		"capacity":          map[string]any{"vcpus": 1, "memory_bytes": 256 << 20, "max_microvms": 1},
-		"execution_profile": config.ExecutionProfile,
-	}, nil, http.StatusOK)
+	request := nodev1.RegisterRequest{
+		ID: config.NodeID, IncarnationID: config.NodeIncarnationID,
+		Pool: config.Pool, Architecture: config.Architecture,
+		Capacity:         nodev1.Capacity{VCPUs: 1, MemoryBytes: 256 << 20, MaxMicroVMs: 1},
+		ExecutionProfile: config.ExecutionProfile,
+	}
+	if err := request.Validate(); err != nil {
+		return fmt.Errorf("invalid node registration: %w", err)
+	}
+	var response nodev1.RegisterResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/internal/v1/nodes/register", request, &response, http.StatusOK); err != nil {
+		return err
+	}
+	return response.Validate()
 }
 
 func (c *ControlClient) Heartbeat(ctx context.Context, nodeID string) error {
@@ -93,6 +107,9 @@ func (c *ControlClient) PollCommand(ctx context.Context, nodeID string) (Command
 	if command.ID == 0 {
 		return Command{}, false, nil
 	}
+	if err := command.Validate(); err != nil {
+		return Command{}, false, fmt.Errorf("invalid node command: %w", err)
+	}
 	return command, true, nil
 }
 
@@ -102,7 +119,7 @@ func (c *ControlClient) AckCommand(ctx context.Context, nodeID string, commandID
 		errorText = commandErr.Error()
 	}
 	path := "/internal/v1/nodes/" + url.PathEscape(nodeID) + "/commands/" + strconv.FormatInt(commandID, 10) + "/ack"
-	return c.doJSON(ctx, http.MethodPost, path, map[string]string{"error": errorText}, nil, http.StatusNoContent)
+	return c.doJSON(ctx, http.MethodPost, path, nodev1.AckRequest{Error: errorText}, nil, http.StatusNoContent)
 }
 
 func (c *ControlClient) PostEvent(ctx context.Context, nodeID, attemptID string, payload json.RawMessage) error {
@@ -132,15 +149,29 @@ func (c *ControlClient) doJSON(ctx context.Context, method, path string, request
 		request.Header.Set("Content-Type", "application/json")
 	}
 	request.Header.Set(nodeIncarnationHeader, c.incarnation)
+	request.Header.Set(nodev1.VersionHeader, c.protocol)
 	response, err := c.client.Do(request)
 	if err != nil {
 		return err
 	}
 	defer response.Body.Close()
+	responseVersion := response.Header.Get(nodev1.VersionHeader)
+	if responseVersion != c.protocol {
+		return &ProtocolVersionError{Sent: c.protocol, Received: responseVersion}
+	}
 	for _, status := range accepted {
 		if response.StatusCode == status {
 			if responseValue != nil && status != http.StatusNoContent {
-				if err := json.NewDecoder(response.Body).Decode(responseValue); err != nil {
+				decoder := json.NewDecoder(response.Body)
+				decoder.DisallowUnknownFields()
+				if err := decoder.Decode(responseValue); err != nil {
+					return fmt.Errorf("decode %s %s response: %w", method, path, err)
+				}
+				var trailing any
+				if err := decoder.Decode(&trailing); err != io.EOF {
+					if err == nil {
+						err = fmt.Errorf("response contains more than one JSON value")
+					}
 					return fmt.Errorf("decode %s %s response: %w", method, path, err)
 				}
 			}

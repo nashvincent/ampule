@@ -12,6 +12,7 @@ import (
 
 	"github.com/ampule-project/ampule/internal/domain"
 	"github.com/ampule-project/ampule/internal/identity"
+	nodev1 "github.com/ampule-project/ampule/pkg/protocol/node/v1"
 )
 
 func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
@@ -250,10 +251,10 @@ func (s *Server) sendInput(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	kind := "request.input"
-	payload, _ := json.Marshal(map[string]any{"data_utf8": body.Data})
+	kind := string(nodev1.CommandRequestInput)
+	payload, _ := json.Marshal(nodev1.RequestInput{DataUTF8: body.Data})
 	if body.EOF {
-		kind = "request.input_eof"
+		kind = string(nodev1.CommandRequestInputEOF)
 		payload = []byte(`{}`)
 	}
 	if err := s.store.QueueControl(r.Context(), r.PathValue("session_id"), r.PathValue("request_id"), token, kind, payload); err != nil {
@@ -268,7 +269,7 @@ func (s *Server) cancelRequest(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.store.QueueControl(r.Context(), r.PathValue("session_id"), r.PathValue("request_id"), token, "attempt.stop", json.RawMessage(`{}`)); err != nil {
+	if err := s.store.QueueControl(r.Context(), r.PathValue("session_id"), r.PathValue("request_id"), token, string(nodev1.CommandAttemptStop), json.RawMessage(`{}`)); err != nil {
 		writeStoreError(w, err)
 		return
 	}

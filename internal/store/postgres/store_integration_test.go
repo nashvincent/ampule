@@ -15,6 +15,7 @@ import (
 	"github.com/ampule-project/ampule/db/migrations"
 	"github.com/ampule-project/ampule/internal/domain"
 	"github.com/ampule-project/ampule/internal/executionprofile"
+	nodev1 "github.com/ampule-project/ampule/pkg/protocol/node/v1"
 )
 
 func integrationProfile(t *testing.T, architecture string) domain.ExecutionProfile {
@@ -33,7 +34,7 @@ func integrationProfile(t *testing.T, architecture string) domain.ExecutionProfi
 }
 
 func integrationRegistration(t *testing.T, id string) NodeRegistration {
-	return NodeRegistration{ID: id, IncarnationID: "ninc_" + id, Pool: "local", Architecture: "arm64", Capacity: []byte(`{"max_microvms":1}`), ExecutionProfile: integrationProfile(t, "arm64")}
+	return NodeRegistration{ID: id, IncarnationID: "ninc_" + id, Pool: "local", Architecture: "arm64", Capacity: nodev1.Capacity{VCPUs: 1, MemoryBytes: 256 << 20, MaxMicroVMs: 1}, ExecutionProfile: integrationProfile(t, "arm64")}
 }
 
 const integrationDatabaseEnv = "AMPULE_TEST_DATABASE_URL"

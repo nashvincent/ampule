@@ -9,6 +9,7 @@ mock_llm_lock_sha256=5d00ee52fd1e1d266a7d37b74ad60642783c475bd06263c7ab5c91b8fce
 cache_dir=/var/cache/ampule/mock-llm
 install_dir="/opt/ampule/mock-llm/${mock_llm_version}-${mock_llm_commit}"
 install_marker="$install_dir/.ampule-installed"
+lock_path=${AMPULE_MOCK_LLM_LOCK_PATH:-/tmp/ampule-model-relay-setup/mock-llm-package-lock.json}
 
 case "$(uname -m)" in
 aarch64|arm64)
@@ -53,6 +54,11 @@ install -d -m 0755 "$cache_dir" /opt/ampule/mock-llm
 download_and_verify "$node_url" "$cache_dir/$node_archive" sha256sum "$node_sha256"
 download_and_verify "$mock_llm_url" "$cache_dir/$mock_llm_archive" sha512sum "$mock_llm_sha512"
 
+[ -f "$lock_path" ] || {
+	echo "mock-llm package lock not found: $lock_path" >&2
+	exit 1
+}
+
 if [ ! -x "$node_dir/bin/node" ]; then
 	tar -xJf "$cache_dir/$node_archive" -C /opt/ampule
 fi
@@ -61,12 +67,12 @@ fi
 	exit 1
 }
 
-printf '%s  %s\n' "$mock_llm_lock_sha256" /tmp/ampule-pi-setup/mock-llm-package-lock.json | sha256sum -c -
+printf '%s  %s\n' "$mock_llm_lock_sha256" "$lock_path" | sha256sum -c -
 
 if [ ! -f "$install_marker" ]; then
 	install -d -m 0755 "$install_dir"
 	tar -xzf "$cache_dir/$mock_llm_archive" --strip-components=1 -C "$install_dir"
-	install -m 0644 /tmp/ampule-pi-setup/mock-llm-package-lock.json "$install_dir/package-lock.json"
+	install -m 0644 "$lock_path" "$install_dir/package-lock.json"
 	env \
 		HOME=/tmp \
 		npm_config_cache="$cache_dir/npm" \

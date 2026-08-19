@@ -1,19 +1,23 @@
 package controlplane
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/ampule-project/ampule/internal/store/postgres"
+	nodev1 "github.com/ampule-project/ampule/pkg/protocol/node/v1"
 )
 
-const nodeIncarnationHeader = "X-Ampule-Node-Incarnation"
+const nodeIncarnationHeader = nodev1.IncarnationHeader
 
 func nodeIncarnation(r *http.Request) (string, error) {
-	value := r.Header.Get(nodeIncarnationHeader)
+	values := r.Header.Values(nodeIncarnationHeader)
+	if len(values) != 1 {
+		return "", errors.New("exactly one node incarnation header is required")
+	}
+	value := values[0]
 	if value == "" || len(value) > 128 {
 		return "", errors.New("node incarnation header is required")
 	}
@@ -26,8 +30,12 @@ func (s *Server) registerNode(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusBadRequest, "Invalid node incarnation", err.Error())
 		return
 	}
-	var registration postgres.NodeRegistration
+	var registration nodev1.RegisterRequest
 	if !decodeJSON(w, r, &registration) {
+		return
+	}
+	if err := registration.Validate(); err != nil {
+		writeProblem(w, http.StatusUnprocessableEntity, "Invalid node registration", err.Error())
 		return
 	}
 	if registration.IncarnationID != incarnation {
@@ -42,7 +50,7 @@ func (s *Server) registerNode(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusUnprocessableEntity, "Invalid node registration", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "registered"})
+	writeJSON(w, http.StatusOK, nodev1.RegisterResponse{Status: "registered", ProtocolVersion: nodev1.Version})
 }
 
 func (s *Server) heartbeatNode(w http.ResponseWriter, r *http.Request) {
@@ -124,9 +132,7 @@ func (s *Server) ackCommand(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusBadRequest, "Invalid command ID", err.Error())
 		return
 	}
-	var body struct {
-		Error string `json:"error"`
-	}
+	var body nodev1.AckRequest
 	if !decodeJSON(w, r, &body) {
 		return
 	}
@@ -152,7 +158,7 @@ func (s *Server) appendEvent(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]int64{"sequence": sequence})
+	writeJSON(w, http.StatusAccepted, nodev1.EventAccepted{Sequence: sequence})
 }
 
 func (s *Server) checkpointResult(w http.ResponseWriter, r *http.Request) {
@@ -161,34 +167,29 @@ func (s *Server) checkpointResult(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusBadRequest, "Invalid node incarnation", incarnationErr.Error())
 		return
 	}
-	var envelope struct {
-		State string `json:"state"`
-	}
-	payload, ok := readRawJSON(w, r)
-	if !ok {
+	var result nodev1.CheckpointResult
+	if !decodeJSON(w, r, &result) {
 		return
 	}
-	if err := json.Unmarshal(payload, &envelope); err != nil || envelope.State == "" {
-		writeProblem(w, http.StatusUnprocessableEntity, "Invalid checkpoint result", "state is required")
+	if err := result.Validate(); err != nil {
+		writeProblem(w, http.StatusUnprocessableEntity, "Invalid checkpoint result", err.Error())
 		return
 	}
 	nodeID := r.PathValue("node_id")
 	attemptID := r.PathValue("attempt_id")
 	checkpointID := r.PathValue("checkpoint_id")
 	var err error
-	switch envelope.State {
+	switch result.State {
 	case "committed":
-		var commit postgres.CheckpointCommit
-		if err = json.Unmarshal(payload, &commit); err == nil {
-			err = s.store.CommitCheckpoint(r.Context(), nodeID, incarnation, attemptID, checkpointID, commit)
-		}
+		err = s.store.CommitCheckpoint(r.Context(), nodeID, incarnation, attemptID, checkpointID, postgres.CheckpointCommit{
+			Generation: result.Generation, WorkspaceManifestDigest: result.WorkspaceManifestDigest,
+			WorkspaceManifestKey: result.WorkspaceManifestKey, WorkspaceObjectDigest: result.WorkspaceObjectDigest,
+			WorkspaceObjectSizeBytes: result.WorkspaceObjectSizeBytes,
+		})
 	case "failed":
-		var failure postgres.CheckpointFailure
-		if err = json.Unmarshal(payload, &failure); err == nil {
-			err = s.store.FailCheckpoint(r.Context(), nodeID, incarnation, attemptID, checkpointID, failure)
-		}
-	default:
-		err = errors.New("state must be committed or failed")
+		err = s.store.FailCheckpoint(r.Context(), nodeID, incarnation, attemptID, checkpointID, postgres.CheckpointFailure{
+			Generation: result.Generation, FailureCode: result.FailureCode,
+		})
 	}
 	if err != nil {
 		writeStoreError(w, err)

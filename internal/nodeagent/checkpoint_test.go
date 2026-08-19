@@ -10,12 +10,15 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	nodev1 "github.com/ampule-project/ampule/pkg/protocol/node/v1"
 )
 
 func TestCheckpointCreationRetriesBeforeReportingPermanentFailure(t *testing.T) {
 	var reports int
 	var reported checkpointResult
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		w.Header().Set(nodev1.VersionHeader, nodev1.Version)
 		reports++
 		if request.Method != http.MethodPut || request.URL.Path != "/internal/v1/nodes/node-a/attempts/att-a/checkpoints/chk-a" {
 			t.Errorf("checkpoint result request = %s %s", request.Method, request.URL.Path)
@@ -67,6 +70,7 @@ func TestSuccessfulCheckpointResultSkipsGenericCommandAck(t *testing.T) {
 func TestHeartbeatUsesDedicatedEndpointWithoutRegistrationBody(t *testing.T) {
 	requests := make(chan *http.Request, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		w.Header().Set(nodev1.VersionHeader, nodev1.Version)
 		requests <- request
 		w.WriteHeader(http.StatusNoContent)
 	}))
@@ -86,6 +90,7 @@ func TestHeartbeatUsesDedicatedEndpointWithoutRegistrationBody(t *testing.T) {
 func TestHeartbeatFailureTriggersRegistration(t *testing.T) {
 	var heartbeatRequests, registrationRequests int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		w.Header().Set(nodev1.VersionHeader, nodev1.Version)
 		switch request.URL.Path {
 		case "/internal/v1/nodes/node-a/heartbeat":
 			heartbeatRequests++
@@ -93,15 +98,17 @@ func TestHeartbeatFailureTriggersRegistration(t *testing.T) {
 		case "/internal/v1/nodes/register":
 			registrationRequests++
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":"registered"}`))
+			_, _ = w.Write([]byte(`{"status":"registered","protocol_version":"1"}`))
 		default:
 			http.NotFound(w, request)
 		}
 	}))
 	defer server.Close()
+	config := validTestConfig(t)
+	config.NodeID = "node-a"
 	agent := &Agent{
-		config: Config{NodeID: "node-a", Pool: "local", Architecture: "arm64"},
-		client: NewControlClient(server.URL), logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		config: config,
+		client: NewControlClient(server.URL, config.NodeIncarnationID), logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	agent.heartbeatOnce(context.Background())
 	if heartbeatRequests != 1 || registrationRequests != 1 {
@@ -112,6 +119,7 @@ func TestHeartbeatFailureTriggersRegistration(t *testing.T) {
 func TestTransientHeartbeatFailureDoesNotTriggerRegistration(t *testing.T) {
 	var registrationRequests int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		w.Header().Set(nodev1.VersionHeader, nodev1.Version)
 		if request.URL.Path == "/internal/v1/nodes/register" {
 			registrationRequests++
 		}
@@ -131,6 +139,7 @@ func TestTransientHeartbeatFailureDoesNotTriggerRegistration(t *testing.T) {
 func TestStaleHeartbeatFencesAgentWithoutRegistration(t *testing.T) {
 	var registrationRequests int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		w.Header().Set(nodev1.VersionHeader, nodev1.Version)
 		if request.URL.Path == "/internal/v1/nodes/register" {
 			registrationRequests++
 		}
