@@ -95,8 +95,9 @@ and portable cold restore.
 
 ## IN PROGRESS
 
-No implementation work is claimed at this checkpoint. Claim one item in
-[contribution-map.md](contribution-map.md) before starting.
+- Internal node protocol v1 is claimed on `feat/node-protocol-v1`. This work
+  replaces duplicate wire structs, adds exact version negotiation, and defines
+  the coordinated pre-release upgrade rule.
 
 ## PLANNED
 
