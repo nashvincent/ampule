@@ -1,7 +1,7 @@
 # Current state
 
-Last updated: 2026-08-13  
-Source commit: `fc9ce37` (`feat: add verified multi-node execution foundations`)
+Last updated: 2026-08-20
+Source commit: `328fca4` (`feat: stabilize internal node protocol v1`)
 
 This file is the only status source of truth.
 
@@ -86,18 +86,50 @@ The real PostgreSQL suite includes legacy migration, concurrent idempotency,
 incarnation and drain fencing, compatible placement, head-of-line scheduling,
 and portable cold restore.
 
+### Internal node protocol v1
+
+- Commit `328fca4` replaced duplicate control-plane and node-agent wire structs
+  with one checked-in typed contract.
+- Every internal node request and response negotiates the exact protocol
+  version. Missing, conflicting, or unsupported versions fail with `426`
+  before request decoding or state mutation.
+- Node incarnation fencing remains separate from authentication. The
+  coordinated pre-release upgrade rule is recorded in
+  [ADR 0008](adr/0008-version-the-internal-node-protocol.md).
+- An idle agent now drains and offlines itself on shutdown, so a service
+  restart cannot leave its old incarnation schedulable.
+
+The live proof deployed both sides, observed the `426` boundary, and passed
+raw-process, Pi, Claude Code, model-relay, and portable-checkpoint flows. The
+portable cold-repair run used session
+`ses_bf9ece676d1b4ef58b3889c8fcfa722b`, attempts
+`att_8b4d0f5205b54eb28f067c0c95f25f94` and
+`att_86a8711db43945a4beeeb72280c93b25`, and checkpoints
+`chk_8d2ec96b51c94b219e49318b8f497d8d` and
+`chk_9f5fc56fdd044691868e7a52deffd56e`.
+
+Additional gates passed:
+
+```sh
+go test -race ./pkg/protocol/node/v1 ./internal/controlplane ./internal/nodeagent
+make check
+make helm-check
+./scripts/verify-model-relay.sh
+make checkpoint-smoke
+```
+
+The relay proof includes the raw-process, Pi, and Claude Code flows.
+
 ## IMPLEMENTED
 
 - The `ExecutionPool` CRD and operator reconcile static local infrastructure.
-- The internal node protocol works for this pre-release version, but the
-  checked-in `pkg/protocol/node/v1` package does not define the current wire
-  contract and rolling-version compatibility is not implemented.
+- Rolling node/control-plane upgrades are not implemented. Pre-release
+  upgrades use the coordinated drain-and-replace procedure in ADR 0008.
 
 ## IN PROGRESS
 
-- Internal node protocol v1 is claimed on `feat/node-protocol-v1`. This work
-  replaces duplicate wire structs, adds exact version negotiation, and defines
-  the coordinated pre-release upgrade rule.
+- None. Claim the next work item in
+  [contribution-map.md](contribution-map.md) before broad edits.
 
 ## PLANNED
 

@@ -6,24 +6,14 @@ status. See [current-state.md](current-state.md) for status evidence.
 ## Foundation dependency
 
 The roadmap starts after the verified foundation recorded in
-[current-state.md](current-state.md). That foundation is a dependency for every
-milestone below.
+[current-state.md](current-state.md), including the exact internal node protocol
+v1. That foundation is a dependency for every milestone below.
 
 ## Next: operational foundation
 
-### 6. Internal node protocol
-
-Dependencies: verified foundation.
-
-- Replace the stale `pkg/protocol/node/v1` package with the actual typed wire
-  contract.
-- Add explicit protocol negotiation and a coordinated pre-release upgrade
-  rule.
-- Test malformed messages, stale incarnations, and version skew.
-
 ### 7. Capacity and observability
 
-Dependencies: milestone 6.
+Dependencies: verified foundation.
 
 - Publish bounded metrics for queue age, lifecycle phases, eligible nodes,
   checkpoint upload and restore, and cache outcomes.
@@ -34,7 +24,7 @@ Dependencies: milestone 6.
 
 ### 8. Authenticated node control plane
 
-Dependencies: milestone 6.
+Dependencies: verified foundation.
 
 - Separate the private node listener from the public session API.
 - Enroll a node from verified cloud instance identity.
