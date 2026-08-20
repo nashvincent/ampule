@@ -40,6 +40,8 @@ func TestRequestLoggerSuppressesOnlySuccessfulNoise(t *testing.T) {
 		{"successful health", http.MethodGet, "/healthz", http.StatusOK, false},
 		{"failed health", http.MethodGet, "/healthz", http.StatusServiceUnavailable, true},
 		{"successful readiness", http.MethodGet, "/readyz", http.StatusOK, false},
+		{"successful metrics scrape", http.MethodGet, "/metrics", http.StatusOK, false},
+		{"failed metrics scrape", http.MethodGet, "/metrics", http.StatusServiceUnavailable, true},
 		{"empty command poll", http.MethodGet, "/internal/v1/nodes/local-lima/commands", http.StatusNoContent, false},
 		{"delivered command", http.MethodGet, "/internal/v1/nodes/local-lima/commands", http.StatusOK, true},
 		{"public request", http.MethodGet, "/v1/sessions/ses_test", http.StatusOK, true},

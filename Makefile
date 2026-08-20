@@ -8,7 +8,7 @@ IMAGE_TAG ?= dev
 LIMA_INSTANCE ?= firecracker-lab
 SECOND_LIMA_INSTANCE ?= firecracker-lab-b
 
-.PHONY: fmt fmt-check test vet guest-test mock-test shell-check context-check helm-check check build images require-local-context deploy smoke undeploy gateway-up gateway-down guest-build pi-lab-setup pi-lab-status claude-lab-setup claude-lab-status model-relay-build model-relay-lab-setup model-relay-lab-status node-build node-deploy node-status two-node-lab-setup mvp-up raw-smoke pi-smoke claude-code-smoke model-relay-smoke checkpoint-smoke two-node-smoke mvp-smoke
+.PHONY: fmt fmt-check test vet guest-test mock-test shell-check context-check helm-check check build images require-local-context deploy smoke undeploy gateway-up gateway-down guest-build pi-lab-setup pi-lab-status claude-lab-setup claude-lab-status model-relay-build model-relay-lab-setup model-relay-lab-status node-build node-deploy node-status two-node-lab-setup mvp-up raw-smoke pi-smoke claude-code-smoke model-relay-smoke checkpoint-smoke two-node-smoke capacity-smoke mvp-smoke
 
 fmt:
 	gofmt -w $$(find cmd internal pkg -name '*.go' -type f)
@@ -34,6 +34,7 @@ shell-check:
 	sh -n scripts/setup-lima-pi.sh scripts/setup-lima-claude.sh scripts/setup-lima-model-relay.sh
 	sh -n scripts/setup-second-lima-node.sh
 	sh -n scripts/verify-local-mvp.sh scripts/verify-pi-harness.sh scripts/verify-claude-code-harness.sh scripts/verify-model-relay.sh scripts/verify-portable-checkpoints.sh scripts/verify-two-node-restore.sh
+	sh -n scripts/verify-capacity-observability.sh
 	sh -n deploy/lima/setup-host-only-network.sh deploy/lima/install-mock-llm.sh
 	bash -n scripts/build-guest-image.sh
 
@@ -164,6 +165,9 @@ checkpoint-smoke: require-local-context
 
 two-node-smoke: require-local-context
 	LIMA_INSTANCE="$(LIMA_INSTANCE)" SECOND_LIMA_INSTANCE="$(SECOND_LIMA_INSTANCE)" ./scripts/verify-two-node-restore.sh "$(KUBE_CONTEXT)" "$(NAMESPACE)" "$(KUBECTL)"
+
+capacity-smoke: raw-smoke
+	./scripts/verify-capacity-observability.sh "$(KUBE_CONTEXT)" "$(NAMESPACE)" "$(KUBECTL)"
 
 mvp-smoke: require-local-context
 	./scripts/verify-model-relay.sh

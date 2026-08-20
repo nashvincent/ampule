@@ -133,6 +133,9 @@ func shouldLogRequest(r *http.Request, status int) bool {
 	if status < http.StatusBadRequest && (r.URL.Path == "/healthz" || r.URL.Path == "/readyz") {
 		return false
 	}
+	if status < http.StatusBadRequest && r.URL.Path == "/metrics" {
+		return false
+	}
 	return !(status == http.StatusNoContent && r.Method == http.MethodGet &&
 		strings.HasPrefix(r.URL.Path, "/internal/v1/nodes/") && strings.HasSuffix(r.URL.Path, "/commands"))
 }

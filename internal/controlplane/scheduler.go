@@ -17,11 +17,20 @@ func (s *Server) RunScheduler(ctx context.Context) {
 		for {
 			err := s.store.ScheduleOne(ctx)
 			if errors.Is(err, postgres.ErrNoWork) || errors.Is(err, context.Canceled) {
+				if s.metrics != nil && errors.Is(err, postgres.ErrNoWork) {
+					s.metrics.ObserveScheduler("no_work")
+				}
 				break
 			}
 			if err != nil {
+				if s.metrics != nil {
+					s.metrics.ObserveScheduler("error")
+				}
 				s.logger.Error("scheduler iteration failed", "error", err)
 				break
+			}
+			if s.metrics != nil {
+				s.metrics.ObserveScheduler("scheduled")
 			}
 		}
 		select {

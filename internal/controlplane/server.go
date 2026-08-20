@@ -6,6 +6,7 @@ import (
 
 	"github.com/ampule-project/ampule/internal/modelaccess"
 	"github.com/ampule-project/ampule/internal/store/postgres"
+	"github.com/ampule-project/ampule/internal/telemetry"
 )
 
 const maxBodyBytes = 1 << 20
@@ -14,16 +15,20 @@ type Server struct {
 	store       *postgres.Store
 	logger      *slog.Logger
 	modelRoutes *modelaccess.Catalog
+	metrics     *telemetry.ControlMetrics
 }
 
 func New(store *postgres.Store, logger *slog.Logger, modelRoutes *modelaccess.Catalog) *Server {
-	return &Server{store: store, logger: logger, modelRoutes: modelRoutes}
+	return &Server{store: store, logger: logger, modelRoutes: modelRoutes, metrics: telemetry.NewControl(store)}
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /readyz", s.ready)
+	if s.metrics != nil {
+		mux.Handle("GET /metrics", s.metrics.Handler())
+	}
 	mux.HandleFunc("GET /v1/harnesses", s.listHarnesses)
 	mux.HandleFunc("POST /v1/sessions", s.createSession)
 	mux.HandleFunc("GET /v1/sessions/{session_id}", s.getSession)
@@ -43,6 +48,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /internal/v1/nodes/{node_id}/commands/{command_id}/ack", requireNodeProtocol(s.ackCommand))
 	mux.HandleFunc("POST /internal/v1/nodes/{node_id}/attempts/{attempt_id}/events", requireNodeProtocol(s.appendEvent))
 	mux.HandleFunc("PUT /internal/v1/nodes/{node_id}/attempts/{attempt_id}/checkpoints/{checkpoint_id}", requireNodeProtocol(s.checkpointResult))
+	mux.HandleFunc("GET /internal/v1/capacity/demand", s.capacityDemand)
 	return requestLogger(s.logger, mux)
 }
 

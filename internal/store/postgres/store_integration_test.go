@@ -13,10 +13,82 @@ import (
 	"time"
 
 	"github.com/ampule-project/ampule/db/migrations"
+	"github.com/ampule-project/ampule/internal/capacity"
 	"github.com/ampule-project/ampule/internal/domain"
 	"github.com/ampule-project/ampule/internal/executionprofile"
 	nodev1 "github.com/ampule-project/ampule/pkg/protocol/node/v1"
 )
+
+func TestCapacitySnapshotPostgres(t *testing.T) {
+	store := openIntegrationStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	session, err := store.CreateSession(ctx, "ses_capacity", "capacity-session", "raw-process", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateRequest(ctx, "req_capacity", session.ID, "capacity-request", []byte(`{"argv":["true"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := store.CapacitySnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Items) != 1 || snapshot.Items[0].ExecutionProfile != capacity.UnassignedProfile ||
+		snapshot.Items[0].QueuedRequests != 1 || snapshot.Items[0].OldestQueuedAt == nil {
+		t.Fatalf("unassigned zero-node demand = %+v", snapshot.Items)
+	}
+
+	registration := integrationRegistration(t, "node_capacity")
+	if err := store.RegisterNode(ctx, registration); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ScheduleOne(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err = store.CapacitySnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Items) != 1 {
+		t.Fatalf("scheduled capacity groups = %+v", snapshot.Items)
+	}
+	item := snapshot.Items[0]
+	if item.ExecutionPool != "local" || item.ExecutionProfile != registration.ExecutionProfile.Revision ||
+		item.QueuedRequests != 0 || item.Attempts.Provisioning != 1 || item.Nodes.Busy != 1 ||
+		item.RegisteredSlots != 1 || item.ImmediatelyEligibleSlots != 0 {
+		t.Fatalf("scheduled capacity = %+v", item)
+	}
+
+	attemptID := attemptForRequest(t, ctx, store, "req_capacity")
+	if _, err := store.db.ExecContext(ctx, `
+		UPDATE execution_attempts
+		SET started_at = created_at + interval '2 seconds',
+		    terminal_received_at = created_at + interval '5 seconds'
+		WHERE id = $1`, attemptID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		UPDATE requests SET completed_at = created_at + interval '8 seconds' WHERE id = 'req_capacity'`); err != nil {
+		t.Fatal(err)
+	}
+	durations, err := store.LifecycleDurations(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPhases := map[string]bool{"queue": false, "provisioning": false, "execution": false, "request_total": false}
+	for _, duration := range durations {
+		if _, exists := wantPhases[duration.Phase]; exists && duration.Count == 1 && duration.SumSeconds >= 0 {
+			wantPhases[duration.Phase] = true
+		}
+	}
+	for phase, present := range wantPhases {
+		if !present {
+			t.Fatalf("lifecycle duration %q missing from %+v", phase, durations)
+		}
+	}
+}
 
 func integrationProfile(t *testing.T, architecture string) domain.ExecutionProfile {
 	t.Helper()
