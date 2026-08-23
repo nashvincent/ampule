@@ -82,6 +82,14 @@ claims before reading a mutation body; PostgreSQL also checks the signed pool
 against the registered incarnation. HTTPS is the default. Plain HTTP is an
 explicit Rancher Desktop/Lima exception. See [ADR 0010](adr/0010-authenticate-the-private-node-control-plane.md).
 
+On AWS, the private listener first issues a one-use PostgreSQL challenge. The
+execution host signs it into a 60-second regional STS identity proof using its
+built-in EC2 instance identity role. The control plane replays only that exact
+constrained request, then uses its own AWS identity to inspect EC2 and Auto
+Scaling. Account, region, instance, ASG, AMI, health, and optional immutable
+launch-template revision determine the canonical node ID and execution pool.
+Caller-supplied node and pool fields are only consistency checks.
+
 ## Model access
 
 The guest can reach only the node-local relay. The relay:
@@ -124,6 +132,9 @@ secrets must not enter VSOCK, the guest, the workspace, or native event logs.
 18. Public, node, and operations routes are mounted on separate listeners.
 19. Bootstrap and node access credentials never enter guest, workspace,
     checkpoint, command, event, process environment, or log data.
+20. An AWS enrollment challenge is single-use, policy-revision-bound, and
+    consumed before proof replay; request node and pool fields grant no
+    authority.
 
 The decisions behind these rules are in [adr/](adr/). Start with
 [ADR 0006](adr/0006-portable-content-addressed-workspace-checkpoints.md) and
@@ -137,9 +148,10 @@ node authentication, listener isolation, and the local transport exception.
 
 ## Present trust boundary
 
-The local node boundary now has cryptographic enrollment and short-lived
+The local node boundary has cryptographic enrollment and short-lived
 authorization, but its bootstrap is a development PSK and its private listener
 uses an explicit plaintext exception. Static EC2 identity documents are not
-accepted as production identity because they are replayable. The chart fails
-closed outside the local profile until challenge-bound AWS workload identity,
-server-derived fleet admission, and TLS are implemented and proven on EC2.
+accepted because they are replayable. Challenge-bound AWS identity and
+server-derived fleet admission are implemented and covered by a fake-AWS
+failure matrix. The chart still fails closed outside the local profile until
+private TLS and the whole AWS package are implemented and proven on EC2.

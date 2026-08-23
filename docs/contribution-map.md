@@ -47,6 +47,7 @@ coordinating owner and list all affected skills in the claim.
 | --- | --- |
 | Control plane, schema, lifecycle | `.pi/skills/verify-control-plane/SKILL.md` |
 | Firecracker node, VSOCK, fencing, drain | `.pi/skills/verify-execution-node/SKILL.md` |
+| Private node authentication and AWS enrollment | `.pi/skills/verify-node-security/SKILL.md` |
 | Guest image and pinned harness binaries | `.pi/skills/verify-packaging/SKILL.md` |
 | Pi | `.pi/skills/verify-pi-harness/SKILL.md` |
 | Claude Code | `.pi/skills/verify-claude-code-harness/SKILL.md` |

@@ -70,15 +70,34 @@ mechanism. Their signatures prove AWS provenance but not current possession;
 a copied document is replayable and does not authorize an Auto Scaling Group,
 execution pool, AMI, or network boundary.
 
-The AWS profile will use a short-lived server challenge bound to node,
-incarnation, pool request, audience, and protocol. The instance must answer it
-with a narrowly constrained SigV4-signed STS `GetCallerIdentity` request using
-the EC2 instance identity role. The control plane then derives admission from
-server-side AWS state: account, region, expected Auto Scaling Group, instance
-ID, AMI, and pool mapping. A challenge is single-use and expires quickly.
-Requested pool data is never its own authority. This mechanism remains
-planned; the Helm chart fails closed when the local profile is disabled until
-it and node-listener TLS are implemented and verified on EC2.
+AWS enrollment uses a 60-second random challenge. PostgreSQL stores only its
+digest and binds it to node, incarnation, requested pool, protocol, and the
+server-owned fleet-policy revision. Consumption is atomic across replicas and
+burns the challenge before any AWS network call.
+
+The node reads temporary credentials for EC2's built-in instance identity
+role from the explicit IMDSv2 identity endpoint. It does not use an attached
+instance-profile role. It returns a presigned regional STS
+`GetCallerIdentity` request whose only signed headers are the exact host and
+Ampule challenge.
+
+The verifier accepts only one pinned HTTPS STS endpoint, action, algorithm,
+service, region, signed-header set, and lifetime. It never follows redirects
+and never logs or persists the proof. The returned principal must be exactly
+the EC2 instance identity role session for one instance. Controller-owned AWS
+credentials then inspect that instance and its Auto Scaling membership. The
+configured account, region, Auto Scaling Group, allowed AMI, optional immutable
+launch-template revision, `running` state, `InService` lifecycle, and healthy
+status must all match. Ampule derives the canonical node ID and pool from that
+evidence and rejects different request claims.
+
+This proves possession of currently valid instance identity credentials. It
+does not make those credentials non-exportable. IMDSv2, host hardening, the
+one-use challenge, exact live AWS checks, private TLS, and the five-minute
+Ampule credential bound the remaining exposure. A real EC2 proof is still a
+release gate. The Helm chart continues to fail closed outside the local
+profile until the full TLS, workload-identity, and infrastructure package is
+implemented.
 
 ### Transport rule
 

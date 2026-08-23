@@ -1,7 +1,7 @@
 # Current state
 
 Last updated: 2026-08-23
-Source commit: `3e8527d` (`feat: authenticate private node control plane`)
+Source commit: `f62283e` (`feat: add challenge-bound AWS node enrollment`)
 
 This file is the only status source of truth.
 
@@ -230,13 +230,39 @@ make two-node-smoke
 ## IMPLEMENTED
 
 - The `ExecutionPool` CRD and operator reconcile static local infrastructure.
+- Commit `f62283e` implements the AWS workload-enrollment core. A node requests
+  a 60-second PostgreSQL challenge, reads only the built-in EC2 instance
+  identity credentials from IMDSv2, and returns a challenge-bound regional STS
+  proof. The verifier derives the canonical node and pool from exact live EC2
+  and Auto Scaling evidence against a revisioned server-owned catalog.
+- The fake-AWS matrix covers malformed, stale, replayed, redirected, wrong
+  account, wrong principal, wrong region, wrong ASG, wrong AMI, wrong launch
+  template, wrong lifecycle, and unavailable AWS paths. A real PostgreSQL race
+  allowed exactly one of 16 concurrent challenge consumers.
+- The updated control plane passed the authenticated local node security proof
+  and a two-attempt raw Firecracker regression. The latter used session
+  `ses_cbccfe0be6764f809e1451bf5bbc45d1` and attempts
+  `att_c3b43b2d4c9a4f9f8ff2265319ea173e` and
+  `att_a89c063688bf4f30a49993cadc50446e`.
+
+These gates passed:
+
+```sh
+go test -race ./internal/nodeauth ./pkg/protocol/node/v1 ./internal/controlplane ./internal/store/postgres ./internal/nodeagent -count=1
+AMPULE_TEST_DATABASE_URL=... go test ./internal/store/postgres -run 'Postgres$|EnrollmentChallengePostgres$' -count=1 -v
+make check
+make helm-check
+make node-security-smoke
+make raw-smoke
+```
+
 - Rolling node/control-plane upgrades are not implemented. Pre-release
   upgrades use the coordinated drain-and-replace procedure in ADR 0008.
 
 ## IN PROGRESS
 
-- AWS node enrollment: challenge-bound SigV4 proof, server-derived ASG/pool
-  admission, replay rejection, and the private TLS deployment profile.
+- Real EC2 enrollment proof and the private TLS deployment profile. The code
+  path is implemented, but it is not yet release-verified against AWS.
 
 ## PLANNED
 
@@ -248,9 +274,9 @@ See [roadmap.md](roadmap.md) for order and dependencies.
 
 ## Production blockers
 
-- AWS workload enrollment, fleet admission, and the production private TLS
-  profile are not implemented. The local bootstrap and plaintext exception are
-  deliberately unusable as production identity.
+- AWS enrollment and fleet admission have not passed a real EC2 proof. The
+  production private TLS profile is not implemented. The local bootstrap and
+  plaintext exception remain deliberately unusable as production identity.
 - The operator does not create, scale, drain, or terminate EC2 capacity.
 - There is no EC2 enrollment, AMI pipeline, Terraform module, RDS profile, or
   production S3/KMS policy.

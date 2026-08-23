@@ -17,8 +17,8 @@ bootstrap-credential delivery.
   Every later node call must match all three claims.
 - The local PSK is an explicit development bootstrap mechanism. It is not AWS
   workload identity. Static EC2 identity documents are not accepted because
-  they are replayable; AWS enrollment requires the pending challenge-bound
-  SigV4 and server-derived fleet-admission contract in ADR 0010.
+  they are replayable. AWS enrollment uses a single-use database challenge,
+  the EC2 instance identity role, and server-derived fleet admission.
 - Production node traffic requires HTTPS. Plain HTTP is allowed only by the
   explicit Rancher Desktop/Lima development setting.
 - Bootstrap and access credentials stay out of environment values, command
@@ -41,14 +41,28 @@ bootstrap-credential delivery.
    The named test must execute and pass. A successful command that reports
    “no tests to run” is not evidence.
 
-3. Run `make helm-check`. It must render the explicit local profile and prove
-   that disabling it fails closed until AWS enrollment and TLS exist.
+3. For AWS enrollment changes, run the full fake-AWS matrix and the real
+   PostgreSQL challenge race:
 
-4. Deploy the local chart and node, then run `make node-security-smoke`. The
+   ```sh
+   go test -race ./internal/nodeauth ./internal/nodeagent ./pkg/protocol/node/v1 -count=1
+   AMPULE_TEST_DATABASE_URL=... go test ./internal/store/postgres \
+     -run '^TestEnrollmentChallenge.*Postgres$' -count=1 -v
+   ```
+
+   The race must produce exactly one successful challenge consumer. Fake AWS
+   tests must cover strict STS request parsing, redirects, caller ARN, EC2 and
+   Auto Scaling mismatches, policy revision, and upstream failures.
+
+4. Run `make helm-check`. It must render the explicit local profile and prove
+   that disabling it fails closed until the complete AWS TLS deployment
+   profile exists.
+
+5. Deploy the local chart and node, then run `make node-security-smoke`. The
    verifier deliberately restarts an idle Lima node, so do not run it while a
    Request is active.
 
-5. For route, credential-renewal, fencing, or client changes, also run
+6. For route, credential-renewal, fencing, or client changes, also run
    `make raw-smoke`. For execution-profile or cross-node changes, run
    `make two-node-smoke` after updating it to use authenticated node control.
 
@@ -66,6 +80,10 @@ bootstrap-credential delivery.
   control-plane logs, guest/attempt files, and session workspace disks.
 - The signing-key tests prove overlap rotation, old-key removal, tamper and
   invalid-claim rejection, protocol binding, bounded lifetime, and expiry.
+- AWS tests prove one-use challenge consumption, exact challenge and fleet
+  policy revision binding, a constrained regional STS proof, exact EC2
+  instance-identity principal parsing, and server-derived ASG, AMI, launch
+  template, node ID, and pool admission.
 - The verifier prints `Ampule node control-plane security verified`.
 
 ## Diagnose
