@@ -306,8 +306,9 @@ make raw-smoke
 
 ## IN PROGRESS
 
-- No implementation work is currently claimed. The next ordered work is the
-  AWS production package and proof described below.
+- The execution-host AMI, AWS infrastructure module, production Helm profile,
+  lifecycle-hook fallback, and executable ephemeral-AWS proof are claimed on
+  `feat/aws-production-package`. None is verified yet.
 
 ## PLANNED
 
