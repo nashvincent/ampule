@@ -1,7 +1,7 @@
 # Current state
 
 Last updated: 2026-08-23
-Source commit: `48dba78` (`feat: publish capacity demand and metrics`)
+Source commit: `4f004ea` (`feat: bound checkpoint cache growth`)
 
 This file is the only status source of truth.
 
@@ -147,6 +147,37 @@ make helm-check
 make capacity-smoke
 ```
 
+### Bounded checkpoint caches and node metrics
+
+- Commit `4f004ea` added startup and periodic cache GC with filesystem high
+  and low watermarks, a separate absolute byte cap, minimum age, and
+  exponential backoff after errors or shortfalls.
+- GC shares the artifact manager lock with upload and materialization. It can
+  evict only validated immutable cache paths and abandoned partial downloads;
+  active, young, symlinked, and unknown-format files are retained.
+- Incomplete filesystem inspection deletes nothing. A startup shortfall keeps
+  the node from registering ready.
+- A loopback-only node metrics endpoint reports checkpoint upload/restore
+  duration, hit/miss/repair outcomes, GC outcomes, cache bytes, and eviction
+  counts with bounded labels.
+
+The live proof corrupted and repaired a checkpoint cache, then installed one
+old sparse cache-only object above the local 1 GiB cap. Restarting the idle node
+removed exactly that object, preserved the mutable workspace and remote store,
+re-registered ready, and emitted the expected metrics. It passed with session
+`ses_e2e04949673b47339d7b27a1c9a7fd74`, attempts
+`att_0ba3dabe3efe4c22bea42127f8301022` and
+`att_cfb4b583cd744bc2b82fca64302398d8`, and checkpoints
+`chk_d431bcabdbd14d6ebd94df6afc306980` and
+`chk_1ee9185982f94c648bdb3415e0ec9b06`:
+
+```sh
+go test -race ./internal/checkpointartifact ./internal/telemetry ./internal/nodeagent
+make check
+make helm-check
+make checkpoint-smoke
+```
+
 ## IMPLEMENTED
 
 - The `ExecutionPool` CRD and operator reconcile static local infrastructure.
@@ -160,7 +191,6 @@ make capacity-smoke
 
 ## PLANNED
 
-- Checkpoint-cache GC and node-side cache/restore outcome metrics.
 - Authenticated node enrollment and a private mTLS node API.
 - AWS `ExecutionPool` reconciliation against an external Auto Scaling Group.
 - Production Helm, AMI, and infrastructure-as-code packaging.
@@ -177,7 +207,8 @@ See [roadmap.md](roadmap.md) for order and dependencies.
   production S3/KMS policy.
 - Each node supports one active microVM. The guest IP, TAP, and VSOCK setup are
   not a multi-slot host design.
-- Full ext4 checkpoints have no retention or cache garbage collection.
+- Full ext4 checkpoints have no remote object-store retention or garbage
+  collection.
 - Local proofs use deterministic Pi and Anthropic mocks, not a real upstream.
 - Tenant identity, tenant quotas, and tenant isolation are not implemented.
 - There is no PTY, binary stream, or mid-request approval protocol.

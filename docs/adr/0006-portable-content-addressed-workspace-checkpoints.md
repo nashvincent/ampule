@@ -81,7 +81,11 @@ mechanism.
   is still outside the MVP.
 - Native harness JSONL remains in PostgreSQL and is not duplicated into the
   workspace artifact.
+- Node-local manifests and blobs are a disposable verified cache. A serialized
+  janitor evicts oldest immutable entries to filesystem low watermarks and an
+  absolute byte cap, protects young and active artifacts, and fails toward
+  retention when enumeration is incomplete.
 - Objects uploaded before database commit can become unreferenced if an
-  attempt loses its fence. Retention and garbage collection must treat
-  committed PostgreSQL checkpoint rows as reachability roots; that policy is
-  outside this slice.
+  attempt loses its fence. Remote object-store retention and garbage
+  collection must treat committed PostgreSQL checkpoint rows as reachability
+  roots; that policy remains future work.

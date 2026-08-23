@@ -19,7 +19,6 @@ When work lands, clear the owner, update
 
 | Work item | Status | Owner | Depends on | Primary owned area | Acceptance | Verification |
 | --- | --- | --- | --- | --- | --- | --- |
-| Checkpoint-cache GC | IN PROGRESS | Codex `/root`, `feat/checkpoint-cache-gc`, 2026-08-23 | Multi-node checkpoints | `internal/checkpointartifact`, node cache config, new GC tests | High/low watermark, absolute cap, minimum age, active download/upload protection, fail toward retention | `.pi/skills/verify-portable-checkpoints/SKILL.md`; focused race tests; `make checkpoint-smoke` |
 | Authenticated node enrollment | PLANNED | Unclaimed | Verified internal node protocol v1 | private node API, identity package, deployment TLS | Verified instance enrollment; short-lived credential bound to pool/node/incarnation; stale and forged callers rejected | New security verification skill; real certificate rotation test; all existing node tests |
 | AWS demand adapter | BLOCKED | Unclaimed | Metrics/demand API and authenticated nodes | execution-pool operator, CRD, fake AWS client | Zero-to-one scaling; max cap; delayed drain; targeted termination; partial-failure tests | Operator fake-client suite; Helm render; existing control-plane tests |
 | Execution-host AMI | BLOCKED | Unclaimed | AWS demand adapter contract | Packer, systemd, firewall, pinned assets | `/dev/kvm` probe; no inbound path; checksums and SBOM; exact execution profile | Packaging and execution-node skills; ephemeral EC2 boot test |

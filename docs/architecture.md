@@ -102,6 +102,8 @@ secrets must not enter VSOCK, the guest, the workspace, or native event logs.
     before its body is read or state can change.
 16. Autoscaling demand comes from PostgreSQL; a provisioning Attempt is never
     counted again as a queued Request.
+17. Node-local checkpoint cache entries are disposable; eviction never changes
+    the committed restore pointer or deletes remote objects.
 
 The decisions behind these rules are in [adr/](adr/). Start with
 [ADR 0006](adr/0006-portable-content-addressed-workspace-checkpoints.md) and

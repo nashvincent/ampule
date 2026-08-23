@@ -7,20 +7,10 @@ status. See [current-state.md](current-state.md) for status evidence.
 
 The roadmap starts after the verified foundation recorded in
 [current-state.md](current-state.md), including the exact internal node protocol
-v1. That foundation is a dependency for every milestone below.
+v1, database-backed capacity signals, bounded metrics, and checkpoint-cache
+GC. That foundation is a dependency for every milestone below.
 
 ## Next: operational foundation
-
-### 7. Capacity and observability
-
-Dependencies: verified foundation.
-
-- Publish bounded metrics for queue age, lifecycle phases, eligible nodes,
-  checkpoint upload and restore, and cache outcomes.
-- Add a product-internal demand summary by execution pool and profile.
-- Add checkpoint-cache garbage collection with high and low watermarks, an
-  absolute cap, minimum age, and active-artifact protection.
-- Keep session and request IDs out of metric labels.
 
 ### 8. Authenticated node control plane
 
