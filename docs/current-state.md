@@ -1,7 +1,7 @@
 # Current state
 
-Last updated: 2026-08-20
-Source commit: `328fca4` (`feat: stabilize internal node protocol v1`)
+Last updated: 2026-08-23
+Source commit: `48dba78` (`feat: publish capacity demand and metrics`)
 
 This file is the only status source of truth.
 
@@ -120,6 +120,33 @@ make checkpoint-smoke
 
 The relay proof includes the raw-process, Pi, and Claude Code flows.
 
+### Capacity and control-plane observability
+
+- Commit `48dba78` added a repeatable-read demand snapshot grouped by execution
+  pool and exact profile revision at `GET /internal/v1/capacity/demand`.
+- Zero-node Sessions use the explicit `unassigned` profile until a compatible
+  node pins the runtime. Only accepted Requests without an Attempt count as
+  queued demand.
+- `/metrics` publishes queue age, active Attempt phases, node states,
+  registered and eligible slots, scheduler outcomes, and cumulative lifecycle
+  duration histograms.
+- Metric labels are limited to pool, profile, finite state/phase, and finite
+  outcome values. Product and node identities are excluded.
+
+The real PostgreSQL suite proved zero-node queued demand and the transition to
+one provisioning Attempt without double counting. The live proof ran session
+`ses_a8a0ff29ecb64a7191aa5de4527bc4e7` through attempts
+`att_e7d2f17205a44399a58ba7e06235a501` and
+`att_e5152a0a5c1f4fde8c97546b8dcc2d09`, then passed:
+
+```sh
+go test -race ./internal/telemetry ./internal/controlplane ./internal/store/postgres
+AMPULE_TEST_DATABASE_URL=... go test ./internal/store/postgres -run 'Postgres$' -count=1 -v
+make check
+make helm-check
+make capacity-smoke
+```
+
 ## IMPLEMENTED
 
 - The `ExecutionPool` CRD and operator reconcile static local infrastructure.
@@ -133,7 +160,7 @@ The relay proof includes the raw-process, Pi, and Claude Code flows.
 
 ## PLANNED
 
-- Node and scheduler metrics, demand aggregation, and checkpoint-cache GC.
+- Checkpoint-cache GC and node-side cache/restore outcome metrics.
 - Authenticated node enrollment and a private mTLS node API.
 - AWS `ExecutionPool` reconciliation against an external Auto Scaling Group.
 - Production Helm, AMI, and infrastructure-as-code packaging.

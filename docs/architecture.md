@@ -54,6 +54,11 @@ The session API owns lifecycle, scheduling, leases, and durable metadata.
 PostgreSQL is authoritative for sessions, requests, attempts, native events,
 nodes, and checkpoint pointers.
 
+Autoscaling reads a repeatable aggregate of that same product truth. An
+accepted Request is queued demand only while it has no Attempt; active phases,
+node states, and slots are grouped by execution pool and immutable profile.
+No process-local queue or Kubernetes object is allowed to override it.
+
 The node moves workspace artifacts directly to the object store. Harness
 output travels from the guest through VSOCK and is stored and replayed without
 normalization. No Kubernetes custom resource exists for a session or microVM.
@@ -95,12 +100,16 @@ secrets must not enter VSOCK, the guest, the workspace, or native event logs.
     tool side effects are not exactly-once.
 15. Every internal node call negotiates one exact shared protocol version
     before its body is read or state can change.
+16. Autoscaling demand comes from PostgreSQL; a provisioning Attempt is never
+    counted again as a queued Request.
 
 The decisions behind these rules are in [adr/](adr/). Start with
 [ADR 0006](adr/0006-portable-content-addressed-workspace-checkpoints.md) and
 [ADR 0007](adr/0007-execution-profile-incarnation-drain.md).
 Internal node wire compatibility and its coordinated upgrade rule are defined
 by [ADR 0008](adr/0008-version-the-internal-node-protocol.md).
+Capacity signals and metric-cardinality rules are defined by
+[ADR 0009](adr/0009-database-backed-capacity-signals.md).
 
 ## Present trust boundary
 

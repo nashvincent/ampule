@@ -53,6 +53,7 @@ implementation status.
 - Content-addressed full-workspace checkpoints
 - Verified cold restore on a different Lima execution node
 - Exact execution-profile compatibility and node-incarnation fencing
+- Database-backed pool/profile demand and bounded Prometheus metrics
 - Attempt-bound model access without upstream credentials in the guest
 - Local Kubernetes control plane with PostgreSQL and MinIO
 
