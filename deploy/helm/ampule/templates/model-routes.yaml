@@ -1,3 +1,4 @@
+{{- if not .Values.modelRoutes.existingConfigMap }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -6,4 +7,5 @@ metadata:
     {{- include "ampule.labels" . | nindent 4 }}
 data:
   routes.json: |
-    {{- .Values.modelRoutes | toPrettyJson | nindent 4 }}
+    {{- omit .Values.modelRoutes "existingConfigMap" "configMapKey" | toPrettyJson | nindent 4 }}
+{{- end }}

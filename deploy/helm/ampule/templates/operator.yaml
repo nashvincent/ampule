@@ -31,7 +31,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: operator
-          image: "{{ .Values.operator.repository }}:{{ .Values.image.tag }}"
+          image: {{ include "ampule.operatorImage" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
             - name: AMPULE_CAPACITY_URL

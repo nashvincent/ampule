@@ -2,9 +2,21 @@ image:
   tag: dev
   pullPolicy: IfNotPresent
 
+# local is the Rancher Desktop/Lima lab. aws is an existing-EKS production
+# profile and deliberately requires external state, immutable images and TLS.
+deploymentMode: local
+
 sessionApi:
   repository: ampule/session-api
+  digest: ""
   replicas: 1
+  service:
+    type: LoadBalancer
+    port: 18080
+    annotations: {}
+  serviceAccount:
+    name: session-api
+    annotations: {}
   resources:
     requests:
       cpu: 10m
@@ -17,11 +29,18 @@ nodeApi:
   service:
     type: ClusterIP
     port: 18081
+    annotations: {}
+    loadBalancerSourceRanges: []
   credentials:
     # A pre-provisioned local Secret may contain signing-keys.json and
     # bootstrap-secret. The future AWS profile will use a separate contract.
     existingSecret: ""
     signingKeysJSON: ""
+  tls:
+    existingSecret: ""
+  fleetCatalog:
+    existingConfigMap: ""
+    key: fleets.json
 
 # This profile is only for the Rancher Desktop and Lima lab. It exposes the
 # node listener to the host, permits plaintext HTTP, and enables PSK bootstrap.
@@ -37,6 +56,8 @@ localDevelopment:
 # Slow-moving, non-secret administrator configuration. Upstream credentials are
 # referenced by name and resolved only by trusted execution-node components.
 modelRoutes:
+  existingConfigMap: ""
+  configMapKey: routes.json
   defaultRoutes:
     pi: pi-local
     claude-code: claude-local
@@ -67,6 +88,7 @@ modelRoutes:
 
 operator:
   repository: ampule/execution-pool-operator
+  digest: ""
   # One replica is the safe v1 contract. Lease-based active/standby operation
   # will be introduced only when multi-replica reconciliation is implemented.
   replicas: 1
@@ -85,11 +107,16 @@ operator:
       memory: 128Mi
 
 postgres:
+  enabled: true
   image: postgres:17-alpine
   database: ampule
   username: ampule
   password: ampule-local-only
   storage: 1Gi
+
+externalDatabase:
+  existingSecret: ""
+  key: database-url
 
 # Local-only S3-compatible checkpoint store. Production deployments point
 # execution nodes at an organization-owned S3 bucket instead of installing it.

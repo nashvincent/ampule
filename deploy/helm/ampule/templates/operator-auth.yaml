@@ -1,4 +1,4 @@
-{{- if not .Values.operator.credentials.existingSecret }}
+{{- if and (eq .Values.deploymentMode "local") (not .Values.operator.credentials.existingSecret) }}
 {{- $secretName := "ampule-operator-auth" }}
 {{- $existing := lookup "v1" "Secret" .Release.Namespace $secretName }}
 {{- $credential := .Values.operator.credentials.credential }}

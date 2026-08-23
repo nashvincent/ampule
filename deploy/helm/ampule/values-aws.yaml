@@ -1,0 +1,58 @@
+deploymentMode: aws
+
+image:
+  pullPolicy: IfNotPresent
+
+sessionApi:
+  repository: REPLACE_WITH_REGISTRY/ampule/session-api
+  digest: sha256:REPLACE_WITH_64_HEX_DIGEST
+  replicas: 2
+  service:
+    type: ClusterIP
+    port: 8080
+  serviceAccount:
+    name: session-api
+
+nodeApi:
+  service:
+    type: LoadBalancer
+    port: 18081
+    annotations:
+      service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+      service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+      service.beta.kubernetes.io/aws-load-balancer-type: external
+  credentials:
+    existingSecret: ampule-node-auth
+  tls:
+    existingSecret: ampule-node-api-tls
+  fleetCatalog:
+    existingConfigMap: ampule-aws-fleet-catalog
+    key: fleets.json
+
+localDevelopment:
+  enabled: false
+
+# Create this ConfigMap from the same canonical routes.json installed on every
+# execution host. A content-addressed name makes catalog updates roll pods.
+modelRoutes:
+  existingConfigMap: ampule-model-routes-REPLACE_WITH_REVISION
+  configMapKey: routes.json
+
+operator:
+  repository: REPLACE_WITH_REGISTRY/ampule/execution-pool-operator
+  digest: sha256:REPLACE_WITH_64_HEX_DIGEST
+  replicas: 1
+  credentials:
+    existingSecret: ampule-operator-auth
+  serviceAccount:
+    annotations: {}
+
+postgres:
+  enabled: false
+
+externalDatabase:
+  existingSecret: ampule-database
+  key: database-url
+
+checkpointStore:
+  enabled: false

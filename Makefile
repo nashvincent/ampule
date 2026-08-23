@@ -35,6 +35,7 @@ shell-check:
 	sh -n scripts/setup-second-lima-node.sh
 	sh -n scripts/verify-local-mvp.sh scripts/verify-pi-harness.sh scripts/verify-claude-code-harness.sh scripts/verify-model-relay.sh scripts/verify-portable-checkpoints.sh scripts/verify-two-node-restore.sh
 	sh -n scripts/verify-capacity-observability.sh scripts/verify-node-security.sh
+	sh -n scripts/verify-helm.sh
 	sh -n deploy/lima/setup-host-only-network.sh deploy/lima/install-mock-llm.sh
 	bash -n scripts/build-guest-image.sh
 
@@ -42,38 +43,7 @@ context-check:
 	./scripts/verify-project-context.sh
 
 helm-check:
-	"$(HELM)" --kube-context "$(KUBE_CONTEXT)" lint deploy/helm/ampule
-	@local_render=$$(mktemp); unsupported_render=$$(mktemp); replicas_render=$$(mktemp); \
-		trap 'rm -f "$$local_render" "$$unsupported_render" "$$replicas_render"' EXIT HUP INT TERM; \
-		"$(HELM)" --kube-context "$(KUBE_CONTEXT)" template ampule deploy/helm/ampule >"$$local_render"; \
-		if "$(HELM)" --kube-context "$(KUBE_CONTEXT)" template ampule deploy/helm/ampule \
-			--set localDevelopment.enabled=false \
-			--set nodeApi.credentials.existingSecret=organization-node-auth >"$$unsupported_render" 2>&1; then \
-			echo 'unsupported non-local Helm profile rendered successfully' >&2; exit 1; \
-		fi; \
-		grep -q "AWS node enrollment and TLS profile is not implemented" "$$unsupported_render"; \
-		if "$(HELM)" --kube-context "$(KUBE_CONTEXT)" template ampule deploy/helm/ampule \
-			--set operator.replicas=2 >"$$replicas_render" 2>&1; then \
-			echo 'unsafe multi-replica operator rendered successfully' >&2; exit 1; \
-		fi; \
-		grep -q "requires exactly one replica" "$$replicas_render"; \
-		grep -q '^  name: node-api$$' "$$local_render"; \
-		grep -q '^  name: session-api-ops$$' "$$local_render"; \
-		grep -A10 '^  name: node-api$$' "$$local_render" | grep -q '^  type: LoadBalancer$$'; \
-		grep -A10 '^  name: session-api-ops$$' "$$local_render" | grep -q '^  type: ClusterIP$$'; \
-		grep -q '^      port: 18081$$' "$$local_render"; \
-		grep -q '^      port: 8082$$' "$$local_render"; \
-		grep -q '^            - name: NODE_HTTP_ADDR$$' "$$local_render"; \
-		grep -q '^            - name: OPS_HTTP_ADDR$$' "$$local_render"; \
-		grep -q '^            - name: AMPULE_NODE_API_ALLOW_INSECURE$$' "$$local_render"; \
-		grep -q '^            - name: AMPULE_NODE_SIGNING_KEYS_PATH$$' "$$local_render"; \
-		grep -q '^            - name: AMPULE_NODE_BOOTSTRAP_SECRET_PATH$$' "$$local_render"; \
-		grep -q '^            - name: AMPULE_CAPACITY_URL$$' "$$local_render"; \
-		grep -q '^            - name: AMPULE_OPERATOR_CREDENTIAL_PATH$$' "$$local_render"; \
-		grep -q '^  name: ampule-operator-auth$$' "$$local_render"; \
-		grep -q '^    type: Recreate$$' "$$local_render"; \
-		test "$$(grep -c '^        fsGroup: 65532$$' "$$local_render")" -ge 2; \
-		grep -A1 'name: AMPULE_NODE_API_ALLOW_INSECURE' "$$local_render" | grep -q 'value: "true"'
+	HELM="$(HELM)" KUBE_CONTEXT="$(KUBE_CONTEXT)" ./scripts/verify-helm.sh
 
 check: fmt-check test vet guest-test mock-test shell-check context-check
 

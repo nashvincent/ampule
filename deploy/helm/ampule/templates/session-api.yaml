@@ -1,5 +1,35 @@
-{{- if not .Values.localDevelopment.enabled }}
-{{- fail "Ampule's AWS node enrollment and TLS profile is not implemented; this chart currently supports only the explicit local-development profile" }}
+{{- if and (eq .Values.deploymentMode "local") (not .Values.localDevelopment.enabled) }}
+{{- fail "deploymentMode=local requires localDevelopment.enabled=true" }}
+{{- end }}
+{{- if and (eq .Values.deploymentMode "aws") .Values.localDevelopment.enabled }}
+{{- fail "deploymentMode=aws requires localDevelopment.enabled=false" }}
+{{- end }}
+{{- if and (eq .Values.deploymentMode "aws") (or .Values.postgres.enabled .Values.checkpointStore.enabled) }}
+{{- fail "deploymentMode=aws forbids the embedded PostgreSQL and checkpoint store" }}
+{{- end }}
+{{- if and (eq .Values.deploymentMode "aws") (empty .Values.nodeApi.credentials.existingSecret) }}
+{{- fail "nodeApi.credentials.existingSecret is required in deploymentMode=aws" }}
+{{- end }}
+{{- if and (eq .Values.deploymentMode "aws") (empty .Values.operator.credentials.existingSecret) }}
+{{- fail "operator.credentials.existingSecret is required in deploymentMode=aws" }}
+{{- end }}
+{{- if and (eq .Values.deploymentMode "aws") (empty .Values.nodeApi.tls.existingSecret) }}
+{{- fail "nodeApi.tls.existingSecret is required in deploymentMode=aws" }}
+{{- end }}
+{{- if and (eq .Values.deploymentMode "aws") (empty .Values.nodeApi.fleetCatalog.existingConfigMap) }}
+{{- fail "nodeApi.fleetCatalog.existingConfigMap is required in deploymentMode=aws" }}
+{{- end }}
+{{- if and (eq .Values.deploymentMode "aws") (empty .Values.modelRoutes.existingConfigMap) }}
+{{- fail "modelRoutes.existingConfigMap is required in deploymentMode=aws so the control plane and nodes use one catalog" }}
+{{- end }}
+{{- if and (eq .Values.deploymentMode "aws") (lt (int .Values.sessionApi.replicas) 2) }}
+{{- fail "sessionApi.replicas must be at least 2 in deploymentMode=aws" }}
+{{- end }}
+{{- if and (eq .Values.deploymentMode "aws") (not (regexMatch "^sha256:[0-9a-f]{64}$" .Values.sessionApi.digest)) }}
+{{- fail "sessionApi.digest must be an immutable sha256 digest in deploymentMode=aws" }}
+{{- end }}
+{{- if and (eq .Values.deploymentMode "aws") (not (regexMatch "^sha256:[0-9a-f]{64}$" .Values.operator.digest)) }}
+{{- fail "operator.digest must be an immutable sha256 digest in deploymentMode=aws" }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -10,16 +40,34 @@ metadata:
     {{- include "ampule.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.sessionApi.replicas }}
+  {{- if eq .Values.deploymentMode "aws" }}
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: session-api
   template:
     metadata:
+      annotations:
+        checksum/model-routes: {{ ternary .Values.modelRoutes.existingConfigMap (.Values.modelRoutes | toJson | sha256sum) (ne .Values.modelRoutes.existingConfigMap "") | quote }}
       labels:
         app.kubernetes.io/name: session-api
         {{- include "ampule.labels" . | nindent 8 }}
     spec:
-      automountServiceAccountToken: false
+      serviceAccountName: {{ .Values.sessionApi.serviceAccount.name }}
+      automountServiceAccountToken: {{ eq .Values.deploymentMode "aws" }}
+      {{- if eq .Values.deploymentMode "aws" }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: session-api
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -29,7 +77,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: session-api
-          image: "{{ .Values.sessionApi.repository }}:{{ .Values.image.tag }}"
+          image: {{ include "ampule.sessionApiImage" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
             - name: http
@@ -42,8 +90,8 @@ spec:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: ampule-postgres
-                  key: database-url
+                  name: {{ include "ampule.databaseSecretName" . }}
+                  key: {{ include "ampule.databaseSecretKey" . }}
             - name: AMPULE_MODEL_ROUTES_PATH
               value: /etc/ampule/model-routes/routes.json
             - name: NODE_HTTP_ADDR
@@ -60,6 +108,14 @@ spec:
             - name: AMPULE_NODE_BOOTSTRAP_SECRET_PATH
               value: /etc/ampule/node-auth/bootstrap-secret
             {{- end }}
+            {{- if eq .Values.deploymentMode "aws" }}
+            - name: AMPULE_NODE_AWS_FLEET_CATALOG_PATH
+              value: /etc/ampule/aws-fleets/{{ .Values.nodeApi.fleetCatalog.key }}
+            - name: AMPULE_NODE_API_TLS_CERT_PATH
+              value: /etc/ampule/node-tls/tls.crt
+            - name: AMPULE_NODE_API_TLS_KEY_PATH
+              value: /etc/ampule/node-tls/tls.key
+            {{- end }}
           volumeMounts:
             - name: model-routes
               mountPath: /etc/ampule/model-routes
@@ -70,6 +126,14 @@ spec:
             - name: operator-auth
               mountPath: /etc/ampule/operator-auth
               readOnly: true
+            {{- if eq .Values.deploymentMode "aws" }}
+            - name: aws-fleets
+              mountPath: /etc/ampule/aws-fleets
+              readOnly: true
+            - name: node-tls
+              mountPath: /etc/ampule/node-tls
+              readOnly: true
+            {{- end }}
           readinessProbe:
             httpGet: { path: /readyz, port: http }
             periodSeconds: 2
@@ -86,7 +150,10 @@ spec:
       volumes:
         - name: model-routes
           configMap:
-            name: ampule-model-routes
+            name: {{ include "ampule.modelRoutesConfigMapName" . }}
+            items:
+              - key: {{ .Values.modelRoutes.configMapKey }}
+                path: routes.json
         - name: node-auth
           secret:
             secretName: {{ include "ampule.nodeAuthSecretName" . }}
@@ -105,32 +172,56 @@ spec:
             items:
               - key: credential
                 path: credential
+        {{- if eq .Values.deploymentMode "aws" }}
+        - name: aws-fleets
+          configMap:
+            name: {{ .Values.nodeApi.fleetCatalog.existingConfigMap }}
+            items:
+              - key: {{ .Values.nodeApi.fleetCatalog.key }}
+                path: {{ .Values.nodeApi.fleetCatalog.key }}
+        - name: node-tls
+          secret:
+            secretName: {{ .Values.nodeApi.tls.existingSecret }}
+            defaultMode: 0440
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: session-api
+  {{- with .Values.sessionApi.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   labels:
     app.kubernetes.io/name: session-api
     {{- include "ampule.labels" . | nindent 4 }}
 spec:
-  type: LoadBalancer
+  type: {{ .Values.sessionApi.service.type }}
   selector:
     app.kubernetes.io/name: session-api
   ports:
     - name: http
-      port: 18080
+      port: {{ .Values.sessionApi.service.port }}
       targetPort: http
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: node-api
+  {{- with .Values.nodeApi.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   labels:
     app.kubernetes.io/name: node-api
     {{- include "ampule.labels" . | nindent 4 }}
 spec:
   type: {{ ternary .Values.localDevelopment.nodeApi.serviceType .Values.nodeApi.service.type .Values.localDevelopment.enabled }}
+  {{- with .Values.nodeApi.service.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   selector:
     app.kubernetes.io/name: session-api
   ports:

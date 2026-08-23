@@ -1,0 +1,13 @@
+{{- if eq .Values.deploymentMode "aws" }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: session-api
+  labels:
+    {{- include "ampule.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: session-api
+{{- end }}

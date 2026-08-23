@@ -1,4 +1,4 @@
-{{- if not .Values.nodeApi.credentials.existingSecret }}
+{{- if and (eq .Values.deploymentMode "local") (not .Values.nodeApi.credentials.existingSecret) }}
 {{- $secretName := "ampule-node-auth" }}
 {{- $existing := lookup "v1" "Secret" .Release.Namespace $secretName }}
 {{- $signingKeys := .Values.nodeApi.credentials.signingKeysJSON }}
