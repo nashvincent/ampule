@@ -1,7 +1,7 @@
 # Current state
 
 Last updated: 2026-08-23
-Source commit: `4f004ea` (`feat: bound checkpoint cache growth`)
+Source commit: `3e8527d` (`feat: authenticate private node control plane`)
 
 This file is the only status source of truth.
 
@@ -178,6 +178,55 @@ make helm-check
 make checkpoint-smoke
 ```
 
+### Private node-control foundation
+
+- Commit `3e8527d` split the control-plane process into a public session
+  listener, private node listener, and cluster-only operations listener.
+- The public listener cannot route node or operations requests. The node
+  listener cannot route product or operations requests.
+- Local nodes enroll from a root-only systemd credential file. The control
+  plane issues a five-minute HMAC credential bound to node, pool, incarnation,
+  and protocol; the node retains it only in memory and renews it at 80% of its
+  relative lifetime.
+- Missing, duplicate, forged, expired, wrong-node, wrong-incarnation, and
+  wrong-pool credentials fail before mutation bodies are read. PostgreSQL
+  authorizes the signed pool against the registered incarnation.
+- Signing keys support staged overlap and retirement by key ID. Node clients
+  do not follow redirects and support an explicit private CA. The server
+  requires TLS unless the local insecure switch is deliberately enabled.
+- Static EC2 identity documents are not accepted because they are replayable.
+  The Helm chart fails closed when the local profile is disabled until the AWS
+  challenge, fleet-admission, and TLS profile exists.
+
+The live security proof restarted an idle Lima agent, observed a new enrolled
+incarnation in PostgreSQL, rejected public/internal route overlap and forged
+credentials, and found neither the bootstrap value nor an Ampule token in
+unit data, environments, logs, attempts, or workspaces. A real raw-process run
+then passed with session `ses_c1c136d6209a4cc0a63914569ce66af9` and attempts
+`att_74cfa360c55f465c81f732af93d1ee70` and
+`att_3c00f370543144e0ba1b748ebbe135b8`.
+
+The authenticated two-host proof retired node A through its own credential,
+restored on node B, and passed with session
+`ses_d657e956e8fa4f95b263da2ae9ca0f85`, attempts
+`att_55105056523b407c96cc7d5e22443b5c` and
+`att_91ce0d31f9e54f19a9eea2a298319eb6`, and checkpoints
+`chk_ce66abbbb754498c866d65d340d4559f` and
+`chk_f3e07b5525c54e78a3e70561fbeab4cd`.
+
+These gates passed:
+
+```sh
+go test -race ./internal/nodeauth ./pkg/protocol/node/v1 ./internal/controlplane ./internal/store/postgres ./internal/nodeagent
+AMPULE_TEST_DATABASE_URL=... go test ./internal/store/postgres -run 'Postgres$' -count=1 -v
+make check
+make helm-check
+make node-security-smoke
+make raw-smoke
+make capacity-smoke
+make two-node-smoke
+```
+
 ## IMPLEMENTED
 
 - The `ExecutionPool` CRD and operator reconcile static local infrastructure.
@@ -186,12 +235,11 @@ make checkpoint-smoke
 
 ## IN PROGRESS
 
-- None. Claim the next work item in
-  [contribution-map.md](contribution-map.md) before broad edits.
+- AWS node enrollment: challenge-bound SigV4 proof, server-derived ASG/pool
+  admission, replay rejection, and the private TLS deployment profile.
 
 ## PLANNED
 
-- Authenticated node enrollment and a private mTLS node API.
 - AWS `ExecutionPool` reconciliation against an external Auto Scaling Group.
 - Production Helm, AMI, and infrastructure-as-code packaging.
 - A Codex harness adapter and tests against a real organization gateway.
@@ -200,8 +248,9 @@ See [roadmap.md](roadmap.md) for order and dependencies.
 
 ## Production blockers
 
-- Internal node endpoints share the development HTTP handler and have no
-  cryptographic authentication. An incarnation is a fence, not an identity.
+- AWS workload enrollment, fleet admission, and the production private TLS
+  profile are not implemented. The local bootstrap and plaintext exception are
+  deliberately unusable as production identity.
 - The operator does not create, scale, drain, or terminate EC2 capacity.
 - There is no EC2 enrollment, AMI pipeline, Terraform module, RDS profile, or
   production S3/KMS policy.

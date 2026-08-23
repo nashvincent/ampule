@@ -7,10 +7,14 @@ This file describes the implemented architecture. See
 
 ```mermaid
 flowchart TD
-    Client["API / CLI / UI"] --> API["Session API"]
+    Client["API / CLI / UI"] --> Public["Public session listener"]
+    Public --> API["Session control plane"]
     API --> PG["PostgreSQL<br/>sessions, requests, attempts, events, leases"]
     Operator["Execution-pool operator<br/>slow infrastructure only"] --> Pool["ExecutionPool"]
-    Node["Dedicated execution node<br/>outside Kubernetes"] -->|"outbound poll + heartbeat"| API
+    Node["Dedicated execution node<br/>outside Kubernetes"] -->|"authenticated outbound poll + heartbeat"| NodeAPI["Private node listener"]
+    NodeAPI --> API
+    Operator --> Ops["Cluster-only ops listener<br/>demand + metrics"]
+    Ops --> API
     Node --> Store["S3-compatible checkpoint store"]
     Node --> FC["Firecracker microVM<br/>one Request attempt"]
     FC -->|"VSOCK"| Supervisor["Guest supervisor"]
@@ -66,6 +70,18 @@ normalization. No Kubernetes custom resource exists for a session or microVM.
 `ExecutionPool` is slow infrastructure configuration. The current operator
 does not autoscale EC2 yet.
 
+The control-plane process has three non-overlapping handlers. The public
+listener exposes product APIs, the private node listener exposes authenticated
+node lifecycle, and the cluster-only operations listener exposes aggregate
+demand and metrics. A route is mounted in exactly one trust zone.
+
+In the local lab, a root-only systemd credential bootstraps one node process.
+The control plane issues a short-lived signed credential bound to the node ID,
+pool, incarnation, and internal protocol. Every later node call verifies those
+claims before reading a mutation body; PostgreSQL also checks the signed pool
+against the registered incarnation. HTTPS is the default. Plain HTTP is an
+explicit Rancher Desktop/Lima exception. See [ADR 0010](adr/0010-authenticate-the-private-node-control-plane.md).
+
 ## Model access
 
 The guest can reach only the node-local relay. The relay:
@@ -88,7 +104,8 @@ secrets must not enter VSOCK, the guest, the workspace, or native event logs.
 4. Only a committed checkpoint can advance `latest_checkpoint_id`.
 5. Restore verifies manifest, compressed object, and materialized disk digests.
 6. A session restores only on an exact compatible execution profile.
-7. Every node mutation is fenced by node ID and process incarnation.
+7. Every node mutation is authenticated and fenced by node ID, execution
+   pool, process incarnation, and internal protocol.
 8. A draining node receives no new work.
 9. Node process termination is a hard-loss path. A controller must drain,
    wait, mark offline, and then stop the host.
@@ -104,6 +121,9 @@ secrets must not enter VSOCK, the guest, the workspace, or native event logs.
     counted again as a queued Request.
 17. Node-local checkpoint cache entries are disposable; eviction never changes
     the committed restore pointer or deletes remote objects.
+18. Public, node, and operations routes are mounted on separate listeners.
+19. Bootstrap and node access credentials never enter guest, workspace,
+    checkpoint, command, event, process environment, or log data.
 
 The decisions behind these rules are in [adr/](adr/). Start with
 [ADR 0006](adr/0006-portable-content-addressed-workspace-checkpoints.md) and
@@ -112,10 +132,14 @@ Internal node wire compatibility and its coordinated upgrade rule are defined
 by [ADR 0008](adr/0008-version-the-internal-node-protocol.md).
 Capacity signals and metric-cardinality rules are defined by
 [ADR 0009](adr/0009-database-backed-capacity-signals.md).
+[ADR 0010](adr/0010-authenticate-the-private-node-control-plane.md) defines
+node authentication, listener isolation, and the local transport exception.
 
 ## Present trust boundary
 
-Process incarnation IDs prevent stale node processes from mutating current
-work. They are not credentials. The internal node HTTP routes do not yet have
-cryptographic node enrollment or mTLS. Treat the local deployment as a
-development system, not a production security boundary.
+The local node boundary now has cryptographic enrollment and short-lived
+authorization, but its bootstrap is a development PSK and its private listener
+uses an explicit plaintext exception. Static EC2 identity documents are not
+accepted as production identity because they are replayable. The chart fails
+closed outside the local profile until challenge-bound AWS workload identity,
+server-derived fleet admission, and TLS are implemented and proven on EC2.

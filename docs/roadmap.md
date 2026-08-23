@@ -17,9 +17,12 @@ GC. That foundation is a dependency for every milestone below.
 Dependencies: verified foundation.
 
 - Separate the private node listener from the public session API.
-- Enroll a node from verified cloud instance identity.
+- Issue a short-lived, single-use enrollment challenge.
+- Verify a challenge-bound SigV4 STS proof from the EC2 instance identity role.
+- Derive node, account, region, Auto Scaling Group, AMI, and pool admission
+  from server-side AWS state; never trust the requested pool by itself.
 - Issue and rotate a credential bound to node, pool, and incarnation.
-- Require mTLS or equivalent authenticated transport on every node call.
+- Require TLS plus the bound short-lived credential on every node call.
 
 This is a production security gate.
 
