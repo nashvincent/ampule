@@ -501,6 +501,27 @@ func (s *Store) HeartbeatNode(ctx context.Context, nodeID, incarnationID string)
 	return nil
 }
 
+// AuthorizeNodePoolIfRegistered closes the gap between a signed pool claim and
+// the pool already recorded for a live node incarnation. An absent or stale
+// incarnation is left to the lifecycle operation so it can preserve its
+// authoritative not-found or fencing response.
+func (s *Store) AuthorizeNodePoolIfRegistered(ctx context.Context, nodeID, incarnationID, pool string) error {
+	var registeredPool string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT pool FROM execution_nodes WHERE id = $1 AND incarnation_id = $2
+	`, nodeID, incarnationID).Scan(&registeredPool)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if registeredPool != pool {
+		return fmt.Errorf("%w: node credential pool does not match registered node pool", ErrConflict)
+	}
+	return nil
+}
+
 // DrainNode removes a live node from placement immediately while allowing its
 // current attempt, if any, to reach the normal durable checkpoint boundary.
 func (s *Store) DrainNode(ctx context.Context, nodeID, incarnationID string) error {

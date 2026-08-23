@@ -7,11 +7,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/ampule-project/ampule/internal/controlplane"
 	"github.com/ampule-project/ampule/internal/modelaccess"
+	"github.com/ampule-project/ampule/internal/nodeauth"
 	"github.com/ampule-project/ampule/internal/store/postgres"
 )
 
@@ -49,24 +51,82 @@ func main() {
 		}
 	}
 
-	control := controlplane.New(store, logger, modelRoutes)
+	nodeCredentialTTL, err := time.ParseDuration(envOr("AMPULE_NODE_CREDENTIAL_TTL", "5m"))
+	if err != nil {
+		logger.Error("invalid node credential TTL", "error", err)
+		os.Exit(1)
+	}
+	nodeSecurity, err := nodeauth.Load(nodeauth.Config{
+		SigningKeysPath:    envOr("AMPULE_NODE_SIGNING_KEYS_PATH", "/etc/ampule/node-auth/signing-keys.json"),
+		CredentialTTL:      nodeCredentialTTL,
+		LocalBootstrapPath: os.Getenv("AMPULE_NODE_BOOTSTRAP_SECRET_PATH"),
+	})
+	if err != nil {
+		logger.Error("node authentication unavailable", "error", err)
+		os.Exit(1)
+	}
+	control := controlplane.NewAuthenticated(store, logger, modelRoutes, nodeSecurity)
 	go control.RunScheduler(ctx)
-	server := &http.Server{
+	publicServer := &http.Server{
 		Addr:              envOr("HTTP_ADDR", ":8080"),
-		Handler:           control.Handler(),
+		Handler:           control.PublicHandler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       70 * time.Second,
 	}
+	nodeServer := &http.Server{
+		Addr:              envOr("NODE_HTTP_ADDR", ":8081"),
+		Handler:           control.NodeHandler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       70 * time.Second,
+	}
+	opsServer := &http.Server{
+		Addr:              envOr("OPS_HTTP_ADDR", ":8082"),
+		Handler:           control.OpsHandler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       70 * time.Second,
+	}
+	allowInsecureNodeAPI, err := strconv.ParseBool(envOr("AMPULE_NODE_API_ALLOW_INSECURE", "false"))
+	if err != nil {
+		logger.Error("invalid node API transport configuration", "error", err)
+		os.Exit(1)
+	}
+	nodeTLSCertificate := os.Getenv("AMPULE_NODE_API_TLS_CERT_PATH")
+	nodeTLSKey := os.Getenv("AMPULE_NODE_API_TLS_KEY_PATH")
+	if (nodeTLSCertificate == "") != (nodeTLSKey == "") {
+		logger.Error("node API TLS certificate and key must be configured together")
+		os.Exit(1)
+	}
+	if nodeTLSCertificate == "" && !allowInsecureNodeAPI {
+		logger.Error("node API requires TLS unless explicit local insecure mode is enabled")
+		os.Exit(1)
+	}
+	serveErrors := make(chan error, 3)
+	go func() { serveErrors <- publicServer.ListenAndServe() }()
+	go func() { serveErrors <- opsServer.ListenAndServe() }()
 	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = server.Shutdown(shutdownCtx)
+		if nodeTLSCertificate != "" {
+			serveErrors <- nodeServer.ListenAndServeTLS(nodeTLSCertificate, nodeTLSKey)
+			return
+		}
+		serveErrors <- nodeServer.ListenAndServe()
 	}()
+	logger.Info("Ampule session API listening", "address", publicServer.Addr)
+	logger.Info("Ampule private node API listening", "address", nodeServer.Addr, "tls", nodeTLSCertificate != "")
+	logger.Info("Ampule cluster operations API listening", "address", opsServer.Addr)
 
-	logger.Info("Ampule session API listening", "address", server.Addr, "milestone", "local-mvp")
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		logger.Error("session API stopped", "error", err)
+	var serveErr error
+	select {
+	case <-ctx.Done():
+	case serveErr = <-serveErrors:
+		stop()
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = publicServer.Shutdown(shutdownCtx)
+	_ = nodeServer.Shutdown(shutdownCtx)
+	_ = opsServer.Shutdown(shutdownCtx)
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		logger.Error("Ampule API stopped", "error", serveErr)
 		os.Exit(1)
 	}
 }

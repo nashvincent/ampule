@@ -13,6 +13,27 @@ sessionApi:
       cpu: 250m
       memory: 128Mi
 
+nodeApi:
+  service:
+    type: ClusterIP
+    port: 18081
+  credentials:
+    # A pre-provisioned local Secret may contain signing-keys.json and
+    # bootstrap-secret. The future AWS profile will use a separate contract.
+    existingSecret: ""
+    signingKeysJSON: ""
+
+# This profile is only for the Rancher Desktop and Lima lab. It exposes the
+# node listener to the host, permits plaintext HTTP, and enables PSK bootstrap.
+# This chart currently supports only this lab profile. Setting enabled=false
+# fails closed until the AWS enrollment and TLS profile is implemented.
+localDevelopment:
+  enabled: true
+  nodeApi:
+    serviceType: LoadBalancer
+    allowInsecure: true
+    bootstrapCredential: ""
+
 # Slow-moving, non-secret administrator configuration. Upstream credentials are
 # referenced by name and resolved only by trusted execution-node components.
 modelRoutes:

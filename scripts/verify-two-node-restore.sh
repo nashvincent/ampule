@@ -127,40 +127,12 @@ checkpoint_row() {
 		  AND c.state = 'committed' AND s.latest_checkpoint_id = c.id"
 }
 
-drain_node() {
-	node_id=$1
-	incarnation=$2
-	http_status=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
-		-H "X-Ampule-Node-Incarnation: $incarnation" \
-		"$api_url/internal/v1/nodes/$node_id/drain")
-	[ "$http_status" = 204 ] || {
-		echo "draining node $node_id returned HTTP $http_status" >&2
-		return 1
-	}
-}
-
-offline_node() {
-	node_id=$1
-	incarnation=$2
-	http_status=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
-		-H "X-Ampule-Node-Incarnation: $incarnation" \
-		"$api_url/internal/v1/nodes/$node_id/offline")
-	[ "$http_status" = 204 ] || {
-		echo "taking node $node_id offline returned HTTP $http_status" >&2
-		return 1
-	}
-}
-
 cleanup() {
 	exit_status=$?
 	cleanup_failed=false
 	trap - EXIT HUP INT TERM
 	if limactl list --json 2>/dev/null | jq -e --arg name "$second_instance" 'select(.name == $name)' >/dev/null; then
 		if limactl start "$second_instance" >/dev/null 2>&1; then
-			second_incarnation=$(psql -c "SELECT COALESCE((SELECT incarnation_id FROM execution_nodes WHERE id = '$second_node_id'), '')" 2>/dev/null || true)
-			if [ -n "$second_incarnation" ]; then
-				drain_node "$second_node_id" "$second_incarnation" >/dev/null 2>&1 || true
-			fi
 			limactl shell "$second_instance" -- sudo systemctl disable --now "$unit" >/dev/null 2>&1 || true
 			limactl stop "$second_instance" >/dev/null 2>&1 || true
 		fi
@@ -205,12 +177,7 @@ source_previous_incarnation=$(psql -c "SELECT COALESCE((SELECT incarnation_id FR
 if [ -n "$source_previous_incarnation" ]; then
 	source_previous_state=$(psql -c "SELECT state FROM execution_nodes WHERE id = '$source_node_id'")
 	case "$source_previous_state" in
-	ready)
-		drain_node "$source_node_id" "$source_previous_incarnation"
-		offline_node "$source_node_id" "$source_previous_incarnation"
-		;;
-	draining) offline_node "$source_node_id" "$source_previous_incarnation" ;;
-	offline) ;;
+	ready|draining|offline) ;;
 	*)
 		echo "node A was not idle before verifier restart: $source_previous_state" >&2
 		exit 1
@@ -289,10 +256,9 @@ limactl shell "$second_instance" -- test ! -e "$second_data_dir/sessions/$sessio
 limactl shell "$second_instance" -- test ! -e "$second_manifest_cache"
 limactl shell "$second_instance" -- test ! -e "$second_blob_cache"
 
-echo "[5/8] draining and stopping node A, then activating node B"
-drain_node "$source_node_id" "$first_node_incarnation"
-wait_for_node_state "$source_node_id" draining
+echo "[5/8] gracefully retiring node A, then activating node B"
 limactl shell "$source_instance" -- sudo systemctl stop "$unit"
+wait_for_node_state "$source_node_id" offline
 limactl stop "$source_instance" >/dev/null
 limactl shell "$second_instance" -- sudo systemctl start "$unit"
 wait_for_node_state "$second_node_id" ready

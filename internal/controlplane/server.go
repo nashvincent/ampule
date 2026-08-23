@@ -1,10 +1,12 @@
 package controlplane
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 
 	"github.com/ampule-project/ampule/internal/modelaccess"
+	"github.com/ampule-project/ampule/internal/nodeauth"
 	"github.com/ampule-project/ampule/internal/store/postgres"
 	"github.com/ampule-project/ampule/internal/telemetry"
 )
@@ -12,23 +14,33 @@ import (
 const maxBodyBytes = 1 << 20
 
 type Server struct {
-	store       *postgres.Store
-	logger      *slog.Logger
-	modelRoutes *modelaccess.Catalog
-	metrics     *telemetry.ControlMetrics
+	store              *postgres.Store
+	logger             *slog.Logger
+	modelRoutes        *modelaccess.Catalog
+	metrics            *telemetry.ControlMetrics
+	nodeAuth           *nodeauth.Service
+	nodePoolAuthorizer func(context.Context, string, string, string) error
 }
 
 func New(store *postgres.Store, logger *slog.Logger, modelRoutes *modelaccess.Catalog) *Server {
 	return &Server{store: store, logger: logger, modelRoutes: modelRoutes, metrics: telemetry.NewControl(store)}
 }
 
+func NewAuthenticated(store *postgres.Store, logger *slog.Logger, modelRoutes *modelaccess.Catalog, auth *nodeauth.Service) *Server {
+	server := New(store, logger, modelRoutes)
+	server.nodeAuth = auth
+	server.nodePoolAuthorizer = store.AuthorizeNodePoolIfRegistered
+	return server
+}
+
 func (s *Server) Handler() http.Handler {
+	return s.PublicHandler()
+}
+
+func (s *Server) PublicHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /readyz", s.ready)
-	if s.metrics != nil {
-		mux.Handle("GET /metrics", s.metrics.Handler())
-	}
 	mux.HandleFunc("GET /v1/harnesses", s.listHarnesses)
 	mux.HandleFunc("POST /v1/sessions", s.createSession)
 	mux.HandleFunc("GET /v1/sessions/{session_id}", s.getSession)
@@ -40,14 +52,32 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/sessions/{session_id}/stream", s.streamSession)
 	mux.HandleFunc("POST /v1/sessions/{session_id}/pause", s.pauseSession)
 	mux.HandleFunc("POST /v1/sessions/{session_id}/resume", s.resumeSession)
-	mux.HandleFunc("POST /internal/v1/nodes/register", requireNodeProtocol(s.registerNode))
-	mux.HandleFunc("POST /internal/v1/nodes/{node_id}/heartbeat", requireNodeProtocol(s.heartbeatNode))
-	mux.HandleFunc("POST /internal/v1/nodes/{node_id}/drain", requireNodeProtocol(s.drainNode))
-	mux.HandleFunc("POST /internal/v1/nodes/{node_id}/offline", requireNodeProtocol(s.offlineNode))
-	mux.HandleFunc("GET /internal/v1/nodes/{node_id}/commands", requireNodeProtocol(s.claimCommand))
-	mux.HandleFunc("POST /internal/v1/nodes/{node_id}/commands/{command_id}/ack", requireNodeProtocol(s.ackCommand))
-	mux.HandleFunc("POST /internal/v1/nodes/{node_id}/attempts/{attempt_id}/events", requireNodeProtocol(s.appendEvent))
-	mux.HandleFunc("PUT /internal/v1/nodes/{node_id}/attempts/{attempt_id}/checkpoints/{checkpoint_id}", requireNodeProtocol(s.checkpointResult))
+	return requestLogger(s.logger, mux)
+}
+
+func (s *Server) NodeHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.health)
+	mux.HandleFunc("GET /readyz", s.ready)
+	mux.HandleFunc("POST /internal/v1/nodes/enroll", requireNodeProtocol(s.enrollNode))
+	mux.HandleFunc("POST /internal/v1/nodes/register", requireNodeProtocol(s.requireNodeCredential(s.registerNode)))
+	mux.HandleFunc("POST /internal/v1/nodes/{node_id}/heartbeat", requireNodeProtocol(s.requireNodeCredential(s.heartbeatNode)))
+	mux.HandleFunc("POST /internal/v1/nodes/{node_id}/drain", requireNodeProtocol(s.requireNodeCredential(s.drainNode)))
+	mux.HandleFunc("POST /internal/v1/nodes/{node_id}/offline", requireNodeProtocol(s.requireNodeCredential(s.offlineNode)))
+	mux.HandleFunc("GET /internal/v1/nodes/{node_id}/commands", requireNodeProtocol(s.requireNodeCredential(s.claimCommand)))
+	mux.HandleFunc("POST /internal/v1/nodes/{node_id}/commands/{command_id}/ack", requireNodeProtocol(s.requireNodeCredential(s.ackCommand)))
+	mux.HandleFunc("POST /internal/v1/nodes/{node_id}/attempts/{attempt_id}/events", requireNodeProtocol(s.requireNodeCredential(s.appendEvent)))
+	mux.HandleFunc("PUT /internal/v1/nodes/{node_id}/attempts/{attempt_id}/checkpoints/{checkpoint_id}", requireNodeProtocol(s.requireNodeCredential(s.checkpointResult)))
+	return requestLogger(s.logger, mux)
+}
+
+func (s *Server) OpsHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.health)
+	mux.HandleFunc("GET /readyz", s.ready)
+	if s.metrics != nil {
+		mux.Handle("GET /metrics", s.metrics.Handler())
+	}
 	mux.HandleFunc("GET /internal/v1/capacity/demand", s.capacityDemand)
 	return requestLogger(s.logger, mux)
 }

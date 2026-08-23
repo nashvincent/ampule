@@ -1,0 +1,37 @@
+{{- if not .Values.nodeApi.credentials.existingSecret }}
+{{- $secretName := "ampule-node-auth" }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $secretName }}
+{{- $signingKeys := .Values.nodeApi.credentials.signingKeysJSON }}
+{{- $bootstrap := .Values.localDevelopment.nodeApi.bootstrapCredential }}
+{{- if and (eq $signingKeys "") $existing }}
+  {{- $encoded := index $existing.data "signing-keys.json" | default "" }}
+  {{- if ne $encoded "" }}
+    {{- $signingKeys = $encoded | b64dec }}
+  {{- end }}
+{{- end }}
+{{- if and .Values.localDevelopment.enabled (eq $bootstrap "") $existing }}
+  {{- $encoded := index $existing.data "bootstrap-secret" | default "" }}
+  {{- if ne $encoded "" }}
+    {{- $bootstrap = $encoded | b64dec }}
+  {{- end }}
+{{- end }}
+{{- if eq $signingKeys "" }}
+  {{- $signingKey := randBytes 32 }}
+  {{- $signingKeys = dict "active_key_id" "local-v1" "keys" (dict "local-v1" $signingKey) | toJson }}
+{{- end }}
+{{- if and .Values.localDevelopment.enabled (eq $bootstrap "") }}
+  {{- $bootstrap = randAlphaNum 48 }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secretName }}
+  labels:
+    {{- include "ampule.labels" . | nindent 4 }}
+type: Opaque
+data:
+  signing-keys.json: {{ $signingKeys | b64enc | quote }}
+  {{- if .Values.localDevelopment.enabled }}
+  bootstrap-secret: {{ $bootstrap | b64enc | quote }}
+  {{- end }}
+{{- end }}

@@ -95,6 +95,8 @@ func TestHeartbeatFailureTriggersRegistration(t *testing.T) {
 		case "/internal/v1/nodes/node-a/heartbeat":
 			heartbeatRequests++
 			http.Error(w, "offline", http.StatusConflict)
+		case "/internal/v1/nodes/enroll":
+			writeTestEnrollment(w)
 		case "/internal/v1/nodes/register":
 			registrationRequests++
 			w.Header().Set("Content-Type", "application/json")

@@ -27,6 +27,10 @@ type Config struct {
 	Architecture              string
 	ExecutionProfile          domain.ExecutionProfile
 	ControlPlaneURL           string
+	ControlPlaneAllowInsecure bool
+	ControlPlaneCAPath        string
+	EnrollmentMode            string
+	BootstrapCredentialPath   string
 	LabRoot                   string
 	DataDir                   string
 	FirecrackerPath           string
@@ -86,6 +90,10 @@ func LoadConfig() (Config, error) {
 		return Config{}, err
 	}
 	dataDir := envOr("AMPULE_DATA_DIR", filepath.Join(home, ".local", "share", "ampule"))
+	controlPlaneAllowInsecure, err := envBool("AMPULE_NODE_API_ALLOW_INSECURE", false)
+	if err != nil {
+		return Config{}, err
+	}
 	guestImagePath := envOr("AMPULE_GUEST_IMAGE_PATH", filepath.Join(labRoot, "images", "execution-plane-ubuntu-v0.7.2.ext4"))
 	incarnationID := os.Getenv("AMPULE_NODE_INCARNATION_ID")
 	if incarnationID == "" {
@@ -95,29 +103,33 @@ func LoadConfig() (Config, error) {
 		}
 	}
 	config := Config{
-		NodeID:                 envOr("AMPULE_NODE_ID", "local-lima"),
-		NodeIncarnationID:      incarnationID,
-		Pool:                   envOr("AMPULE_POOL", "local"),
-		Architecture:           envOr("AMPULE_ARCHITECTURE", runtime.GOARCH),
-		ControlPlaneURL:        envOr("AMPULE_CONTROL_PLANE_URL", "http://host.lima.internal:18080"),
-		LabRoot:                labRoot,
-		DataDir:                dataDir,
-		FirecrackerPath:        envOr("AMPULE_FIRECRACKER_PATH", filepath.Join(labRoot, "bin", "firecracker")),
-		KernelPath:             envOr("AMPULE_KERNEL_PATH", filepath.Join(labRoot, "artifacts", "vmlinux-6.1.155")),
-		GuestImagePath:         guestImagePath,
-		GuestImageManifestPath: envOr("AMPULE_GUEST_IMAGE_MANIFEST_PATH", guestImagePath+".manifest.json"),
-		NetworkTap:             envOr("AMPULE_NETWORK_TAP", "ampule-tap0"),
-		GuestSourceIP:          envOr("AMPULE_GUEST_SOURCE_IP", "172.16.0.2"),
-		PiModelsPath:           os.Getenv("AMPULE_PI_MODELS_PATH"),
-		ModelRelaySocket:       envOr("AMPULE_MODEL_RELAY_CONTROL_SOCKET", "/run/ampule/model-relay.sock"),
-		MetricsAddress:         envOr("AMPULE_NODE_METRICS_ADDRESS", "127.0.0.1:9091"),
-		CheckpointEndpoint:     os.Getenv("AMPULE_CHECKPOINT_ENDPOINT"),
-		CheckpointBucket:       os.Getenv("AMPULE_CHECKPOINT_BUCKET"),
-		CheckpointRegion:       envOr("AMPULE_CHECKPOINT_REGION", "us-east-1"),
-		CheckpointPathStyle:    checkpointPathStyle,
-		CheckpointCreateBucket: checkpointCreateBucket,
-		CheckpointLocalDir:     envOr("AMPULE_CHECKPOINT_LOCAL_DIR", filepath.Join(dataDir, "checkpoints", "objects")),
-		CheckpointCacheDir:     filepath.Join(dataDir, "checkpoints", "cache"),
+		NodeID:                    envOr("AMPULE_NODE_ID", "local-lima"),
+		NodeIncarnationID:         incarnationID,
+		Pool:                      envOr("AMPULE_POOL", "local"),
+		Architecture:              envOr("AMPULE_ARCHITECTURE", runtime.GOARCH),
+		ControlPlaneURL:           envOr("AMPULE_CONTROL_PLANE_URL", "https://host.lima.internal:18081"),
+		ControlPlaneAllowInsecure: controlPlaneAllowInsecure,
+		ControlPlaneCAPath:        os.Getenv("AMPULE_NODE_API_CA_PATH"),
+		EnrollmentMode:            envOr("AMPULE_NODE_ENROLLMENT_MODE", "local-psk"),
+		BootstrapCredentialPath:   os.Getenv("AMPULE_NODE_BOOTSTRAP_CREDENTIAL_PATH"),
+		LabRoot:                   labRoot,
+		DataDir:                   dataDir,
+		FirecrackerPath:           envOr("AMPULE_FIRECRACKER_PATH", filepath.Join(labRoot, "bin", "firecracker")),
+		KernelPath:                envOr("AMPULE_KERNEL_PATH", filepath.Join(labRoot, "artifacts", "vmlinux-6.1.155")),
+		GuestImagePath:            guestImagePath,
+		GuestImageManifestPath:    envOr("AMPULE_GUEST_IMAGE_MANIFEST_PATH", guestImagePath+".manifest.json"),
+		NetworkTap:                envOr("AMPULE_NETWORK_TAP", "ampule-tap0"),
+		GuestSourceIP:             envOr("AMPULE_GUEST_SOURCE_IP", "172.16.0.2"),
+		PiModelsPath:              os.Getenv("AMPULE_PI_MODELS_PATH"),
+		ModelRelaySocket:          envOr("AMPULE_MODEL_RELAY_CONTROL_SOCKET", "/run/ampule/model-relay.sock"),
+		MetricsAddress:            envOr("AMPULE_NODE_METRICS_ADDRESS", "127.0.0.1:9091"),
+		CheckpointEndpoint:        os.Getenv("AMPULE_CHECKPOINT_ENDPOINT"),
+		CheckpointBucket:          os.Getenv("AMPULE_CHECKPOINT_BUCKET"),
+		CheckpointRegion:          envOr("AMPULE_CHECKPOINT_REGION", "us-east-1"),
+		CheckpointPathStyle:       checkpointPathStyle,
+		CheckpointCreateBucket:    checkpointCreateBucket,
+		CheckpointLocalDir:        envOr("AMPULE_CHECKPOINT_LOCAL_DIR", filepath.Join(dataDir, "checkpoints", "objects")),
+		CheckpointCacheDir:        filepath.Join(dataDir, "checkpoints", "cache"),
 		CheckpointCacheGC: checkpointartifact.GCPolicy{
 			HighWatermarkPercent: checkpointGCHigh,
 			LowWatermarkPercent:  checkpointGCLow,
@@ -171,8 +183,24 @@ func (c Config) Validate() error {
 		return fmt.Errorf("network TAP and valid guest source IP are required")
 	}
 	parsed, err := url.Parse(c.ControlPlaneURL)
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.User != nil || (parsed.Path != "" && parsed.Path != "/") || parsed.RawPath != "" ||
+		parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Opaque != "" {
 		return fmt.Errorf("invalid control-plane URL %q", c.ControlPlaneURL)
+	}
+	if parsed.Scheme == "http" && !c.ControlPlaneAllowInsecure {
+		return fmt.Errorf("HTTP node control requires explicit AMPULE_NODE_API_ALLOW_INSECURE=true")
+	}
+	if c.ControlPlaneCAPath != "" && !filepath.IsAbs(c.ControlPlaneCAPath) {
+		return fmt.Errorf("node API CA path must be absolute: %s", c.ControlPlaneCAPath)
+	}
+	switch c.EnrollmentMode {
+	case "local-psk":
+		if !filepath.IsAbs(c.BootstrapCredentialPath) {
+			return fmt.Errorf("local node bootstrap credential path must be absolute: %s", c.BootstrapCredentialPath)
+		}
+	default:
+		return fmt.Errorf("unsupported node enrollment mode %q", c.EnrollmentMode)
 	}
 	if !filepath.IsAbs(c.ModelRelaySocket) {
 		return fmt.Errorf("model relay control socket must be absolute: %s", c.ModelRelaySocket)

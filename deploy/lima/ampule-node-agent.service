@@ -10,7 +10,10 @@ User=nashvincent
 SupplementaryGroups=kvm ampule-relay
 Environment=AMPULE_NODE_ID=local-lima
 Environment=AMPULE_POOL=local
-Environment=AMPULE_CONTROL_PLANE_URL=http://host.lima.internal:18080
+Environment=AMPULE_CONTROL_PLANE_URL=http://host.lima.internal:18081
+Environment=AMPULE_NODE_API_ALLOW_INSECURE=true
+Environment=AMPULE_NODE_ENROLLMENT_MODE=local-psk
+Environment=AMPULE_NODE_BOOTSTRAP_CREDENTIAL_PATH=%d/node-bootstrap
 Environment=AMPULE_LAB_ROOT=/home/nashvincent.guest/microvm-lab
 Environment=AMPULE_DATA_DIR=/var/lib/ampule
 Environment=AMPULE_GUEST_IMAGE_MANIFEST_PATH=/home/nashvincent.guest/microvm-lab/images/execution-plane-ubuntu-v0.7.2.ext4.manifest.json
@@ -31,6 +34,7 @@ Environment=AMPULE_CHECKPOINT_CACHE_GC_MIN_AGE=10m
 Environment=AMPULE_CHECKPOINT_CACHE_GC_INTERVAL=5m
 LoadCredential=checkpoint-access-key:/etc/ampule/credentials/checkpoint-access-key
 LoadCredential=checkpoint-secret-key:/etc/ampule/credentials/checkpoint-secret-key
+LoadCredential=node-bootstrap:/etc/ampule/credentials/node-bootstrap
 ExecStart=/usr/local/bin/ampule-node-agent
 Restart=on-failure
 RestartSec=2

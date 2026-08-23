@@ -6,18 +6,22 @@ second_instance=${SECOND_LIMA_INSTANCE:-firecracker-lab-b}
 source_node_id=${AMPULE_SOURCE_NODE_ID:-local-lima}
 second_node_id=${AMPULE_SECOND_NODE_ID:-local-lima-b}
 second_data_dir=${AMPULE_SECOND_DATA_DIR:-/var/lib/ampule-b}
+kube_context=${KUBE_CONTEXT:-rancher-desktop}
+namespace=${NAMESPACE:-ampule-system}
+kubectl_bin=${KUBECTL:-kubectl}
 unit=ampule-node-agent.service
 repo_root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 node_binary=$repo_root/bin/node-agent-linux-arm64
 source_needs_restore=false
 temporary_dropin=
 
-for command in limactl jq; do
+for command in limactl jq openssl "$kubectl_bin"; do
 	command -v "$command" >/dev/null 2>&1 || {
 		echo "missing required command: $command" >&2
 		exit 1
 	}
 done
+"$repo_root/scripts/require-local-context.sh" "$kube_context" "$kubectl_bin"
 [ -x "$node_binary" ] || {
 	echo "missing node binary: run make node-build first" >&2
 	exit 1
@@ -111,6 +115,10 @@ limactl shell "$second_instance" -- sudo install -m 0755 /tmp/ampule-node-agent 
 limactl shell "$second_instance" -- sudo install -m 0644 /tmp/ampule-node-agent.service /etc/systemd/system/ampule-node-agent.service
 limactl shell "$second_instance" -- sudo install -d -m 0755 /home/nashvincent.guest/microvm-lab/images
 limactl shell "$second_instance" -- sudo install -m 0644 /tmp/ampule-guest-image-manifest.json /home/nashvincent.guest/microvm-lab/images/execution-plane-ubuntu-v0.7.2.ext4.manifest.json
+	"$kubectl_bin" --context "$kube_context" -n "$namespace" get secret ampule-node-auth -o jsonpath='{.data.bootstrap-secret}' |
+	openssl base64 -d -A |
+	limactl shell "$second_instance" -- sudo sh -c 'install -d -m 0700 /etc/ampule/credentials; umask 077; cat > /etc/ampule/credentials/node-bootstrap; chown root:root /etc/ampule/credentials/node-bootstrap; chmod 0600 /etc/ampule/credentials/node-bootstrap'
+limactl shell "$second_instance" -- sudo test -s /etc/ampule/credentials/node-bootstrap
 temporary_dropin=$(mktemp)
 printf '%s\n' \
 	'[Service]' \

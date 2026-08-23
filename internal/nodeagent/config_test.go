@@ -15,6 +15,10 @@ import (
 
 func validTestConfig(t *testing.T) Config {
 	t.Helper()
+	bootstrapPath := filepath.Join(t.TempDir(), "node-bootstrap")
+	if err := os.WriteFile(bootstrapPath, []byte("ampule-local-node-bootstrap-test-only"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	profile, err := executionprofile.Seal(domain.ExecutionProfile{
 		ID: "guest-v0.7.2-arm64", Architecture: "arm64",
 		GuestKernelDigest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -30,7 +34,8 @@ func validTestConfig(t *testing.T) Config {
 	}
 	return Config{
 		NodeID: "node", NodeIncarnationID: "ninc_test", Pool: "local", Architecture: "arm64",
-		ExecutionProfile: profile, ControlPlaneURL: "http://localhost:8080",
+		ExecutionProfile: profile, ControlPlaneURL: "http://localhost:8080", ControlPlaneAllowInsecure: true,
+		EnrollmentMode: "local-psk", BootstrapCredentialPath: bootstrapPath,
 		LabRoot: "/lab", DataDir: "/data", FirecrackerPath: "/firecracker",
 		KernelPath: "/kernel", GuestImagePath: "/guest.ext4",
 		GuestImageManifestPath: "/guest.ext4.manifest.json", NetworkTap: "ampule-tap0",
@@ -42,6 +47,35 @@ func validTestConfig(t *testing.T) Config {
 			MaxBytes: 1 << 30, MinAge: time.Minute,
 		},
 		CheckpointCacheGCInterval: time.Minute,
+	}
+}
+
+func TestConfigRequiresExplicitInsecureNodeTransport(t *testing.T) {
+	config := validTestConfig(t)
+	config.ControlPlaneAllowInsecure = false
+	if err := config.Validate(); err == nil {
+		t.Fatal("HTTP node control was accepted without explicit insecure mode")
+	}
+}
+
+func TestConfigRejectsNodeControlURLThatIsNotACleanOrigin(t *testing.T) {
+	for _, value := range []string{
+		"https://user:password@example.com", "https://example.com/internal", "https://example.com?token=x", "https://example.com#fragment",
+	} {
+		config := validTestConfig(t)
+		config.ControlPlaneURL = value
+		config.ControlPlaneAllowInsecure = false
+		if err := config.Validate(); err == nil {
+			t.Fatalf("node control URL %q was accepted", value)
+		}
+	}
+}
+
+func TestConfigRequiresEnrollmentCredentialOnlyForLocalMode(t *testing.T) {
+	config := validTestConfig(t)
+	config.BootstrapCredentialPath = ""
+	if err := config.Validate(); err == nil {
+		t.Fatal("local enrollment without a credential path was accepted")
 	}
 }
 
@@ -131,6 +165,14 @@ func TestLoadConfigBuildsProfileFromManifestAndActualImage(t *testing.T) {
 	t.Setenv("AMPULE_GUEST_IMAGE_MANIFEST_PATH", manifestPath)
 	t.Setenv("AMPULE_ARCHITECTURE", "arm64")
 	t.Setenv("AMPULE_NODE_INCARNATION_ID", "ninc_test_override")
+	bootstrapPath := filepath.Join(tempDir, "node-bootstrap")
+	if err := os.WriteFile(bootstrapPath, []byte("ampule-local-node-bootstrap-test-only"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AMPULE_NODE_ENROLLMENT_MODE", "local-psk")
+	t.Setenv("AMPULE_NODE_BOOTSTRAP_CREDENTIAL_PATH", bootstrapPath)
+	t.Setenv("AMPULE_NODE_API_ALLOW_INSECURE", "true")
+	t.Setenv("AMPULE_CONTROL_PLANE_URL", "http://127.0.0.1:18081")
 	t.Setenv("AMPULE_PI_MODELS_PATH", "")
 	t.Setenv("AMPULE_CHECKPOINT_ENDPOINT", "")
 	t.Setenv("AMPULE_CHECKPOINT_BUCKET", "")

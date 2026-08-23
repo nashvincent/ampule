@@ -1,3 +1,6 @@
+{{- if not .Values.localDevelopment.enabled }}
+{{- fail "Ampule's AWS node enrollment and TLS profile is not implemented; this chart currently supports only the explicit local-development profile" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -19,6 +22,9 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -28,6 +34,10 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+            - name: node-http
+              containerPort: 8081
+            - name: ops-http
+              containerPort: 8082
           env:
             - name: DATABASE_URL
               valueFrom:
@@ -36,9 +46,24 @@ spec:
                   key: database-url
             - name: AMPULE_MODEL_ROUTES_PATH
               value: /etc/ampule/model-routes/routes.json
+            - name: NODE_HTTP_ADDR
+              value: ":8081"
+            - name: OPS_HTTP_ADDR
+              value: ":8082"
+            - name: AMPULE_NODE_API_ALLOW_INSECURE
+              value: {{ and .Values.localDevelopment.enabled .Values.localDevelopment.nodeApi.allowInsecure | quote }}
+            - name: AMPULE_NODE_SIGNING_KEYS_PATH
+              value: /etc/ampule/node-auth/signing-keys.json
+            {{- if .Values.localDevelopment.enabled }}
+            - name: AMPULE_NODE_BOOTSTRAP_SECRET_PATH
+              value: /etc/ampule/node-auth/bootstrap-secret
+            {{- end }}
           volumeMounts:
             - name: model-routes
               mountPath: /etc/ampule/model-routes
+              readOnly: true
+            - name: node-auth
+              mountPath: /etc/ampule/node-auth
               readOnly: true
           readinessProbe:
             httpGet: { path: /readyz, port: http }
@@ -57,6 +82,17 @@ spec:
         - name: model-routes
           configMap:
             name: ampule-model-routes
+        - name: node-auth
+          secret:
+            secretName: {{ include "ampule.nodeAuthSecretName" . }}
+            defaultMode: 0440
+            items:
+              - key: signing-keys.json
+                path: signing-keys.json
+              {{- if .Values.localDevelopment.enabled }}
+              - key: bootstrap-secret
+                path: bootstrap-secret
+              {{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -73,3 +109,35 @@ spec:
     - name: http
       port: 18080
       targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: node-api
+  labels:
+    app.kubernetes.io/name: node-api
+    {{- include "ampule.labels" . | nindent 4 }}
+spec:
+  type: {{ ternary .Values.localDevelopment.nodeApi.serviceType .Values.nodeApi.service.type .Values.localDevelopment.enabled }}
+  selector:
+    app.kubernetes.io/name: session-api
+  ports:
+    - name: node-http
+      port: {{ .Values.nodeApi.service.port }}
+      targetPort: node-http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: session-api-ops
+  labels:
+    app.kubernetes.io/name: session-api-ops
+    {{- include "ampule.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: session-api
+  ports:
+    - name: ops-http
+      port: 8082
+      targetPort: ops-http

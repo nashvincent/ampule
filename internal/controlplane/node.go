@@ -25,6 +25,11 @@ func nodeIncarnation(r *http.Request) (string, error) {
 }
 
 func (s *Server) registerNode(w http.ResponseWriter, r *http.Request) {
+	identity, err := authenticatedNodeIdentity(r.Context())
+	if err != nil {
+		rejectNodeCredential(w)
+		return
+	}
 	incarnation, err := nodeIncarnation(r)
 	if err != nil {
 		writeProblem(w, http.StatusBadRequest, "Invalid node incarnation", err.Error())
@@ -40,6 +45,10 @@ func (s *Server) registerNode(w http.ResponseWriter, r *http.Request) {
 	}
 	if registration.IncarnationID != incarnation {
 		writeProblem(w, http.StatusConflict, "Node incarnation mismatch", "registration and header incarnation must match")
+		return
+	}
+	if registration.ID != identity.NodeID || registration.Pool != identity.Pool || registration.IncarnationID != identity.IncarnationID {
+		rejectNodeCredential(w)
 		return
 	}
 	if err := s.store.RegisterNode(r.Context(), registration); err != nil {

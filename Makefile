@@ -8,7 +8,7 @@ IMAGE_TAG ?= dev
 LIMA_INSTANCE ?= firecracker-lab
 SECOND_LIMA_INSTANCE ?= firecracker-lab-b
 
-.PHONY: fmt fmt-check test vet guest-test mock-test shell-check context-check helm-check check build images require-local-context deploy smoke undeploy gateway-up gateway-down guest-build pi-lab-setup pi-lab-status claude-lab-setup claude-lab-status model-relay-build model-relay-lab-setup model-relay-lab-status node-build node-deploy node-status two-node-lab-setup mvp-up raw-smoke pi-smoke claude-code-smoke model-relay-smoke checkpoint-smoke two-node-smoke capacity-smoke mvp-smoke
+.PHONY: fmt fmt-check test vet guest-test mock-test shell-check context-check helm-check check build images require-local-context deploy smoke undeploy gateway-up gateway-down guest-build pi-lab-setup pi-lab-status claude-lab-setup claude-lab-status model-relay-build model-relay-lab-setup model-relay-lab-status node-build node-deploy node-status two-node-lab-setup mvp-up raw-smoke pi-smoke claude-code-smoke model-relay-smoke checkpoint-smoke two-node-smoke capacity-smoke node-security-smoke mvp-smoke
 
 fmt:
 	gofmt -w $$(find cmd internal pkg -name '*.go' -type f)
@@ -34,7 +34,7 @@ shell-check:
 	sh -n scripts/setup-lima-pi.sh scripts/setup-lima-claude.sh scripts/setup-lima-model-relay.sh
 	sh -n scripts/setup-second-lima-node.sh
 	sh -n scripts/verify-local-mvp.sh scripts/verify-pi-harness.sh scripts/verify-claude-code-harness.sh scripts/verify-model-relay.sh scripts/verify-portable-checkpoints.sh scripts/verify-two-node-restore.sh
-	sh -n scripts/verify-capacity-observability.sh
+	sh -n scripts/verify-capacity-observability.sh scripts/verify-node-security.sh
 	sh -n deploy/lima/setup-host-only-network.sh deploy/lima/install-mock-llm.sh
 	bash -n scripts/build-guest-image.sh
 
@@ -43,7 +43,27 @@ context-check:
 
 helm-check:
 	"$(HELM)" --kube-context "$(KUBE_CONTEXT)" lint deploy/helm/ampule
-	"$(HELM)" --kube-context "$(KUBE_CONTEXT)" template ampule deploy/helm/ampule >/dev/null
+	@local_render=$$(mktemp); unsupported_render=$$(mktemp); \
+		trap 'rm -f "$$local_render" "$$unsupported_render"' EXIT HUP INT TERM; \
+		"$(HELM)" --kube-context "$(KUBE_CONTEXT)" template ampule deploy/helm/ampule >"$$local_render"; \
+		if "$(HELM)" --kube-context "$(KUBE_CONTEXT)" template ampule deploy/helm/ampule \
+			--set localDevelopment.enabled=false \
+			--set nodeApi.credentials.existingSecret=organization-node-auth >"$$unsupported_render" 2>&1; then \
+			echo 'unsupported non-local Helm profile rendered successfully' >&2; exit 1; \
+		fi; \
+		grep -q "AWS node enrollment and TLS profile is not implemented" "$$unsupported_render"; \
+		grep -q '^  name: node-api$$' "$$local_render"; \
+		grep -q '^  name: session-api-ops$$' "$$local_render"; \
+		grep -A10 '^  name: node-api$$' "$$local_render" | grep -q '^  type: LoadBalancer$$'; \
+		grep -A10 '^  name: session-api-ops$$' "$$local_render" | grep -q '^  type: ClusterIP$$'; \
+		grep -q '^      port: 18081$$' "$$local_render"; \
+		grep -q '^      port: 8082$$' "$$local_render"; \
+		grep -q '^            - name: NODE_HTTP_ADDR$$' "$$local_render"; \
+		grep -q '^            - name: OPS_HTTP_ADDR$$' "$$local_render"; \
+		grep -q '^            - name: AMPULE_NODE_API_ALLOW_INSECURE$$' "$$local_render"; \
+		grep -q '^            - name: AMPULE_NODE_SIGNING_KEYS_PATH$$' "$$local_render"; \
+		grep -q '^            - name: AMPULE_NODE_BOOTSTRAP_SECRET_PATH$$' "$$local_render"; \
+		grep -A1 'name: AMPULE_NODE_API_ALLOW_INSECURE' "$$local_render" | grep -q 'value: "true"'
 
 check: fmt-check test vet guest-test mock-test shell-check context-check
 
@@ -125,6 +145,8 @@ node-deploy: node-build model-relay-build
 	$(MAKE) gateway-up
 	$(MAKE) model-relay-lab-setup
 	limactl start "$(LIMA_INSTANCE)"
+	$(KUBECTL) --context "$(KUBE_CONTEXT)" -n "$(NAMESPACE)" get secret ampule-node-auth -o jsonpath='{.data.bootstrap-secret}' | openssl base64 -d -A | limactl shell "$(LIMA_INSTANCE)" -- sudo sh -c 'install -d -m 0700 /etc/ampule/credentials; umask 077; cat > /etc/ampule/credentials/node-bootstrap; chown root:root /etc/ampule/credentials/node-bootstrap; chmod 0600 /etc/ampule/credentials/node-bootstrap'
+	limactl shell "$(LIMA_INSTANCE)" -- sudo test -s /etc/ampule/credentials/node-bootstrap
 	limactl copy bin/node-agent-linux-arm64 "$(LIMA_INSTANCE):/tmp/ampule-node-agent"
 	limactl copy deploy/lima/ampule-node-agent.service "$(LIMA_INSTANCE):/tmp/ampule-node-agent.service"
 	limactl copy guest/v0.7.2/image-manifest.json "$(LIMA_INSTANCE):/tmp/ampule-guest-image-manifest.json"
@@ -168,6 +190,9 @@ two-node-smoke: require-local-context
 
 capacity-smoke: raw-smoke
 	./scripts/verify-capacity-observability.sh "$(KUBE_CONTEXT)" "$(NAMESPACE)" "$(KUBECTL)"
+
+node-security-smoke: require-local-context
+	./scripts/verify-node-security.sh "$(KUBE_CONTEXT)" "$(NAMESPACE)" "$(KUBECTL)"
 
 mvp-smoke: require-local-context
 	./scripts/verify-model-relay.sh

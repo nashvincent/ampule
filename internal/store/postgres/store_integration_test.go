@@ -111,6 +111,25 @@ func integrationRegistration(t *testing.T, id string) NodeRegistration {
 
 const integrationDatabaseEnv = "AMPULE_TEST_DATABASE_URL"
 
+func TestNodePoolAuthorizationPostgres(t *testing.T) {
+	store := openIntegrationStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	registration := integrationRegistration(t, "node_pool_auth")
+	if err := store.RegisterNode(ctx, registration); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AuthorizeNodePoolIfRegistered(ctx, registration.ID, registration.IncarnationID, registration.Pool); err != nil {
+		t.Fatalf("matching pool was rejected: %v", err)
+	}
+	if err := store.AuthorizeNodePoolIfRegistered(ctx, registration.ID, registration.IncarnationID, "other"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("wrong pool error = %v", err)
+	}
+	if err := store.AuthorizeNodePoolIfRegistered(ctx, registration.ID, "ninc_stale", "other"); err != nil {
+		t.Fatalf("stale incarnation should retain lifecycle fencing semantics: %v", err)
+	}
+}
+
 func TestPortableCheckpointMigrationRetiresAmbiguousLegacyRowsPostgres(t *testing.T) {
 	store := openIsolatedIntegrationStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

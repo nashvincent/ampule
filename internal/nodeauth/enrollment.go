@@ -1,0 +1,74 @@
+package nodeauth
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"errors"
+	"strings"
+	"time"
+
+	nodev1 "github.com/ampule-project/ampule/pkg/protocol/node/v1"
+)
+
+var ErrEnrollmentRejected = errors.New("node enrollment rejected")
+
+type Service struct {
+	tokens      *Tokens
+	localSecret []byte
+}
+
+func (s *Service) Enroll(ctx context.Context, request nodev1.EnrollRequest, bootstrapCredential string) (nodev1.EnrollResponse, error) {
+	if s == nil || s.tokens == nil || request.Validate() != nil {
+		return nodev1.EnrollResponse{}, ErrEnrollmentRejected
+	}
+	identity := Identity{NodeID: request.NodeID, Pool: request.Pool, IncarnationID: request.IncarnationID}
+	switch request.Attestation.Type {
+	case nodev1.AttestationLocalPSK:
+		if len(s.localSecret) == 0 || !sameSecret([]byte(bootstrapCredential), s.localSecret) {
+			return nodev1.EnrollResponse{}, ErrEnrollmentRejected
+		}
+	default:
+		return nodev1.EnrollResponse{}, ErrEnrollmentRejected
+	}
+	token, expires, err := s.tokens.Issue(identity)
+	if err != nil {
+		return nodev1.EnrollResponse{}, err
+	}
+	return nodev1.EnrollResponse{
+		AccessToken: token, TokenType: "Bearer", ExpiresAt: expires,
+		ExpiresInSeconds: int64(s.tokens.ttl / time.Second), ProtocolVersion: nodev1.Version,
+	}, nil
+}
+
+func (s *Service) Authenticate(authorization string) (Identity, error) {
+	if s == nil || s.tokens == nil {
+		return Identity{}, ErrInvalidCredential
+	}
+	parts := strings.Split(authorization, " ")
+	if len(parts) != 2 || parts[0] != "Bearer" || parts[1] == "" {
+		return Identity{}, ErrInvalidCredential
+	}
+	return s.tokens.Verify(parts[1])
+}
+
+func ParseBootstrapAuthorization(value string) (string, error) {
+	parts := strings.Split(value, " ")
+	if len(parts) != 2 || parts[0] != "Ampule-Bootstrap" || parts[1] == "" {
+		return "", ErrEnrollmentRejected
+	}
+	return parts[1], nil
+}
+
+func sameSecret(provided, expected []byte) bool {
+	providedHash := sha256.Sum256(provided)
+	expectedHash := sha256.Sum256(expected)
+	return subtle.ConstantTimeCompare(providedHash[:], expectedHash[:]) == 1
+}
+
+func (s *Service) CredentialTTL() time.Duration {
+	if s == nil || s.tokens == nil {
+		return 0
+	}
+	return s.tokens.ttl
+}

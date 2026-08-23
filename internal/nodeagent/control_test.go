@@ -3,10 +3,17 @@ package nodeagent
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	nodev1 "github.com/ampule-project/ampule/pkg/protocol/node/v1"
 )
@@ -28,6 +35,13 @@ func TestControlClientRegistersProfileAndSendsIncarnationHeader(t *testing.T) {
 		if got := request.Header.Get(nodeIncarnationHeader); got != config.NodeIncarnationID {
 			t.Errorf("incarnation header = %q", got)
 		}
+		if request.URL.Path == "/internal/v1/nodes/enroll" {
+			writeTestEnrollment(response)
+			return
+		}
+		if got := request.Header.Get("Authorization"); got != "Bearer test-node-access-token" {
+			t.Errorf("registration authorization = %q", got)
+		}
 		if err := json.NewDecoder(request.Body).Decode(&registration); err != nil {
 			t.Error(err)
 		}
@@ -45,6 +59,12 @@ func TestControlClientRegistersProfileAndSendsIncarnationHeader(t *testing.T) {
 	if registration.ExecutionProfile.Revision != config.ExecutionProfile.Revision {
 		t.Fatalf("registration profile revision = %q", registration.ExecutionProfile.Revision)
 	}
+}
+
+func writeTestEnrollment(response http.ResponseWriter) {
+	response.Header().Set(nodev1.VersionHeader, nodev1.Version)
+	response.Header().Set("Content-Type", "application/json")
+	_, _ = response.Write([]byte(`{"access_token":"test-node-access-token","token_type":"Bearer","expires_at":"2099-01-01T00:00:00Z","expires_in_seconds":300,"protocol_version":"1"}`))
 }
 
 func TestControlClientSendsIncarnationOnBodylessRequest(t *testing.T) {
@@ -99,5 +119,101 @@ func TestControlClientRejectsRegistrationForDifferentIncarnation(t *testing.T) {
 	client := NewControlClient("http://127.0.0.1:1", "ninc_stale")
 	if err := client.Register(context.Background(), config); err == nil {
 		t.Fatal("registration with mismatched client and body incarnations was accepted")
+	}
+}
+
+func TestControlClientRefreshesMinimumTTLOnceAcrossConcurrentCalls(t *testing.T) {
+	config := validTestConfig(t)
+	var enrollments atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		response.Header().Set(nodev1.VersionHeader, nodev1.Version)
+		switch request.URL.Path {
+		case "/internal/v1/nodes/enroll":
+			count := enrollments.Add(1)
+			time.Sleep(20 * time.Millisecond)
+			response.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(response, `{"access_token":"token-%d","token_type":"Bearer","expires_at":"2020-01-01T00:00:00Z","expires_in_seconds":60,"protocol_version":"1"}`, count)
+		case "/internal/v1/nodes/register":
+			_, _ = response.Write([]byte(`{"status":"registered","protocol_version":"1"}`))
+		case "/internal/v1/nodes/node/heartbeat":
+			response.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(response, request)
+		}
+	}))
+	defer server.Close()
+	config.ControlPlaneURL = server.URL
+	client := NewControlClient(server.URL, config.NodeIncarnationID)
+	if err := client.Register(context.Background(), config); err != nil {
+		t.Fatal(err)
+	}
+	client.mu.Lock()
+	client.refreshAt = time.Time{}
+	client.mu.Unlock()
+	var group sync.WaitGroup
+	errorsFound := make(chan error, 16)
+	for range 16 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			if err := client.Heartbeat(context.Background(), config.NodeID); err != nil {
+				errorsFound <- err
+			}
+		}()
+	}
+	group.Wait()
+	close(errorsFound)
+	for err := range errorsFound {
+		t.Error(err)
+	}
+	if got := enrollments.Load(); got != 2 {
+		t.Fatalf("enrollments = %d, want initial plus one refresh", got)
+	}
+}
+
+func TestControlClientDoesNotFollowRedirects(t *testing.T) {
+	var redirected atomic.Int64
+	target := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) {
+		redirected.Add(1)
+		response.Header().Set(nodev1.VersionHeader, nodev1.Version)
+		response.WriteHeader(http.StatusNoContent)
+	}))
+	defer target.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		response.Header().Set(nodev1.VersionHeader, nodev1.Version)
+		http.Redirect(response, request, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+	err := NewControlClient(server.URL, "ninc-a").Heartbeat(context.Background(), "node-a")
+	var statusErr *HTTPStatusError
+	if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusTemporaryRedirect {
+		t.Fatalf("error = %v", err)
+	}
+	if redirected.Load() != 0 {
+		t.Fatal("node credential request followed a redirect")
+	}
+}
+
+func TestControlClientTrustsConfiguredNodeAPICA(t *testing.T) {
+	config := validTestConfig(t)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		response.Header().Set(nodev1.VersionHeader, nodev1.Version)
+		if request.URL.Path == "/internal/v1/nodes/enroll" {
+			writeTestEnrollment(response)
+			return
+		}
+		_, _ = response.Write([]byte(`{"status":"registered","protocol_version":"1"}`))
+	}))
+	defer server.Close()
+	caPath := filepath.Join(t.TempDir(), "node-api-ca.pem")
+	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	if err := os.WriteFile(caPath, certificate, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config.ControlPlaneURL = server.URL
+	config.ControlPlaneAllowInsecure = false
+	config.ControlPlaneCAPath = caPath
+	if err := NewControlClient(server.URL, config.NodeIncarnationID).Register(context.Background(), config); err != nil {
+		t.Fatal(err)
 	}
 }

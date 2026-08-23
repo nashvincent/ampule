@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/ampule-project/ampule/internal/domain"
 )
@@ -17,6 +18,49 @@ const (
 	VersionHeader     = "X-Ampule-Node-Protocol-Version"
 	IncarnationHeader = "X-Ampule-Node-Incarnation"
 )
+
+const (
+	AttestationLocalPSK = "local-psk"
+)
+
+type EnrollmentAttestation struct {
+	Type string `json:"type"`
+}
+
+type EnrollRequest struct {
+	NodeID        string                `json:"node_id"`
+	IncarnationID string                `json:"incarnation_id"`
+	Pool          string                `json:"pool"`
+	Attestation   EnrollmentAttestation `json:"attestation"`
+}
+
+func (r EnrollRequest) Validate() error {
+	if strings.TrimSpace(r.NodeID) == "" || strings.TrimSpace(r.IncarnationID) == "" || strings.TrimSpace(r.Pool) == "" {
+		return errors.New("node_id, incarnation_id, and pool are required")
+	}
+	switch r.Attestation.Type {
+	case AttestationLocalPSK:
+	default:
+		return fmt.Errorf("unsupported attestation type %q", r.Attestation.Type)
+	}
+	return nil
+}
+
+type EnrollResponse struct {
+	AccessToken      string    `json:"access_token"`
+	TokenType        string    `json:"token_type"`
+	ExpiresAt        time.Time `json:"expires_at"`
+	ExpiresInSeconds int64     `json:"expires_in_seconds"`
+	ProtocolVersion  string    `json:"protocol_version"`
+}
+
+func (r EnrollResponse) Validate() error {
+	if r.AccessToken == "" || r.TokenType != "Bearer" || r.ExpiresAt.IsZero() ||
+		r.ExpiresInSeconds < 60 || r.ExpiresInSeconds > int64((24*time.Hour)/time.Second) || r.ProtocolVersion != Version {
+		return errors.New("enrollment response does not contain a valid negotiated bearer credential")
+	}
+	return nil
+}
 
 type CommandKind string
 
