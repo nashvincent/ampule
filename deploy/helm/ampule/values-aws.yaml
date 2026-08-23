@@ -16,7 +16,7 @@ sessionApi:
 nodeApi:
   service:
     type: LoadBalancer
-    port: 18081
+    port: 443
     annotations:
       service.beta.kubernetes.io/aws-load-balancer-scheme: internal
       service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip

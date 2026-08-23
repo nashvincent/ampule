@@ -40,6 +40,7 @@ grep -q 'REPLACE_WITH_REGISTRY/ampule/execution-pool-operator@sha256:bbbbbbbb' "
 grep -q '^            - name: AMPULE_NODE_AWS_FLEET_CATALOG_PATH$' "$aws_render"
 grep -q '^            - name: AMPULE_NODE_API_TLS_CERT_PATH$' "$aws_render"
 grep -q 'service.beta.kubernetes.io/aws-load-balancer-scheme: internal' "$aws_render"
+grep -q '^      port: 443$' "$aws_render"
 if grep -q '^            - name: AMPULE_NODE_BOOTSTRAP_SECRET_PATH$' "$aws_render"; then
   echo 'AWS profile rendered the local bootstrap credential' >&2
   exit 1
