@@ -67,8 +67,25 @@ The node moves workspace artifacts directly to the object store. Harness
 output travels from the guest through VSOCK and is stored and replayed without
 normalization. No Kubernetes custom resource exists for a session or microVM.
 
-`ExecutionPool` is slow infrastructure configuration. The current operator
-does not autoscale EC2 yet.
+`ExecutionPool` is slow infrastructure configuration. For the AWS provider,
+the operator reads one fresh PostgreSQL demand snapshot, authenticated node
+inventory, server-owned fleet identity, and exact ASG observation per pass. A
+pure planner returns the next durable status and at most one external action.
+The operator writes that status with Kubernetes UID and resource-version
+preconditions before applying the action.
+
+Scale-out can only raise an absolute ASG desired capacity. Scale-in is a
+write-ahead operation bound to one node ID, incarnation, and EC2 instance. It
+retires the incarnation, waits for active work to finish, marks it offline,
+and then uses targeted instance termination. A permanent retirement tombstone
+fences replacement incarnations. Operational inventory includes live nodes
+and, when needed, the one exact offline recovery target; unrelated historical
+tombstones cannot crowd out current fleet evidence.
+
+The controller replaces an InService instance that fails to register after a
+bounded grace period without reducing desired capacity. It holds on stale,
+truncated, mismatched, or unverifiable evidence. A pool-specification change
+cannot resume an operation recorded under an older generation.
 
 The control-plane process has three non-overlapping handlers. The public
 listener exposes product APIs, the private node listener exposes authenticated
@@ -135,6 +152,15 @@ secrets must not enter VSOCK, the guest, the workspace, or native event logs.
 20. An AWS enrollment challenge is single-use, policy-revision-bound, and
     consumed before proof replay; request node and pool fields grant no
     authority.
+21. Every infrastructure mutation follows a durable exact-target operation or
+    an absolute scale-out plan written before the mutation.
+22. Generic desired-capacity decreases are forbidden; scale-in terminates one
+    freshly verified ASG member.
+23. A retirement tombstone fences every future incarnation of that node, and
+    historical tombstones cannot make operational inventory incomplete.
+24. The CR's AWS identity must equal the server-owned fleet catalog before the
+    operator obtains or mutates AWS state.
+25. One operator replica is the safe contract until leader election exists.
 
 The decisions behind these rules are in [adr/](adr/). Start with
 [ADR 0006](adr/0006-portable-content-addressed-workspace-checkpoints.md) and
@@ -145,6 +171,9 @@ Capacity signals and metric-cardinality rules are defined by
 [ADR 0009](adr/0009-database-backed-capacity-signals.md).
 [ADR 0010](adr/0010-authenticate-the-private-node-control-plane.md) defines
 node authentication, listener isolation, and the local transport exception.
+[ADR 0011](adr/0011-reconcile-aws-execution-pools-with-exact-target-operations.md)
+defines the autoscaling authority, write-ahead operation, and targeted
+termination rules.
 
 ## Present trust boundary
 
@@ -153,5 +182,7 @@ authorization, but its bootstrap is a development PSK and its private listener
 uses an explicit plaintext exception. Static EC2 identity documents are not
 accepted because they are replayable. Challenge-bound AWS identity and
 server-derived fleet admission are implemented and covered by a fake-AWS
-failure matrix. The chart still fails closed outside the local profile until
-private TLS and the whole AWS package are implemented and proven on EC2.
+failure matrix. AWS pool reconciliation is also fake-client and locally
+verified, but lifecycle-hook fallback and a real ASG proof remain release
+gates. The chart still fails closed outside the local profile until private TLS
+and the whole AWS package are implemented and proven on EC2.

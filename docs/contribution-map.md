@@ -20,9 +20,10 @@ When work lands, clear the owner, update
 | Work item | Status | Owner | Depends on | Primary owned area | Acceptance | Verification |
 | --- | --- | --- | --- | --- | --- | --- |
 | Authenticated AWS node enrollment | LANDED | — | Verified private node-control foundation | AWS challenge verifier and fleet admission | Challenge-bound instance-role proof; pool derived from expected ASG; replay, stale, and forged callers rejected; real TLS node proof remains an AWS release gate | `.pi/skills/verify-node-security/SKILL.md`; fake AWS failure matrix; ephemeral EC2 enrollment proof |
-| AWS demand adapter | IN PROGRESS | Codex /root, `feat/aws-execution-pool-operator`, 2026-08-23 | Metrics/demand API and authenticated nodes | execution-pool operator, CRD, fake AWS client | Zero-to-one scaling; max cap; delayed drain; targeted termination; partial-failure tests | Operator fake-client suite; Helm render; existing control-plane tests |
-| Execution-host AMI | BLOCKED | Unclaimed | AWS demand adapter contract | Packer, systemd, firewall, pinned assets | `/dev/kvm` probe; no inbound path; checksums and SBOM; exact execution profile | Packaging and execution-node skills; ephemeral EC2 boot test |
-| AWS infrastructure module | BLOCKED | Unclaimed | Auth and operator IAM contract | Terraform/OpenTofu and AWS Helm values | Existing EKS/VPC input; ASG, IAM, S3/KMS, RDS, endpoints; least-privilege policy tests | `terraform validate`; policy tests; Helm AWS render; ephemeral AWS proof |
+| AWS execution-pool operator foundation | LANDED | — | Metrics/demand API and authenticated nodes | execution-pool operator, CRD, operator API, exact ASG adapter | Zero-to-one planning; max cap; durable delayed retirement; targeted termination; failed-boot replacement; partial-failure and crash-recovery tests | `.pi/skills/verify-execution-pool-operator/SKILL.md`; fake AWS matrix; real PostgreSQL recovery suite; local Firecracker/security smokes |
+| Execution-host AMI | PLANNED | Unclaimed | AWS operator and enrollment contracts | Packer, systemd, firewall, pinned assets | `/dev/kvm` probe; no inbound path; checksums and SBOM; exact execution profile | Packaging and execution-node skills; ephemeral EC2 boot test |
+| AWS infrastructure module | PLANNED | Unclaimed | AWS operator and enrollment contracts | Terraform/OpenTofu and AWS Helm values | Existing EKS/VPC input; ASG, IAM, S3/KMS, RDS, endpoints; least-privilege policy tests | `terraform validate`; policy tests; Helm AWS render; ephemeral AWS proof |
+| AWS operator release gate | BLOCKED | Unclaimed | Execution-host AMI and AWS infrastructure module | ASG lifecycle hook, EKS workload identity, private TLS, ephemeral proof | Forced scale-in cannot bypass drain; zero-to-one and drain-to-zero on real EC2; cold restore on a different host | `.pi/skills/verify-execution-pool-operator/SKILL.md`; ephemeral AWS end-to-end proof |
 | Codex harness adapter | PLANNED | Unclaimed | Stable guest supervisor adapter seam | guest supervisor, guest packaging, harness contract tests | Headless native stream; durable native session state; second microVM resumes full history; no guest credential | New harness skill modeled on Pi and Claude; two-attempt real Firecracker smoke |
 | Real gateway compatibility | PLANNED | Unclaimed | Organization supplies test gateway | relay integration fixtures and deployment docs | Claude and Pi streams pass unchanged through a real gateway; credentials stay node-side | `.pi/skills/verify-model-relay/SKILL.md`; secret scan; opt-in integration test |
 
@@ -48,6 +49,7 @@ coordinating owner and list all affected skills in the claim.
 | Control plane, schema, lifecycle | `.pi/skills/verify-control-plane/SKILL.md` |
 | Firecracker node, VSOCK, fencing, drain | `.pi/skills/verify-execution-node/SKILL.md` |
 | Private node authentication and AWS enrollment | `.pi/skills/verify-node-security/SKILL.md` |
+| ExecutionPool planner, operator, retirement, and ASG boundary | `.pi/skills/verify-execution-pool-operator/SKILL.md` |
 | Guest image and pinned harness binaries | `.pi/skills/verify-packaging/SKILL.md` |
 | Pi | `.pi/skills/verify-pi-harness/SKILL.md` |
 | Claude Code | `.pi/skills/verify-claude-code-harness/SKILL.md` |

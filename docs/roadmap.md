@@ -33,9 +33,14 @@ Dependencies: milestones 7 and 8.
 - Extend `ExecutionPool` for one externally provisioned EC2 Auto Scaling Group.
 - Scale from durable queued demand, including zero to one.
 - Match architecture and execution profile before placement.
-- Drain an idle or completed node before targeted termination.
+- Persist an exact node, incarnation, and instance operation before drain and
+  targeted termination.
+- Replace failed-to-register instances without reducing desired capacity.
+- Authenticate the operator and compare CR identity with the server-owned
+  fleet catalog before AWS access.
 - Use lifecycle hooks as a forced scale-in fallback.
 - Publish desired, registered, ready, busy, draining, and queued status.
+- Add leader election before allowing more than one operator replica.
 
 The operator must not provision VPCs, IAM, or AMIs. Infrastructure as code owns
 those resources.

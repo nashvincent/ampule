@@ -1,7 +1,7 @@
 # Current state
 
 Last updated: 2026-08-23
-Source commit: `f62283e` (`feat: add challenge-bound AWS node enrollment`)
+Source commit: `842d6ab` (`feat: add AWS execution pool reconciliation`)
 
 This file is the only status source of truth.
 
@@ -227,6 +227,51 @@ make capacity-smoke
 make two-node-smoke
 ```
 
+### AWS execution-pool reconciliation foundation
+
+- Commit `842d6ab` extends `ExecutionPool` with one externally managed AWS
+  Auto Scaling Group and a pure, deterministic capacity planner.
+- Scale-out uses durable PostgreSQL demand and absolute desired-capacity
+  increases. Scale-in persists an exact node, incarnation, and instance
+  operation before it retires, offlines, or terminates anything.
+- Retirement is a durable fence. Replacement incarnations cannot rejoin after
+  retirement, and crash recovery retains the exact offline target without
+  returning unrelated historical tombstones to the operator.
+- Old unregistered instances are replaced after a bounded registration grace
+  period. A changed `ExecutionPool` specification permanently holds an older
+  in-flight operation instead of applying it under new intent.
+- The AWS adapter revalidates the exact account, region, ASG ARN, ownership
+  tag, immutable launch template, instance membership, launch time, and
+  scale-in protection before each mutation. It cannot reduce generic desired
+  capacity.
+- The operator authenticates to a cluster-only API with a rotatable file
+  credential. The server-owned fleet catalog, rather than the CR alone,
+  authorizes the ASG identity used for reconciliation.
+- Helm enforces one operator replica, mounts the credential with non-root
+  permissions, and uses an explicit CRD server-side upgrade before deployment.
+
+The fake AWS, controller, planner, authentication, and crash-recovery suites
+passed. The real PostgreSQL suite included 501 unrelated historical
+tombstones and proved that only the exact offline recovery target remains in
+operational inventory. The local deployment preserved the existing
+Firecracker lifecycle and node-security boundary:
+
+```sh
+go test -race ./... -count=1
+make check
+make helm-check
+AMPULE_TEST_DATABASE_URL=... go test ./internal/store/postgres -run 'Postgres$' -count=1 -v
+make deploy IMAGE_TAG=aws-operator-final
+make smoke
+make capacity-smoke
+make node-security-smoke
+```
+
+The raw-process proof used session
+`ses_f597867d57774c9481a32933353ab676` and attempts
+`att_796d41af5d044e37af464de55707b28c` and
+`att_524090303ca843d1aeb6f2b1852a8f57`.
+
 ## IMPLEMENTED
 
 - The `ExecutionPool` CRD and operator reconcile static local infrastructure.
@@ -261,13 +306,15 @@ make raw-smoke
 
 ## IN PROGRESS
 
-- Real EC2 enrollment proof and the private TLS deployment profile. The code
-  path is implemented, but it is not yet release-verified against AWS.
+- No implementation work is currently claimed. The next ordered work is the
+  AWS production package and proof described below.
 
 ## PLANNED
 
-- AWS `ExecutionPool` reconciliation against an external Auto Scaling Group.
 - Production Helm, AMI, and infrastructure-as-code packaging.
+- Real EC2 enrollment and ASG reconciliation proof, including controller
+  workload identity, private TLS, and lifecycle-hook fallback. The code paths
+  exist, but neither has been release-verified against a real AWS fleet.
 - A Codex harness adapter and tests against a real organization gateway.
 
 See [roadmap.md](roadmap.md) for order and dependencies.
@@ -277,9 +324,11 @@ See [roadmap.md](roadmap.md) for order and dependencies.
 - AWS enrollment and fleet admission have not passed a real EC2 proof. The
   production private TLS profile is not implemented. The local bootstrap and
   plaintext exception remain deliberately unusable as production identity.
-- The operator does not create, scale, drain, or terminate EC2 capacity.
-- There is no EC2 enrollment, AMI pipeline, Terraform module, RDS profile, or
-  production S3/KMS policy.
+- AWS reconciliation has passed fake-client and local control-plane proofs,
+  not a real ASG mutation. Forced external scale-in has no lifecycle-hook
+  fallback yet.
+- There is no execution-host AMI pipeline, Terraform/OpenTofu module, RDS
+  profile, production S3/KMS policy, or proven EKS workload identity.
 - Each node supports one active microVM. The guest IP, TAP, and VSOCK setup are
   not a multi-slot host design.
 - Full ext4 checkpoints have no remote object-store retention or garbage
