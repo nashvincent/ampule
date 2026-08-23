@@ -79,6 +79,48 @@ func TestConfigRequiresEnrollmentCredentialOnlyForLocalMode(t *testing.T) {
 	}
 }
 
+func TestConfigAcceptsAWSSTSSigV4WithoutBootstrapCredential(t *testing.T) {
+	config := validTestConfig(t)
+	config.ControlPlaneURL = "https://nodes.ampule.example"
+	config.ControlPlaneAllowInsecure = false
+	config.EnrollmentMode = "aws-sts-sigv4"
+	config.BootstrapCredentialPath = ""
+	config.AWSRegion = "us-east-1"
+	config.AWSSTSEndpoint = "https://sts.us-east-1.amazonaws.com"
+	if err := config.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConfigRejectsUnsafeAWSSTSEnrollmentConfiguration(t *testing.T) {
+	tests := map[string]func(*Config){
+		"insecure control plane": func(config *Config) {
+			config.ControlPlaneURL = "http://nodes.ampule.example"
+			config.ControlPlaneAllowInsecure = true
+		},
+		"bootstrap credential": func(config *Config) { config.BootstrapCredentialPath = "/run/secret" },
+		"missing region":       func(config *Config) { config.AWSRegion = "" },
+		"insecure STS":         func(config *Config) { config.AWSSTSEndpoint = "http://sts.us-east-1.amazonaws.com" },
+		"STS path":             func(config *Config) { config.AWSSTSEndpoint = "https://sts.us-east-1.amazonaws.com/path" },
+		"STS credentials":      func(config *Config) { config.AWSSTSEndpoint = "https://key:secret@sts.us-east-1.amazonaws.com" },
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			config := validTestConfig(t)
+			config.ControlPlaneURL = "https://nodes.ampule.example"
+			config.ControlPlaneAllowInsecure = false
+			config.EnrollmentMode = "aws-sts-sigv4"
+			config.BootstrapCredentialPath = ""
+			config.AWSRegion = "us-east-1"
+			config.AWSSTSEndpoint = "https://sts.us-east-1.amazonaws.com"
+			mutate(&config)
+			if err := config.Validate(); err == nil {
+				t.Fatal("unsafe AWS enrollment configuration was accepted")
+			}
+		})
+	}
+}
+
 func TestConfigRejectsNonLoopbackMetricsAddress(t *testing.T) {
 	config := validTestConfig(t)
 	config.MetricsAddress = "0.0.0.0:9091"

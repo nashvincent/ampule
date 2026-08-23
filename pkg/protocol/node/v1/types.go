@@ -21,10 +21,51 @@ const (
 
 const (
 	AttestationLocalPSK = "local-psk"
+	AttestationAWSSigV4 = "aws-sts-sigv4"
 )
 
+type AWSSigV4Proof struct {
+	ChallengeID   string              `json:"challenge_id"`
+	PresignedURL  string              `json:"presigned_url"`
+	SignedHeaders map[string][]string `json:"signed_headers"`
+}
+
 type EnrollmentAttestation struct {
-	Type string `json:"type"`
+	Type     string         `json:"type"`
+	AWSSigV4 *AWSSigV4Proof `json:"aws_sigv4,omitempty"`
+}
+
+type ChallengeRequest struct {
+	NodeID        string `json:"node_id"`
+	IncarnationID string `json:"incarnation_id"`
+	Pool          string `json:"pool"`
+	Attestation   string `json:"attestation"`
+}
+
+func (r ChallengeRequest) Validate() error {
+	if !validIdentityPart(r.NodeID) || !validIdentityPart(r.IncarnationID) || !validIdentityPart(r.Pool) {
+		return errors.New("node_id, incarnation_id, and pool are required and must not exceed 255 bytes")
+	}
+	if r.Attestation != AttestationAWSSigV4 {
+		return fmt.Errorf("unsupported attestation type %q", r.Attestation)
+	}
+	return nil
+}
+
+type ChallengeResponse struct {
+	ChallengeID     string    `json:"challenge_id"`
+	Challenge       string    `json:"challenge"`
+	ExpiresAt       time.Time `json:"expires_at"`
+	ProtocolVersion string    `json:"protocol_version"`
+}
+
+func (r ChallengeResponse) Validate() error {
+	if strings.TrimSpace(r.ChallengeID) == "" || len(r.ChallengeID) > 255 ||
+		strings.TrimSpace(r.Challenge) == "" || len(r.Challenge) > 255 ||
+		r.ExpiresAt.IsZero() || r.ProtocolVersion != Version {
+		return errors.New("challenge response does not contain a valid challenge")
+	}
+	return nil
 }
 
 type EnrollRequest struct {
@@ -35,15 +76,45 @@ type EnrollRequest struct {
 }
 
 func (r EnrollRequest) Validate() error {
-	if strings.TrimSpace(r.NodeID) == "" || strings.TrimSpace(r.IncarnationID) == "" || strings.TrimSpace(r.Pool) == "" {
-		return errors.New("node_id, incarnation_id, and pool are required")
+	if !validIdentityPart(r.NodeID) || !validIdentityPart(r.IncarnationID) || !validIdentityPart(r.Pool) {
+		return errors.New("node_id, incarnation_id, and pool are required and must not exceed 255 bytes")
 	}
 	switch r.Attestation.Type {
 	case AttestationLocalPSK:
+		if r.Attestation.AWSSigV4 != nil {
+			return errors.New("local-psk attestation must not contain an AWS proof")
+		}
+	case AttestationAWSSigV4:
+		proof := r.Attestation.AWSSigV4
+		if proof == nil || strings.TrimSpace(proof.ChallengeID) == "" || len(proof.ChallengeID) > 255 ||
+			strings.TrimSpace(proof.PresignedURL) == "" || len(proof.PresignedURL) > 8192 ||
+			len(proof.SignedHeaders) == 0 || len(proof.SignedHeaders) > 64 {
+			return errors.New("aws-sts-sigv4 attestation requires a bounded challenge_id, presigned_url, and signed_headers")
+		}
+		totalHeaderBytes := 0
+		for name, values := range proof.SignedHeaders {
+			if strings.TrimSpace(name) == "" || len(name) > 255 || len(values) == 0 || len(values) > 16 {
+				return errors.New("aws-sts-sigv4 signed headers are invalid")
+			}
+			totalHeaderBytes += len(name)
+			for _, value := range values {
+				if len(value) > 8192 {
+					return errors.New("aws-sts-sigv4 signed header value is too large")
+				}
+				totalHeaderBytes += len(value)
+			}
+		}
+		if totalHeaderBytes > 64<<10 {
+			return errors.New("aws-sts-sigv4 signed headers are too large")
+		}
 	default:
 		return fmt.Errorf("unsupported attestation type %q", r.Attestation.Type)
 	}
 	return nil
+}
+
+func validIdentityPart(value string) bool {
+	return strings.TrimSpace(value) != "" && len(value) <= 128 && !strings.ContainsAny(value, "\r\n\x00")
 }
 
 type EnrollResponse struct {

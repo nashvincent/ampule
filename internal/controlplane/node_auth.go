@@ -12,6 +12,37 @@ import (
 
 type nodeIdentityContextKey struct{}
 
+func (s *Server) issueNodeEnrollmentChallenge(w http.ResponseWriter, r *http.Request) {
+	if s.nodeAuth == nil {
+		writeProblem(w, http.StatusServiceUnavailable, "Node enrollment unavailable", "node authentication is not configured")
+		return
+	}
+	incarnation, err := nodeIncarnation(r)
+	if err != nil {
+		writeProblem(w, http.StatusBadRequest, "Invalid node incarnation", err.Error())
+		return
+	}
+	var request nodev1.ChallengeRequest
+	if !decodeJSON(w, r, &request) {
+		return
+	}
+	if err := request.Validate(); err != nil || request.IncarnationID != incarnation {
+		writeProblem(w, http.StatusUnauthorized, "Node enrollment rejected", "node identity proof was rejected")
+		return
+	}
+	response, err := s.nodeAuth.IssueChallenge(r.Context(), request)
+	if err != nil {
+		if errors.Is(err, nodeauth.ErrEnrollmentUnavailable) {
+			writeProblem(w, http.StatusServiceUnavailable, "Node enrollment unavailable", "node identity could not be verified")
+			return
+		}
+		writeProblem(w, http.StatusUnauthorized, "Node enrollment rejected", "node identity proof was rejected")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusCreated, response)
+}
+
 func (s *Server) enrollNode(w http.ResponseWriter, r *http.Request) {
 	if s.nodeAuth == nil {
 		writeProblem(w, http.StatusServiceUnavailable, "Node enrollment unavailable", "node authentication is not configured")
@@ -46,6 +77,10 @@ func (s *Server) enrollNode(w http.ResponseWriter, r *http.Request) {
 	}
 	response, err := s.nodeAuth.Enroll(r.Context(), request, bootstrap)
 	if err != nil {
+		if errors.Is(err, nodeauth.ErrEnrollmentUnavailable) {
+			writeProblem(w, http.StatusServiceUnavailable, "Node enrollment unavailable", "node identity could not be verified")
+			return
+		}
 		writeProblem(w, http.StatusUnauthorized, "Node enrollment rejected", "node identity proof was rejected")
 		return
 	}

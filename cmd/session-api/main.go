@@ -15,6 +15,7 @@ import (
 	"github.com/ampule-project/ampule/internal/modelaccess"
 	"github.com/ampule-project/ampule/internal/nodeauth"
 	"github.com/ampule-project/ampule/internal/store/postgres"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 )
 
 func main() {
@@ -56,10 +57,31 @@ func main() {
 		logger.Error("invalid node credential TTL", "error", err)
 		os.Exit(1)
 	}
+	var awsEnrollment *nodeauth.AWSEnrollment
+	if fleetCatalogPath := os.Getenv("AMPULE_NODE_AWS_FLEET_CATALOG_PATH"); fleetCatalogPath != "" {
+		catalog, err := nodeauth.LoadAWSFleetCatalog(fleetCatalogPath)
+		if err != nil {
+			logger.Error("AWS node fleet catalog unavailable", "error", err)
+			os.Exit(1)
+		}
+		awsConfig, err := awsconfig.LoadDefaultConfig(ctx)
+		if err != nil {
+			logger.Error("AWS control-plane identity unavailable", "error", err)
+			os.Exit(1)
+		}
+		awsEnrollment, err = nodeauth.NewAWSEnrollment(
+			store, catalog, nodeauth.NewAWSSTSProofVerifier(nil), nodeauth.NewAWSFleetSDKInspector(awsConfig),
+		)
+		if err != nil {
+			logger.Error("AWS node enrollment unavailable", "error", err)
+			os.Exit(1)
+		}
+	}
 	nodeSecurity, err := nodeauth.Load(nodeauth.Config{
 		SigningKeysPath:    envOr("AMPULE_NODE_SIGNING_KEYS_PATH", "/etc/ampule/node-auth/signing-keys.json"),
 		CredentialTTL:      nodeCredentialTTL,
 		LocalBootstrapPath: os.Getenv("AMPULE_NODE_BOOTSTRAP_SECRET_PATH"),
+		AWSEnrollment:      awsEnrollment,
 	})
 	if err != nil {
 		logger.Error("node authentication unavailable", "error", err)

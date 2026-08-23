@@ -27,11 +27,13 @@ func TestPublicNodeAndOpsHandlersExposeSeparateTrustZones(t *testing.T) {
 		handler    http.Handler
 	}{
 		{"public hides node", "/internal/v1/nodes/enroll", server.PublicHandler()},
+		{"public hides node challenge", "/internal/v1/nodes/enrollment-challenges", server.PublicHandler()},
 		{"public hides ops", "/internal/v1/capacity/demand", server.PublicHandler()},
 		{"node hides sessions", "/v1/sessions", server.NodeHandler()},
 		{"node hides ops", "/internal/v1/capacity/demand", server.NodeHandler()},
 		{"ops hides sessions", "/v1/sessions", server.OpsHandler()},
 		{"ops hides node", "/internal/v1/nodes/enroll", server.OpsHandler()},
+		{"ops hides node challenge", "/internal/v1/nodes/enrollment-challenges", server.OpsHandler()},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

@@ -16,6 +16,7 @@ var ErrEnrollmentRejected = errors.New("node enrollment rejected")
 type Service struct {
 	tokens      *Tokens
 	localSecret []byte
+	aws         *AWSEnrollment
 }
 
 func (s *Service) Enroll(ctx context.Context, request nodev1.EnrollRequest, bootstrapCredential string) (nodev1.EnrollResponse, error) {
@@ -28,6 +29,12 @@ func (s *Service) Enroll(ctx context.Context, request nodev1.EnrollRequest, boot
 		if len(s.localSecret) == 0 || !sameSecret([]byte(bootstrapCredential), s.localSecret) {
 			return nodev1.EnrollResponse{}, ErrEnrollmentRejected
 		}
+	case nodev1.AttestationAWSSigV4:
+		var err error
+		identity, err = s.aws.Verify(ctx, request)
+		if err != nil {
+			return nodev1.EnrollResponse{}, err
+		}
 	default:
 		return nodev1.EnrollResponse{}, ErrEnrollmentRejected
 	}
@@ -39,6 +46,13 @@ func (s *Service) Enroll(ctx context.Context, request nodev1.EnrollRequest, boot
 		AccessToken: token, TokenType: "Bearer", ExpiresAt: expires,
 		ExpiresInSeconds: int64(s.tokens.ttl / time.Second), ProtocolVersion: nodev1.Version,
 	}, nil
+}
+
+func (s *Service) IssueChallenge(ctx context.Context, request nodev1.ChallengeRequest) (nodev1.ChallengeResponse, error) {
+	if s == nil || s.aws == nil {
+		return nodev1.ChallengeResponse{}, ErrEnrollmentRejected
+	}
+	return s.aws.IssueChallenge(ctx, request)
 }
 
 func (s *Service) Authenticate(authorization string) (Identity, error) {

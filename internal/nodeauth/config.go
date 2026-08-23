@@ -20,6 +20,7 @@ type Config struct {
 	SigningKeysPath    string
 	CredentialTTL      time.Duration
 	LocalBootstrapPath string
+	AWSEnrollment      *AWSEnrollment
 }
 
 func Load(config Config) (*Service, error) {
@@ -31,7 +32,7 @@ func Load(config Config) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	service := &Service{tokens: tokens}
+	service := &Service{tokens: tokens, aws: config.AWSEnrollment}
 	if config.LocalBootstrapPath != "" {
 		secret, err := os.ReadFile(config.LocalBootstrapPath)
 		if err != nil {
@@ -43,7 +44,7 @@ func Load(config Config) (*Service, error) {
 		}
 		service.localSecret = append([]byte(nil), secret...)
 	}
-	if len(service.localSecret) == 0 {
+	if len(service.localSecret) == 0 && service.aws == nil {
 		return nil, errors.New("a node enrollment verifier is required")
 	}
 	return service, nil

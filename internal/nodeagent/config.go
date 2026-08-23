@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -19,6 +20,8 @@ import (
 	"github.com/ampule-project/ampule/internal/executionprofile"
 	"github.com/ampule-project/ampule/internal/identity"
 )
+
+var awsRegionPattern = regexp.MustCompile(`^[a-z]{2}(?:-gov)?-[a-z]+-[0-9]+$`)
 
 type Config struct {
 	NodeID                    string
@@ -31,6 +34,8 @@ type Config struct {
 	ControlPlaneCAPath        string
 	EnrollmentMode            string
 	BootstrapCredentialPath   string
+	AWSRegion                 string
+	AWSSTSEndpoint            string
 	LabRoot                   string
 	DataDir                   string
 	FirecrackerPath           string
@@ -112,6 +117,8 @@ func LoadConfig() (Config, error) {
 		ControlPlaneCAPath:        os.Getenv("AMPULE_NODE_API_CA_PATH"),
 		EnrollmentMode:            envOr("AMPULE_NODE_ENROLLMENT_MODE", "local-psk"),
 		BootstrapCredentialPath:   os.Getenv("AMPULE_NODE_BOOTSTRAP_CREDENTIAL_PATH"),
+		AWSRegion:                 os.Getenv("AMPULE_AWS_REGION"),
+		AWSSTSEndpoint:            os.Getenv("AMPULE_AWS_STS_ENDPOINT"),
 		LabRoot:                   labRoot,
 		DataDir:                   dataDir,
 		FirecrackerPath:           envOr("AMPULE_FIRECRACKER_PATH", filepath.Join(labRoot, "bin", "firecracker")),
@@ -198,6 +205,25 @@ func (c Config) Validate() error {
 	case "local-psk":
 		if !filepath.IsAbs(c.BootstrapCredentialPath) {
 			return fmt.Errorf("local node bootstrap credential path must be absolute: %s", c.BootstrapCredentialPath)
+		}
+	case "aws-sts-sigv4":
+		if parsed.Scheme != "https" {
+			return fmt.Errorf("AWS node enrollment requires HTTPS node control")
+		}
+		if c.BootstrapCredentialPath != "" {
+			return fmt.Errorf("AWS node enrollment must not use a bootstrap credential")
+		}
+		if !awsRegionPattern.MatchString(c.AWSRegion) {
+			return fmt.Errorf("valid AWS region is required for AWS node enrollment")
+		}
+		stsEndpoint, err := url.Parse(c.AWSSTSEndpoint)
+		if err != nil || stsEndpoint.Scheme != "https" || stsEndpoint.Host == "" || stsEndpoint.User != nil ||
+			stsEndpoint.Path != "" || stsEndpoint.RawPath != "" || stsEndpoint.RawQuery != "" ||
+			stsEndpoint.Fragment != "" || stsEndpoint.Opaque != "" {
+			return fmt.Errorf("AWS STS endpoint must be a clean HTTPS origin")
+		}
+		if c.AWSSTSEndpoint != "https://sts."+c.AWSRegion+".amazonaws.com" {
+			return fmt.Errorf("AWS STS endpoint must be the canonical regional endpoint")
 		}
 	default:
 		return fmt.Errorf("unsupported node enrollment mode %q", c.EnrollmentMode)

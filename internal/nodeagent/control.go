@@ -33,10 +33,11 @@ type ControlClient struct {
 	configured  bool
 	refreshDone chan struct{}
 	refreshErr  error
+	awsProof    awsEnrollmentProofBuilder
 }
 
 type enrollmentConfig struct {
-	nodeID, pool, mode, bootstrapPath string
+	nodeID, pool, mode, bootstrapPath, awsRegion, awsSTSEndpoint string
 }
 
 const nodeIncarnationHeader = nodev1.IncarnationHeader
@@ -237,7 +238,11 @@ func (c *ControlClient) doJSONOnce(ctx context.Context, method, path, token stri
 func (c *ControlClient) configure(config Config) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	want := enrollmentConfig{nodeID: config.NodeID, pool: config.Pool, mode: config.EnrollmentMode, bootstrapPath: config.BootstrapCredentialPath}
+	want := enrollmentConfig{
+		nodeID: config.NodeID, pool: config.Pool, mode: config.EnrollmentMode,
+		bootstrapPath: config.BootstrapCredentialPath,
+		awsRegion:     config.AWSRegion, awsSTSEndpoint: config.AWSSTSEndpoint,
+	}
 	if c.enrollment != nil && *c.enrollment != want {
 		return fmt.Errorf("control client enrollment identity cannot change")
 	}
@@ -265,6 +270,9 @@ func (c *ControlClient) configure(config Config) error {
 		}
 	}
 	c.client = newControlHTTPClient(roots)
+	if config.EnrollmentMode == nodev1.AttestationAWSSigV4 && c.awsProof == nil {
+		c.awsProof = newAWSSigV4ProofBuilder(config.AWSRegion, config.AWSSTSEndpoint)
+	}
 	c.configured = true
 	return nil
 }
@@ -340,10 +348,87 @@ func (c *ControlClient) enrollWithConfig(ctx context.Context, config enrollmentC
 			return nodev1.EnrollResponse{}, fmt.Errorf("node bootstrap credential is too short")
 		}
 		request.Attestation.Type = nodev1.AttestationLocalPSK
+	case nodev1.AttestationAWSSigV4:
+		challenge, err := c.requestEnrollmentChallenge(ctx, config)
+		if err != nil {
+			return nodev1.EnrollResponse{}, err
+		}
+		if !challenge.ExpiresAt.After(c.now()) {
+			return nodev1.EnrollResponse{}, errors.New("node enrollment challenge has expired")
+		}
+		proofBuilder := c.awsProofBuilder()
+		if proofBuilder == nil {
+			return nodev1.EnrollResponse{}, errors.New("AWS node enrollment proof builder is not configured")
+		}
+		proof, err := proofBuilder.Build(ctx, challenge.Challenge)
+		if err != nil {
+			return nodev1.EnrollResponse{}, err
+		}
+		request.Attestation = nodev1.EnrollmentAttestation{
+			Type: nodev1.AttestationAWSSigV4,
+			AWSSigV4: &nodev1.AWSSigV4Proof{
+				ChallengeID: challenge.ChallengeID, PresignedURL: proof.PresignedURL,
+				SignedHeaders: map[string][]string(proof.SignedHeaders),
+			},
+		}
 	default:
 		return nodev1.EnrollResponse{}, fmt.Errorf("unsupported node enrollment mode %q", config.mode)
 	}
+	if err := request.Validate(); err != nil {
+		return nodev1.EnrollResponse{}, fmt.Errorf("invalid node enrollment request: %w", err)
+	}
 	return c.enroll(ctx, request, bootstrap)
+}
+
+func (c *ControlClient) awsProofBuilder() awsEnrollmentProofBuilder {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.awsProof
+}
+
+func (c *ControlClient) requestEnrollmentChallenge(ctx context.Context, config enrollmentConfig) (nodev1.ChallengeResponse, error) {
+	value := nodev1.ChallengeRequest{
+		NodeID: config.nodeID, IncarnationID: c.incarnation, Pool: config.pool,
+		Attestation: nodev1.AttestationAWSSigV4,
+	}
+	if err := value.Validate(); err != nil {
+		return nodev1.ChallengeResponse{}, fmt.Errorf("invalid node enrollment challenge request: %w", err)
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return nodev1.ChallengeResponse{}, err
+	}
+	const path = "/internal/v1/nodes/enrollment-challenges"
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(encoded))
+	if err != nil {
+		return nodev1.ChallengeResponse{}, err
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(nodeIncarnationHeader, c.incarnation)
+	request.Header.Set(nodev1.VersionHeader, c.protocol)
+	response, err := c.httpClient().Do(request)
+	if err != nil {
+		return nodev1.ChallengeResponse{}, err
+	}
+	defer response.Body.Close()
+	if response.Header.Get(nodev1.VersionHeader) != c.protocol {
+		return nodev1.ChallengeResponse{}, &ProtocolVersionError{Sent: c.protocol, Received: response.Header.Get(nodev1.VersionHeader)}
+	}
+	if response.StatusCode != http.StatusCreated {
+		contents, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		return nodev1.ChallengeResponse{}, &HTTPStatusError{
+			Method: http.MethodPost, Path: path, StatusCode: response.StatusCode,
+			Status: response.Status, Body: string(contents),
+		}
+	}
+	var result nodev1.ChallengeResponse
+	if err := decodeBoundedJSON(response.Body, 16<<10, &result); err != nil {
+		return nodev1.ChallengeResponse{}, fmt.Errorf("decode enrollment challenge response: %w", err)
+	}
+	if err := result.Validate(); err != nil {
+		return nodev1.ChallengeResponse{}, err
+	}
+	return result, nil
 }
 
 func (c *ControlClient) hasEnrollment() bool {
@@ -392,17 +477,40 @@ func (c *ControlClient) enroll(ctx context.Context, value nodev1.EnrollRequest, 
 		return nodev1.EnrollResponse{}, &ProtocolVersionError{Sent: c.protocol, Received: response.Header.Get(nodev1.VersionHeader)}
 	}
 	if response.StatusCode != http.StatusOK {
-		contents, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		// Enrollment requests contain a bearer-equivalent proof. Do not include
+		// a server response body in the returned error because a proxy or debug
+		// handler could echo that proof.
 		return nodev1.EnrollResponse{}, &HTTPStatusError{
 			Method: http.MethodPost, Path: "/internal/v1/nodes/enroll", StatusCode: response.StatusCode,
-			Status: response.Status, Body: string(contents),
+			Status: response.Status, Body: "response body omitted",
 		}
 	}
 	var result nodev1.EnrollResponse
-	decoder := json.NewDecoder(response.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&result); err != nil {
+	if err := decodeBoundedJSON(response.Body, 16<<10, &result); err != nil {
 		return nodev1.EnrollResponse{}, fmt.Errorf("decode enrollment response: %w", err)
 	}
 	return result, nil
+}
+
+func decodeBoundedJSON(reader io.Reader, limit int64, value any) error {
+	contents, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(contents)) > limit {
+		return fmt.Errorf("response exceeds %d bytes", limit)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(contents))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(value); err != nil {
+		return err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return errors.New("response contains more than one JSON value")
+		}
+		return err
+	}
+	return nil
 }

@@ -59,6 +59,7 @@ func (s *Server) NodeHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /readyz", s.ready)
+	mux.HandleFunc("POST /internal/v1/nodes/enrollment-challenges", requireNodeProtocol(s.issueNodeEnrollmentChallenge))
 	mux.HandleFunc("POST /internal/v1/nodes/enroll", requireNodeProtocol(s.enrollNode))
 	mux.HandleFunc("POST /internal/v1/nodes/register", requireNodeProtocol(s.requireNodeCredential(s.registerNode)))
 	mux.HandleFunc("POST /internal/v1/nodes/{node_id}/heartbeat", requireNodeProtocol(s.requireNodeCredential(s.heartbeatNode)))

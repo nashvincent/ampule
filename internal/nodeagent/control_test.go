@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -215,5 +216,107 @@ func TestControlClientTrustsConfiguredNodeAPICA(t *testing.T) {
 	config.ControlPlaneCAPath = caPath
 	if err := NewControlClient(server.URL, config.NodeIncarnationID).Register(context.Background(), config); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type fakeAWSProofBuilder struct {
+	challenge string
+	proof     awsEnrollmentProof
+	calls     int
+}
+
+func (b *fakeAWSProofBuilder) Build(_ context.Context, challenge string) (awsEnrollmentProof, error) {
+	b.calls++
+	b.challenge = challenge
+	return b.proof, nil
+}
+
+func TestControlClientEnrollsWithChallengeBoundAWSSigV4Proof(t *testing.T) {
+	config := validTestConfig(t)
+	config.EnrollmentMode = nodev1.AttestationAWSSigV4
+	config.BootstrapCredentialPath = ""
+	config.AWSRegion = "us-east-1"
+	config.AWSSTSEndpoint = "https://sts.us-east-1.amazonaws.com"
+	builder := &fakeAWSProofBuilder{proof: awsEnrollmentProof{
+		PresignedURL:  "https://sts.us-east-1.amazonaws.com/?Action=GetCallerIdentity&X-Amz-Signature=signed",
+		SignedHeaders: http.Header{awsEnrollmentChallengeHeader: []string{"challenge-value"}},
+	}}
+	var enrollment nodev1.EnrollRequest
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		response.Header().Set(nodev1.VersionHeader, nodev1.Version)
+		paths = append(paths, request.URL.Path)
+		switch request.URL.Path {
+		case "/internal/v1/nodes/enrollment-challenges":
+			if request.Header.Get("Authorization") != "" {
+				t.Error("challenge request carried authorization")
+			}
+			var challengeRequest nodev1.ChallengeRequest
+			if err := json.NewDecoder(request.Body).Decode(&challengeRequest); err != nil {
+				t.Error(err)
+			}
+			if challengeRequest.NodeID != config.NodeID || challengeRequest.IncarnationID != config.NodeIncarnationID ||
+				challengeRequest.Pool != config.Pool || challengeRequest.Attestation != nodev1.AttestationAWSSigV4 {
+				t.Errorf("challenge request = %+v", challengeRequest)
+			}
+			response.Header().Set("Content-Type", "application/json")
+			response.WriteHeader(http.StatusCreated)
+			_, _ = response.Write([]byte(`{"challenge_id":"chal-1","challenge":"challenge-value","expires_at":"2099-01-01T00:00:00Z","protocol_version":"1"}`))
+		case "/internal/v1/nodes/enroll":
+			if request.Header.Get("Authorization") != "" {
+				t.Error("AWS enrollment request carried bootstrap authorization")
+			}
+			if err := json.NewDecoder(request.Body).Decode(&enrollment); err != nil {
+				t.Error(err)
+			}
+			writeTestEnrollment(response)
+		case "/internal/v1/nodes/register":
+			if request.Header.Get("Authorization") != "Bearer test-node-access-token" {
+				t.Error("registration did not carry enrolled credential")
+			}
+			_, _ = response.Write([]byte(`{"status":"registered","protocol_version":"1"}`))
+		default:
+			http.NotFound(response, request)
+		}
+	}))
+	defer server.Close()
+	config.ControlPlaneURL = server.URL
+	client := NewControlClient(server.URL, config.NodeIncarnationID)
+	client.awsProof = builder
+	if err := client.Register(context.Background(), config); err != nil {
+		t.Fatal(err)
+	}
+	if builder.calls != 1 || builder.challenge != "challenge-value" {
+		t.Fatalf("proof builder calls = %d, challenge = %q", builder.calls, builder.challenge)
+	}
+	if enrollment.Attestation.Type != nodev1.AttestationAWSSigV4 || enrollment.Attestation.AWSSigV4 == nil {
+		t.Fatalf("enrollment attestation = %+v", enrollment.Attestation)
+	}
+	if enrollment.Attestation.AWSSigV4.ChallengeID != "chal-1" ||
+		enrollment.Attestation.AWSSigV4.PresignedURL != builder.proof.PresignedURL ||
+		enrollment.Attestation.AWSSigV4.SignedHeaders[awsEnrollmentChallengeHeader][0] != "challenge-value" {
+		t.Fatalf("AWS enrollment proof = %+v", enrollment.Attestation.AWSSigV4)
+	}
+	wantPaths := []string{
+		"/internal/v1/nodes/enrollment-challenges", "/internal/v1/nodes/enroll", "/internal/v1/nodes/register",
+	}
+	if fmt.Sprint(paths) != fmt.Sprint(wantPaths) {
+		t.Fatalf("request paths = %v", paths)
+	}
+}
+
+func TestControlClientBoundsEnrollmentChallengeResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) {
+		response.Header().Set(nodev1.VersionHeader, nodev1.Version)
+		response.WriteHeader(http.StatusCreated)
+		_, _ = response.Write([]byte(strings.Repeat("x", (16<<10)+1)))
+	}))
+	defer server.Close()
+	client := NewControlClient(server.URL, "ninc-test")
+	_, err := client.requestEnrollmentChallenge(context.Background(), enrollmentConfig{
+		nodeID: "node", pool: "pool", mode: nodev1.AttestationAWSSigV4,
+	})
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("error = %v", err)
 	}
 }
