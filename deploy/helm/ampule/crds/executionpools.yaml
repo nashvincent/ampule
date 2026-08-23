@@ -26,6 +26,12 @@ spec:
         - name: Ready
           type: string
           jsonPath: .status.conditions[?(@.type=="Ready")].status
+        - name: Desired
+          type: integer
+          jsonPath: .status.desiredNodes
+        - name: Queued
+          type: integer
+          jsonPath: .status.queuedRequests
       schema:
         openAPIV3Schema:
           type: object
@@ -34,35 +40,166 @@ spec:
             spec:
               type: object
               required: [provider, architecture, limits]
+              x-kubernetes-validations:
+                - rule: "self.provider != 'aws-asg' || has(self.aws)"
+                  message: aws configuration is required for provider aws-asg
+                - rule: "self.provider != 'aws-asg' || has(self.executionProfileRevision)"
+                  message: executionProfileRevision is required for provider aws-asg
+                - rule: "self.provider != 'aws-asg' || self.limits.maxMicroVMsPerNode == 1"
+                  message: AWS v1 supports exactly one microVM per execution node
+                - rule: "!has(self.limits.minNodes) || self.limits.maxNodes >= self.limits.minNodes"
+                  message: maxNodes must be greater than or equal to minNodes
               properties:
                 provider:
                   type: string
-                  enum: [static]
+                  enum: [static, aws-asg]
                 architecture:
                   type: string
                   enum: [amd64, arm64]
+                executionProfileRevision:
+                  type: string
+                  maxLength: 128
+                  pattern: '^sha256:[0-9a-f]{64}$'
                 limits:
                   type: object
                   required: [maxNodes, maxMicroVMsPerNode]
                   properties:
+                    minNodes:
+                      type: integer
+                      minimum: 0
+                      maximum: 500
+                      default: 0
                     maxNodes:
                       type: integer
                       minimum: 0
+                      maximum: 500
                     maxMicroVMsPerNode:
                       type: integer
                       minimum: 1
+                      maximum: 1
                 static:
                   type: object
                   properties:
                     registrationMode:
                       type: string
                       enum: [outbound]
+                aws:
+                  type: object
+                  required:
+                    - accountID
+                    - region
+                    - autoScalingGroupName
+                    - launchTemplateID
+                    - launchTemplateVersion
+                    - admissionPolicyRevision
+                  properties:
+                    accountID:
+                      type: string
+                      pattern: '^[0-9]{12}$'
+                    region:
+                      type: string
+                      pattern: '^[a-z]{2}-[a-z]+-[0-9]+$'
+                    autoScalingGroupName:
+                      type: string
+                      minLength: 1
+                      maxLength: 255
+                    launchTemplateID:
+                      type: string
+                      pattern: '^lt-[0-9a-f]{8,17}$'
+                    launchTemplateVersion:
+                      type: string
+                      pattern: '^[1-9][0-9]{0,9}$'
+                    admissionPolicyRevision:
+                      type: string
+                      minLength: 1
+                      maxLength: 128
+                    scaleDownDelaySeconds:
+                      type: integer
+                      minimum: 30
+                      maximum: 86400
+                      default: 300
+                    registrationGraceSeconds:
+                      type: integer
+                      minimum: 60
+                      maximum: 3600
+                      default: 600
+                    drainDeadlineSeconds:
+                      type: integer
+                      minimum: 60
+                      maximum: 3600
+                      default: 300
             status:
               type: object
               properties:
                 observedGeneration:
                   type: integer
                   format: int64
+                desiredNodes:
+                  type: integer
+                  minimum: 0
+                asgDesiredNodes:
+                  type: integer
+                  minimum: 0
+                asgCurrentNodes:
+                  type: integer
+                  minimum: 0
+                registeredNodes:
+                  type: integer
+                  minimum: 0
+                readyNodes:
+                  type: integer
+                  minimum: 0
+                busyNodes:
+                  type: integer
+                  minimum: 0
+                drainingNodes:
+                  type: integer
+                  minimum: 0
+                queuedRequests:
+                  type: integer
+                  format: int64
+                  minimum: 0
+                idleSince:
+                  type: string
+                  format: date-time
+                lastFreshDemandAt:
+                  type: string
+                  format: date-time
+                lastReconciledAt:
+                  type: string
+                  format: date-time
+                scaleInOperation:
+                  type: object
+                  required: [nodeID, incarnationID, instanceID, phase, startedAt, deadlineAt]
+                  properties:
+                    nodeID: { type: string, maxLength: 128 }
+                    incarnationID: { type: string, maxLength: 128 }
+                    instanceID:
+                      type: string
+                      pattern: '^i-[0-9a-f]{8,17}$'
+                    phase:
+                      type: string
+                      enum:
+                        - retire_pending
+                        - offline_pending
+                        - terminate_decrement_pending
+                        - terminate_replacement_pending
+                        - terminate_decrement_issued
+                        - terminate_replacement_issued
+                    startedAt: { type: string, format: date-time }
+                    deadlineAt: { type: string, format: date-time }
+                unregisteredReplacementOperation:
+                  type: object
+                  required: [instanceID, phase, startedAt, deadlineAt]
+                  properties:
+                    instanceID:
+                      type: string
+                      pattern: '^i-[0-9a-f]{8,17}$'
+                    phase:
+                      type: string
+                      enum: [terminate_pending, terminate_issued]
+                    startedAt: { type: string, format: date-time }
+                    deadlineAt: { type: string, format: date-time }
                 conditions:
                   type: array
                   x-kubernetes-list-type: map

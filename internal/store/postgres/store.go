@@ -368,11 +368,11 @@ func (s *Store) RegisterNode(ctx context.Context, registration NodeRegistration)
 	}
 	defer tx.Rollback()
 	var activeAttemptID, currentIncarnation, currentState, currentPool, currentArchitecture, currentProfileRevision string
-	var drainRequestedAt sql.NullTime
+	var drainRequestedAt, terminationRequestedAt sql.NullTime
 	var lastHeartbeat time.Time
 	err = tx.QueryRowContext(ctx, `
-		SELECT incarnation_id, state, pool, architecture, execution_profile->>'revision', COALESCE(active_attempt_id, ''), drain_requested_at, last_heartbeat_at FROM execution_nodes
-		WHERE id = $1 FOR UPDATE`, registration.ID).Scan(&currentIncarnation, &currentState, &currentPool, &currentArchitecture, &currentProfileRevision, &activeAttemptID, &drainRequestedAt, &lastHeartbeat)
+		SELECT incarnation_id, state, pool, architecture, execution_profile->>'revision', COALESCE(active_attempt_id, ''), drain_requested_at, termination_requested_at, last_heartbeat_at FROM execution_nodes
+		WHERE id = $1 FOR UPDATE`, registration.ID).Scan(&currentIncarnation, &currentState, &currentPool, &currentArchitecture, &currentProfileRevision, &activeAttemptID, &drainRequestedAt, &terminationRequestedAt, &lastHeartbeat)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -387,6 +387,9 @@ func (s *Store) RegisterNode(ctx context.Context, registration NodeRegistration)
 		return tx.Commit()
 	}
 	incarnationChanged := currentIncarnation != registration.IncarnationID
+	if incarnationChanged && terminationRequestedAt.Valid {
+		return fmt.Errorf("%w: execution node %s was retired and cannot register a new incarnation", ErrConflict, registration.ID)
+	}
 	if !incarnationChanged && (currentPool != registration.Pool || currentArchitecture != registration.Architecture || currentProfileRevision != registration.ExecutionProfile.Revision) {
 		return fmt.Errorf("%w: live node incarnation cannot change pool, architecture, or execution profile", ErrConflict)
 	}
@@ -459,6 +462,10 @@ func (s *Store) RegisterNode(ctx context.Context, registration NodeRegistration)
 		INSERT INTO execution_nodes(id, incarnation_id, pool, architecture, execution_profile, state, capacity, last_heartbeat_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, now())
 		ON CONFLICT (id) DO UPDATE SET
+			registered_at = CASE
+				WHEN execution_nodes.incarnation_id <> EXCLUDED.incarnation_id THEN now()
+				ELSE execution_nodes.registered_at
+			END,
 			incarnation_id = EXCLUDED.incarnation_id,
 			pool = EXCLUDED.pool,
 			architecture = EXCLUDED.architecture,

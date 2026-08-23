@@ -6,7 +6,8 @@ spec:
   provider: static
   architecture: arm64
   limits:
+    minNodes: 1
     maxNodes: 1
-    maxMicroVMsPerNode: 4
+    maxMicroVMsPerNode: 1
   static:
     registrationMode: outbound

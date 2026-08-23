@@ -130,6 +130,227 @@ func TestNodePoolAuthorizationPostgres(t *testing.T) {
 	}
 }
 
+func TestOperatorNodeRetirementFencePostgres(t *testing.T) {
+	store := openIntegrationStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	registration := integrationRegistration(t, "node_operator_retirement")
+	registration.Pool = "pool-retirement"
+	if err := store.RegisterNode(ctx, registration); err != nil {
+		t.Fatal(err)
+	}
+
+	const concurrentRetires = 8
+	errorsFound := make(chan error, concurrentRetires)
+	var workers sync.WaitGroup
+	for range concurrentRetires {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			errorsFound <- store.RetireExecutionNode(ctx, registration.ID, registration.IncarnationID)
+		}()
+	}
+	workers.Wait()
+	close(errorsFound)
+	for err := range errorsFound {
+		if err != nil {
+			t.Fatalf("concurrent retirement: %v", err)
+		}
+	}
+
+	inventory, err := store.ListExecutionNodes(ctx, registration.Pool, MaxNodeInventoryRows, capacity.NodeInventoryTarget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inventory.Items) != 1 || inventory.Items[0].State != "draining" || inventory.Items[0].Active ||
+		inventory.Items[0].TerminationRequestedAt == nil || inventory.Items[0].DrainRequestedAt == nil {
+		t.Fatalf("retired inventory = %+v", inventory.Items)
+	}
+
+	// The current agent may repeat registration, but the durable drain fence is
+	// retained and it cannot return to placement.
+	if err := store.RegisterNode(ctx, registration); err != nil {
+		t.Fatalf("same-incarnation registration was not idempotent: %v", err)
+	}
+	inventory, err = store.ListExecutionNodes(ctx, registration.Pool, MaxNodeInventoryRows, capacity.NodeInventoryTarget{})
+	if err != nil || inventory.Items[0].State != "draining" || inventory.Items[0].TerminationRequestedAt == nil {
+		t.Fatalf("same-incarnation registration cleared retirement: %+v, %v", inventory.Items, err)
+	}
+
+	newIncarnation := registration
+	newIncarnation.IncarnationID = "ninc_replacement"
+	if err := store.RegisterNode(ctx, newIncarnation); !errors.Is(err, ErrConflict) {
+		t.Fatalf("retired node ID accepted a new incarnation: %v", err)
+	}
+	if err := store.OfflineRetiredExecutionNode(ctx, registration.ID, registration.IncarnationID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.OfflineRetiredExecutionNode(ctx, registration.ID, registration.IncarnationID); err != nil {
+		t.Fatalf("repeated offline action was not idempotent: %v", err)
+	}
+	liveRegistration := integrationRegistration(t, "node_operator_live")
+	liveRegistration.Pool = registration.Pool
+	if err := store.RegisterNode(ctx, liveRegistration); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE execution_nodes SET registered_at = now() - interval '1 hour' WHERE id = $1`, liveRegistration.ID); err != nil {
+		t.Fatal(err)
+	}
+	newestLiveRegistration := integrationRegistration(t, "node_operator_live_newest")
+	newestLiveRegistration.Pool = registration.Pool
+	if err := store.RegisterNode(ctx, newestLiveRegistration); err != nil {
+		t.Fatal(err)
+	}
+	// Offline history is excluded from the operational inventory unless the
+	// caller pins the exact recovery target. Live nodes are newest-first.
+	inventory, err = store.ListExecutionNodes(ctx, registration.Pool, 2, capacity.NodeInventoryTarget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inventory.Items) != 2 || inventory.Items[0].NodeID != newestLiveRegistration.ID ||
+		inventory.Items[1].NodeID != liveRegistration.ID || inventory.Items[0].State == "offline" ||
+		inventory.Items[0].RegisteredAt.IsZero() {
+		t.Fatalf("bounded inventory did not prioritize live node: %+v", inventory.Items)
+	}
+	if inventory.Truncated {
+		t.Fatal("irrelevant offline history made operational inventory incomplete")
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		UPDATE execution_nodes SET termination_requested_at = now() - interval '3 hours'
+		WHERE id = $1`, registration.ID); err != nil {
+		t.Fatal(err)
+	}
+	inventory, err = store.ListExecutionNodes(ctx, registration.Pool, MaxNodeInventoryRows, capacity.NodeInventoryTarget{
+		NodeID: registration.ID, IncarnationID: registration.IncarnationID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inventory.Items) != 3 || inventory.Items[0].NodeID != newestLiveRegistration.ID ||
+		inventory.Items[1].NodeID != liveRegistration.ID || inventory.Items[2].NodeID != registration.ID {
+		t.Fatalf("durable retirement tombstone was lost from recovery inventory: %+v", inventory.Items)
+	}
+	if err := store.RegisterNode(ctx, newIncarnation); !errors.Is(err, ErrConflict) {
+		t.Fatalf("offline retirement tombstone accepted a new incarnation: %v", err)
+	}
+	if err := store.RetireExecutionNode(ctx, registration.ID, "ninc_stale"); !errors.Is(err, ErrStaleIncarnation) {
+		t.Fatalf("stale retirement error = %v", err)
+	}
+
+	activeNode := integrationRegistration(t, "node_operator_active")
+	if err := store.RegisterNode(ctx, activeNode); err != nil {
+		t.Fatal(err)
+	}
+	session, err := store.CreateSession(ctx, "ses_operator_active", "operator-active-session", "raw-process", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateRequest(ctx, "req_operator_active", session.ID, "operator-active-request", []byte(`{"argv":["true"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ScheduleOne(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RetireExecutionNode(ctx, activeNode.ID, activeNode.IncarnationID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.OfflineRetiredExecutionNode(ctx, activeNode.ID, activeNode.IncarnationID); !errors.Is(err, ErrConflict) {
+		t.Fatalf("active retired node was offlined: %v", err)
+	}
+}
+
+func TestOperationalNodeInventoryPinsOnlyExactOfflineRecoveryTargetPostgres(t *testing.T) {
+	store := openIntegrationStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	live := integrationRegistration(t, "node_inventory_live")
+	live.Pool = "pool-inventory-history"
+	if err := store.RegisterNode(ctx, live); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO execution_nodes(
+			id, incarnation_id, pool, architecture, execution_profile, state,
+			capacity, active_attempt_id, last_heartbeat_at, registered_at,
+			drain_requested_at, drained_at, termination_requested_at
+		)
+		SELECT
+			'node_inventory_history_' || series,
+			'ninc_inventory_history_' || series,
+			pool, architecture, execution_profile, 'offline', capacity, NULL,
+			now() - interval '2 days', now() - interval '2 days',
+			now() - interval '2 days', now() - interval '2 days', now() - interval '2 days'
+		FROM execution_nodes CROSS JOIN generate_series(1, 501) AS series
+		WHERE id = $1`, live.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	inventory, err := store.ListExecutionNodes(ctx, live.Pool, MaxNodeInventoryRows, capacity.NodeInventoryTarget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inventory.Truncated || len(inventory.Items) != 1 || inventory.Items[0].NodeID != live.ID {
+		t.Fatalf("operational inventory was poisoned by history: %+v", inventory)
+	}
+
+	target := capacity.NodeInventoryTarget{
+		NodeID: "node_inventory_history_501", IncarnationID: "ninc_inventory_history_501",
+	}
+	inventory, err = store.ListExecutionNodes(ctx, live.Pool, MaxNodeInventoryRows, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inventory.Truncated || len(inventory.Items) != 2 || inventory.Items[0].NodeID != live.ID ||
+		inventory.Items[1].NodeID != target.NodeID || inventory.Items[1].IncarnationID != target.IncarnationID ||
+		inventory.Items[1].State != "offline" || inventory.Items[1].TerminationRequestedAt == nil {
+		t.Fatalf("exact recovery target inventory = %+v", inventory)
+	}
+}
+
+func TestRetireOfflineUntombstonedNodePreservesOfflinePostgres(t *testing.T) {
+	store := openIntegrationStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	registration := integrationRegistration(t, "node_offline_retire_recovery")
+	registration.Pool = "pool-offline-retire-recovery"
+	if err := store.RegisterNode(ctx, registration); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		UPDATE execution_nodes
+		SET state = 'offline', drain_requested_at = NULL, drained_at = now(), termination_requested_at = NULL
+		WHERE id = $1 AND incarnation_id = $2`, registration.ID, registration.IncarnationID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RetireExecutionNode(ctx, registration.ID, registration.IncarnationID); err != nil {
+		t.Fatal(err)
+	}
+
+	var state string
+	var drainRequestedAt, terminationRequestedAt sql.NullTime
+	if err := store.db.QueryRowContext(ctx, `
+		SELECT state, drain_requested_at, termination_requested_at
+		FROM execution_nodes WHERE id = $1 AND incarnation_id = $2`,
+		registration.ID, registration.IncarnationID,
+	).Scan(&state, &drainRequestedAt, &terminationRequestedAt); err != nil {
+		t.Fatal(err)
+	}
+	if state != "offline" || !drainRequestedAt.Valid || !terminationRequestedAt.Valid {
+		t.Fatalf("recovered retirement state=%q drain=%v termination=%v", state, drainRequestedAt, terminationRequestedAt)
+	}
+	inventory, err := store.ListExecutionNodes(ctx, registration.Pool, MaxNodeInventoryRows, capacity.NodeInventoryTarget{
+		NodeID: registration.ID, IncarnationID: registration.IncarnationID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inventory.Items) != 1 || inventory.Items[0].State != "offline" || inventory.Items[0].TerminationRequestedAt == nil {
+		t.Fatalf("recovered offline retirement inventory = %+v", inventory)
+	}
+}
+
 func TestPortableCheckpointMigrationRetiresAmbiguousLegacyRowsPostgres(t *testing.T) {
 	store := openIsolatedIntegrationStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

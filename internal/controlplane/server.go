@@ -5,8 +5,10 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/ampule-project/ampule/internal/capacity"
 	"github.com/ampule-project/ampule/internal/modelaccess"
 	"github.com/ampule-project/ampule/internal/nodeauth"
+	"github.com/ampule-project/ampule/internal/operatorauth"
 	"github.com/ampule-project/ampule/internal/store/postgres"
 	"github.com/ampule-project/ampule/internal/telemetry"
 )
@@ -14,22 +16,39 @@ import (
 const maxBodyBytes = 1 << 20
 
 type Server struct {
-	store              *postgres.Store
-	logger             *slog.Logger
-	modelRoutes        *modelaccess.Catalog
-	metrics            *telemetry.ControlMetrics
-	nodeAuth           *nodeauth.Service
-	nodePoolAuthorizer func(context.Context, string, string, string) error
+	store                  *postgres.Store
+	logger                 *slog.Logger
+	modelRoutes            *modelaccess.Catalog
+	metrics                *telemetry.ControlMetrics
+	nodeAuth               *nodeauth.Service
+	operatorCredential     *operatorauth.Credential
+	nodePoolAuthorizer     func(context.Context, string, string, string) error
+	operatorNodeList       func(context.Context, string, int, capacity.NodeInventoryTarget) (capacity.NodeInventory, error)
+	operatorNodeRetire     func(context.Context, string, string) error
+	operatorNodeOffline    func(context.Context, string, string) error
+	operatorAWSFleetPolicy func(string) (capacity.AWSFleetPolicyIdentity, bool)
 }
 
 func New(store *postgres.Store, logger *slog.Logger, modelRoutes *modelaccess.Catalog) *Server {
-	return &Server{store: store, logger: logger, modelRoutes: modelRoutes, metrics: telemetry.NewControl(store)}
+	server := &Server{store: store, logger: logger, modelRoutes: modelRoutes, metrics: telemetry.NewControl(store)}
+	if store != nil {
+		server.operatorNodeList = store.ListExecutionNodes
+		server.operatorNodeRetire = store.RetireExecutionNode
+		server.operatorNodeOffline = store.OfflineRetiredExecutionNode
+	}
+	return server
 }
 
-func NewAuthenticated(store *postgres.Store, logger *slog.Logger, modelRoutes *modelaccess.Catalog, auth *nodeauth.Service) *Server {
+func NewAuthenticated(store *postgres.Store, logger *slog.Logger, modelRoutes *modelaccess.Catalog, auth *nodeauth.Service, operatorCredentials ...*operatorauth.Credential) *Server {
 	server := New(store, logger, modelRoutes)
 	server.nodeAuth = auth
 	server.nodePoolAuthorizer = store.AuthorizeNodePoolIfRegistered
+	if auth != nil {
+		server.operatorAWSFleetPolicy = auth.AWSFleetPolicyIdentity
+	}
+	if len(operatorCredentials) != 0 {
+		server.operatorCredential = operatorCredentials[0]
+	}
 	return server
 }
 
@@ -80,6 +99,9 @@ func (s *Server) OpsHandler() http.Handler {
 		mux.Handle("GET /metrics", s.metrics.Handler())
 	}
 	mux.HandleFunc("GET /internal/v1/capacity/demand", s.capacityDemand)
+	mux.HandleFunc("GET /internal/v1/capacity/nodes", s.requireOperatorCredential(s.operatorNodeInventory))
+	mux.HandleFunc("POST /internal/v1/capacity/node-actions", s.requireOperatorCredential(s.operatorNodeAction))
+	mux.HandleFunc("GET /internal/v1/capacity/aws-fleet-policy", s.requireOperatorCredential(s.operatorAWSFleetPolicyIdentity))
 	return requestLogger(s.logger, mux)
 }
 

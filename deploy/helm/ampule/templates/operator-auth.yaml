@@ -1,0 +1,23 @@
+{{- if not .Values.operator.credentials.existingSecret }}
+{{- $secretName := "ampule-operator-auth" }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $secretName }}
+{{- $credential := .Values.operator.credentials.credential }}
+{{- if and (eq $credential "") $existing }}
+  {{- $encoded := index $existing.data "credential" | default "" }}
+  {{- if ne $encoded "" }}
+    {{- $credential = $encoded | b64dec }}
+  {{- end }}
+{{- end }}
+{{- if eq $credential "" }}
+  {{- $credential = randAlphaNum 48 }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secretName }}
+  labels:
+    {{- include "ampule.labels" . | nindent 4 }}
+type: Opaque
+data:
+  credential: {{ $credential | b64enc | quote }}
+{{- end }}

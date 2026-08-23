@@ -54,6 +54,8 @@ spec:
               value: {{ and .Values.localDevelopment.enabled .Values.localDevelopment.nodeApi.allowInsecure | quote }}
             - name: AMPULE_NODE_SIGNING_KEYS_PATH
               value: /etc/ampule/node-auth/signing-keys.json
+            - name: AMPULE_OPERATOR_CREDENTIAL_PATH
+              value: /etc/ampule/operator-auth/credential
             {{- if .Values.localDevelopment.enabled }}
             - name: AMPULE_NODE_BOOTSTRAP_SECRET_PATH
               value: /etc/ampule/node-auth/bootstrap-secret
@@ -64,6 +66,9 @@ spec:
               readOnly: true
             - name: node-auth
               mountPath: /etc/ampule/node-auth
+              readOnly: true
+            - name: operator-auth
+              mountPath: /etc/ampule/operator-auth
               readOnly: true
           readinessProbe:
             httpGet: { path: /readyz, port: http }
@@ -93,6 +98,13 @@ spec:
               - key: bootstrap-secret
                 path: bootstrap-secret
               {{- end }}
+        - name: operator-auth
+          secret:
+            secretName: {{ include "ampule.operatorAuthSecretName" . }}
+            defaultMode: 0440
+            items:
+              - key: credential
+                path: credential
 ---
 apiVersion: v1
 kind: Service

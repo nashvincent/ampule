@@ -1,0 +1,133 @@
+package postgres
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/ampule-project/ampule/internal/capacity"
+)
+
+const MaxNodeInventoryRows = 500
+
+func validInfrastructureIdentity(value string) bool {
+	return strings.TrimSpace(value) != "" && len(value) <= 128 && !strings.ContainsAny(value, "\r\n\x00")
+}
+
+func (s *Store) ListExecutionNodes(ctx context.Context, pool string, limit int, target capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
+	if !validInfrastructureIdentity(pool) {
+		return capacity.NodeInventory{}, fmt.Errorf("invalid execution pool")
+	}
+	if limit <= 0 || limit > MaxNodeInventoryRows {
+		return capacity.NodeInventory{}, fmt.Errorf("node inventory limit must be between 1 and %d", MaxNodeInventoryRows)
+	}
+	hasTarget := target.NodeID != "" || target.IncarnationID != ""
+	if hasTarget && (!validInfrastructureIdentity(target.NodeID) || !validInfrastructureIdentity(target.IncarnationID)) {
+		return capacity.NodeInventory{}, fmt.Errorf("invalid node inventory target")
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, incarnation_id, pool, state, active_attempt_id IS NOT NULL,
+		       execution_profile->>'revision', registered_at, last_heartbeat_at,
+		       drain_requested_at, termination_requested_at
+		FROM execution_nodes
+		WHERE pool = $1
+		  AND (
+		    state <> 'offline'
+		    OR ($3 <> '' AND id = $3 AND incarnation_id = $4)
+		  )
+		ORDER BY (state = 'offline'), termination_requested_at DESC NULLS LAST, registered_at DESC, id, incarnation_id
+		LIMIT $2 + 1`, pool, limit, target.NodeID, target.IncarnationID)
+	if err != nil {
+		return capacity.NodeInventory{}, fmt.Errorf("query node inventory: %w", err)
+	}
+	defer rows.Close()
+	result := capacity.NodeInventory{Items: make([]capacity.NodeInventoryItem, 0)}
+	for rows.Next() {
+		var item capacity.NodeInventoryItem
+		var drain, termination sql.NullTime
+		if err := rows.Scan(
+			&item.NodeID, &item.IncarnationID, &item.Pool, &item.State, &item.Active,
+			&item.ProfileRevision, &item.RegisteredAt, &item.LastHeartbeatAt, &drain, &termination,
+		); err != nil {
+			return capacity.NodeInventory{}, err
+		}
+		item.RegisteredAt = item.RegisteredAt.UTC()
+		item.LastHeartbeatAt = item.LastHeartbeatAt.UTC()
+		if drain.Valid {
+			value := drain.Time.UTC()
+			item.DrainRequestedAt = &value
+		}
+		if termination.Valid {
+			value := termination.Time.UTC()
+			item.TerminationRequestedAt = &value
+		}
+		if len(result.Items) == limit {
+			result.Truncated = true
+			continue
+		}
+		result.Items = append(result.Items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return capacity.NodeInventory{}, err
+	}
+	return result, nil
+}
+
+// RetireExecutionNode creates a durable retirement tombstone and immediately
+// removes the exact incarnation from placement. Repeating the same action is
+// idempotent.
+func (s *Store) RetireExecutionNode(ctx context.Context, nodeID, incarnationID string) error {
+	if !validInfrastructureIdentity(nodeID) || !validInfrastructureIdentity(incarnationID) {
+		return fmt.Errorf("invalid node identity")
+	}
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE execution_nodes
+		SET state = CASE WHEN state = 'offline' THEN 'offline' ELSE 'draining' END,
+		    drain_requested_at = COALESCE(drain_requested_at, now()),
+		    termination_requested_at = COALESCE(termination_requested_at, now()),
+		    drained_at = CASE WHEN active_attempt_id IS NULL THEN COALESCE(drained_at, now()) ELSE NULL END,
+		    updated_at = now()
+		WHERE id = $1 AND incarnation_id = $2`, nodeID, incarnationID)
+	if err != nil {
+		return err
+	}
+	if rows, _ := result.RowsAffected(); rows == 0 {
+		return nodeFenceError(ctx, s.db, nodeID, incarnationID)
+	}
+	return nil
+}
+
+// OfflineRetiredExecutionNode marks a retired incarnation offline only after
+// its active attempt has left. It cannot be used as a generic node mutation.
+func (s *Store) OfflineRetiredExecutionNode(ctx context.Context, nodeID, incarnationID string) error {
+	if !validInfrastructureIdentity(nodeID) || !validInfrastructureIdentity(incarnationID) {
+		return fmt.Errorf("invalid node identity")
+	}
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE execution_nodes
+		SET state = 'offline', drained_at = COALESCE(drained_at, now()), updated_at = now()
+		WHERE id = $1 AND incarnation_id = $2
+		  AND termination_requested_at IS NOT NULL
+		  AND state IN ('draining', 'offline')
+		  AND active_attempt_id IS NULL`, nodeID, incarnationID)
+	if err != nil {
+		return err
+	}
+	if rows, _ := result.RowsAffected(); rows != 0 {
+		return nil
+	}
+	var currentIncarnation string
+	err = s.db.QueryRowContext(ctx, `SELECT incarnation_id FROM execution_nodes WHERE id = $1`, nodeID).Scan(&currentIncarnation)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if currentIncarnation != incarnationID {
+		return fmt.Errorf("%w: execution node %s incarnation is stale", ErrStaleIncarnation, nodeID)
+	}
+	return ErrConflict
+}

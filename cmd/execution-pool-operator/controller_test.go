@@ -1,0 +1,364 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/ampule-project/ampule/internal/awsasg"
+	"github.com/ampule-project/ampule/internal/capacity"
+	"github.com/ampule-project/ampule/internal/executionpool"
+)
+
+const testProfile = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+type fakePoolStore struct {
+	pools    []executionPool
+	patches  []executionPoolStatus
+	events   *[]string
+	patchErr error
+}
+
+func (f *fakePoolStore) listPools(context.Context) ([]executionPool, error) { return f.pools, nil }
+func (f *fakePoolStore) patchStatus(_ context.Context, metadata objectMeta, status executionPoolStatus) (executionPool, error) {
+	f.patches = append(f.patches, status)
+	if f.events != nil {
+		*f.events = append(*f.events, "status:"+operationPhase(status))
+	}
+	if f.patchErr != nil {
+		return executionPool{}, f.patchErr
+	}
+	metadata.ResourceVersion += "next"
+	return executionPool{Metadata: metadata, Status: status}, nil
+}
+
+func TestStatusConflictPreventsExternalMutation(t *testing.T) {
+	now := time.Now().UTC()
+	kube := &fakePoolStore{pools: []executionPool{awsPool("pool-a")}, patchErr: errors.New("Kubernetes returned 409 Conflict")}
+	cap := &fakeCapacityAPI{snapshotValue: capacity.Snapshot{GeneratedAt: now, Items: []capacity.Demand{{ExecutionPool: "pool-a", ExecutionProfile: capacity.UnassignedProfile, QueuedRequests: 1}}}}
+	asg := &fakeASGAPI{group: awsGroup(0)}
+	op := testOperator(kube, cap, asg)
+	if err := op.reconcile(context.Background()); err == nil {
+		t.Fatal("expected status conflict")
+	}
+	if len(asg.desired) != 0 || len(asg.terminations) != 0 || len(cap.actions) != 0 {
+		t.Fatalf("external mutation occurred after status conflict: desired=%v terminate=%v nodes=%v", asg.desired, asg.terminations, cap.actions)
+	}
+}
+
+type fakeCapacityAPI struct {
+	snapshotValue capacity.Snapshot
+	snapshotErr   error
+	inventory     capacity.NodeInventory
+	policy        capacity.AWSFleetPolicyIdentity
+	policyErr     error
+	actions       []capacity.NodeActionRequest
+	targets       []*capacity.NodeInventoryTarget
+	events        *[]string
+}
+
+func (f *fakeCapacityAPI) snapshot(context.Context) (capacity.Snapshot, error) {
+	return f.snapshotValue, f.snapshotErr
+}
+func (f *fakeCapacityAPI) nodes(_ context.Context, _ string, target *capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
+	if target == nil {
+		f.targets = append(f.targets, nil)
+	} else {
+		value := *target
+		f.targets = append(f.targets, &value)
+	}
+	return f.inventory, nil
+}
+func (f *fakeCapacityAPI) fleetPolicy(_ context.Context, pool string) (capacity.AWSFleetPolicyIdentity, error) {
+	if f.policyErr != nil {
+		return capacity.AWSFleetPolicyIdentity{}, f.policyErr
+	}
+	if f.policy.Pool != "" {
+		return f.policy, nil
+	}
+	return testFleetPolicy(pool), nil
+}
+func (f *fakeCapacityAPI) nodeAction(_ context.Context, action capacity.NodeActionRequest) error {
+	f.actions = append(f.actions, action)
+	if f.events != nil {
+		*f.events = append(*f.events, "node:"+string(action.Action))
+	}
+	return nil
+}
+
+type fakeASGAPI struct {
+	group        awsasg.Group
+	describeErr  error
+	desired      []int32
+	terminations []string
+	events       *[]string
+}
+
+func (f *fakeASGAPI) Describe(context.Context, awsasg.Config) (awsasg.Group, error) {
+	return f.group, f.describeErr
+}
+func (f *fakeASGAPI) SetDesired(_ context.Context, _ awsasg.Config, target int32) error {
+	f.desired = append(f.desired, target)
+	if f.events != nil {
+		*f.events = append(*f.events, "desired")
+	}
+	return nil
+}
+func (f *fakeASGAPI) Terminate(_ context.Context, _ awsasg.Config, instance string, decrement bool) error {
+	f.terminations = append(f.terminations, instance)
+	if f.events != nil {
+		*f.events = append(*f.events, "terminate")
+	}
+	return nil
+}
+
+func TestScaleOutPersistsStatusBeforeAWSMutation(t *testing.T) {
+	now := time.Now().UTC()
+	events := []string{}
+	kube := &fakePoolStore{pools: []executionPool{awsPool("pool-a")}, events: &events}
+	cap := &fakeCapacityAPI{snapshotValue: capacity.Snapshot{GeneratedAt: now, Items: []capacity.Demand{{ExecutionPool: "pool-a", ExecutionProfile: capacity.UnassignedProfile, QueuedRequests: 1}}}}
+	asg := &fakeASGAPI{group: awsGroup(0), events: &events}
+	op := testOperator(kube, cap, asg)
+
+	if err := op.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(asg.desired, []int32{1}) {
+		t.Fatalf("desired mutations = %v", asg.desired)
+	}
+	if !reflect.DeepEqual(events, []string{"status:", "desired"}) {
+		t.Fatalf("event order = %v", events)
+	}
+	if !op.ready.Load() {
+		t.Fatal("operator did not become ready after listing pools")
+	}
+}
+
+func TestTerminationPersistsPendingThenIssued(t *testing.T) {
+	now := time.Now().UTC()
+	nodeID := "aws/aws/123456789012/us-east-1/i-0123456789abcdef0"
+	incarnation := "ninc-1"
+	events := []string{}
+	pool := awsPool("pool-a")
+	pool.Status.ObservedGeneration = pool.Metadata.Generation
+	pool.Status.LastFreshDemandAt = ptrTime(now.Add(-time.Second))
+	pool.Status.ScaleInOperation = &scaleInOperationStatus{
+		NodeID: nodeID, IncarnationID: incarnation, InstanceID: "i-0123456789abcdef0",
+		Phase: string(executionpool.ScaleInOfflinePending), StartedAt: now.Add(-time.Minute), DeadlineAt: now.Add(time.Minute),
+	}
+	kube := &fakePoolStore{pools: []executionPool{pool}, events: &events}
+	retired := now.Add(-time.Minute)
+	cap := &fakeCapacityAPI{
+		snapshotValue: capacity.Snapshot{GeneratedAt: now},
+		inventory: capacity.NodeInventory{Items: []capacity.NodeInventoryItem{{
+			NodeID: nodeID, IncarnationID: incarnation, Pool: "pool-a", State: "offline",
+			ProfileRevision: testProfile, RegisteredAt: now.Add(-time.Hour), LastHeartbeatAt: now,
+			TerminationRequestedAt: &retired,
+		}}},
+	}
+	asg := &fakeASGAPI{group: awsGroup(1), events: &events}
+	op := testOperator(kube, cap, asg)
+
+	if err := op.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"status:terminate_decrement_pending", "terminate", "status:terminate_decrement_issued"}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("event order = %v, want %v", events, want)
+	}
+	if !reflect.DeepEqual(asg.terminations, []string{"i-0123456789abcdef0"}) {
+		t.Fatalf("terminations = %v", asg.terminations)
+	}
+	if len(cap.targets) != 1 || cap.targets[0] == nil || cap.targets[0].NodeID != nodeID || cap.targets[0].IncarnationID != incarnation {
+		t.Fatalf("inventory recovery target = %+v", cap.targets)
+	}
+}
+
+func TestOperationSpecChangedRemainsHeldAcrossReconciliationPasses(t *testing.T) {
+	now := time.Now().UTC()
+	pool := awsPool("pool-a")
+	pool.Metadata.Generation = 2
+	pool.Status.ObservedGeneration = 1
+	pool.Status.LastFreshDemandAt = ptrTime(now.Add(-time.Second))
+	pool.Status.ScaleInOperation = &scaleInOperationStatus{
+		NodeID: "aws/aws/123456789012/us-east-1/i-0123456789abcdef0", IncarnationID: "ninc-1",
+		InstanceID: "i-0123456789abcdef0", Phase: string(executionpool.ScaleInOfflinePending),
+		StartedAt: now.Add(-time.Minute), DeadlineAt: now.Add(time.Minute),
+	}
+	kube := &fakePoolStore{}
+	cap := &fakeCapacityAPI{snapshotValue: capacity.Snapshot{GeneratedAt: now}}
+	asg := &fakeASGAPI{group: awsGroup(1)}
+	op := testOperator(kube, cap, asg)
+
+	for pass := 1; pass <= 2; pass++ {
+		if err := op.reconcilePool(context.Background(), pool, cap.snapshotValue, nil); err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+		if got := kube.patches[len(kube.patches)-1]; got.ObservedGeneration != 1 {
+			t.Fatalf("pass %d advanced observedGeneration to %d", pass, got.ObservedGeneration)
+		} else {
+			pool.Status = got
+		}
+	}
+
+	if len(asg.desired) != 0 || len(asg.terminations) != 0 || len(cap.actions) != 0 {
+		t.Fatalf("held operation resumed: desired=%v terminate=%v nodes=%v", asg.desired, asg.terminations, cap.actions)
+	}
+	if len(kube.patches) != 2 {
+		t.Fatalf("status patches = %d, want one hold patch per pass", len(kube.patches))
+	}
+	for index, status := range kube.patches {
+		if len(status.Conditions) != 1 || status.Conditions[0].Reason != "OperationSpecChanged" {
+			t.Fatalf("pass %d status = %+v", index+1, status)
+		}
+	}
+}
+
+func TestUnregisteredInstanceReplacementPersistsPendingThenIssued(t *testing.T) {
+	now := time.Now().UTC()
+	events := []string{}
+	kube := &fakePoolStore{pools: []executionPool{awsPool("pool-a")}, events: &events}
+	cap := &fakeCapacityAPI{snapshotValue: capacity.Snapshot{GeneratedAt: now, Items: []capacity.Demand{{ExecutionPool: "pool-a", ExecutionProfile: capacity.UnassignedProfile, QueuedRequests: 1}}}}
+	asg := &fakeASGAPI{group: awsGroup(1), events: &events}
+	op := testOperator(kube, cap, asg)
+	if err := op.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"status:terminate_pending", "terminate", "status:terminate_issued"}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("event order = %v, want %v", events, want)
+	}
+	if !reflect.DeepEqual(asg.terminations, []string{"i-0123456789abcdef0"}) {
+		t.Fatalf("terminations = %v", asg.terminations)
+	}
+}
+
+func TestPoolFailureDoesNotStarveLaterStaticPool(t *testing.T) {
+	now := time.Now().UTC()
+	kube := &fakePoolStore{pools: []executionPool{awsPool("broken"), {Metadata: objectMeta{Name: "local", Generation: 1}, Spec: executionPoolSpec{Provider: "static"}}}}
+	cap := &fakeCapacityAPI{snapshotValue: capacity.Snapshot{GeneratedAt: now}}
+	asg := &fakeASGAPI{describeErr: errors.New("AWS unavailable")}
+	op := testOperator(kube, cap, asg)
+
+	if err := op.reconcile(context.Background()); err == nil {
+		t.Fatal("expected partial reconciliation error")
+	}
+	if len(kube.patches) != 2 {
+		t.Fatalf("status patches = %d, want both pools", len(kube.patches))
+	}
+	if kube.patches[1].Conditions[0].Reason != "StaticProviderConfigured" {
+		t.Fatalf("later pool not reconciled: %+v", kube.patches[1])
+	}
+}
+
+func TestTruncatedInventoryHoldsWithoutAWSMutation(t *testing.T) {
+	now := time.Now().UTC()
+	kube := &fakePoolStore{pools: []executionPool{awsPool("pool-a")}}
+	cap := &fakeCapacityAPI{snapshotValue: capacity.Snapshot{GeneratedAt: now}, inventory: capacity.NodeInventory{Truncated: true}}
+	asg := &fakeASGAPI{group: awsGroup(0)}
+	op := testOperator(kube, cap, asg)
+	if err := op.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(asg.desired) != 0 || len(asg.terminations) != 0 || len(cap.actions) != 0 {
+		t.Fatal("truncated inventory caused an external mutation")
+	}
+	if len(kube.patches) != 1 || kube.patches[0].Conditions[0].Reason != "NodeInventoryTruncated" {
+		t.Fatalf("status = %+v", kube.patches)
+	}
+}
+
+func TestPlannerDemandSeparatesCompatibleAndMismatchedProfiles(t *testing.T) {
+	now := time.Now().UTC()
+	result := plannerDemand(capacity.Snapshot{GeneratedAt: now, Items: []capacity.Demand{
+		{ExecutionPool: "pool", ExecutionProfile: capacity.UnassignedProfile, QueuedRequests: 2},
+		{ExecutionPool: "pool", ExecutionProfile: testProfile, QueuedRequests: 3, ImmediatelyEligibleSlots: 1, Attempts: capacity.AttemptCounts{Running: 1}},
+		{ExecutionPool: "pool", ExecutionProfile: "old", QueuedRequests: 4, Attempts: capacity.AttemptCounts{Checkpointing: 1}},
+		{ExecutionPool: "other", ExecutionProfile: testProfile, QueuedRequests: 99},
+	}}, "pool", testProfile)
+	if result.Queued != 5 || result.EligibleSlots != 1 || result.Active.Total() != 2 || result.ProfileMismatches != 5 {
+		t.Fatalf("unexpected aggregate: %+v", result)
+	}
+}
+
+func TestFleetPolicyMismatchHoldsBeforeAWS(t *testing.T) {
+	now := time.Now().UTC()
+	kube := &fakePoolStore{pools: []executionPool{awsPool("pool-a")}}
+	policy := testFleetPolicy("pool-a")
+	policy.CatalogRevision = "different-policy"
+	cap := &fakeCapacityAPI{snapshotValue: capacity.Snapshot{GeneratedAt: now}, policy: policy}
+	asg := &fakeASGAPI{group: awsGroup(0)}
+	op := testOperator(kube, cap, asg)
+	if err := op.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(asg.desired) != 0 || len(asg.terminations) != 0 {
+		t.Fatal("fleet policy mismatch reached AWS")
+	}
+	if len(kube.patches) != 1 || kube.patches[0].Conditions[0].Reason != "FleetPolicyMismatch" {
+		t.Fatalf("status = %+v", kube.patches)
+	}
+}
+
+func TestAWSInstanceIDRequiresExactCanonicalIdentity(t *testing.T) {
+	group := executionpool.AWSGroupIdentity{Partition: "aws", AccountID: "123456789012", Region: "us-east-1"}
+	tests := map[string]string{
+		"aws/aws/123456789012/us-east-1/i-0123456789abcdef0": "i-0123456789abcdef0",
+		"aws/aws/999999999999/us-east-1/i-0123456789abcdef0": "",
+		"aws/aws/123456789012/us-west-2/i-0123456789abcdef0": "",
+		"aws/aws/123456789012/us-east-1/i-NOTHEX":            "",
+		"aws/aws/123456789012/us-east-1/i-01234567/extra":    "",
+	}
+	for input, want := range tests {
+		if got := awsInstanceID(input, group); got != want {
+			t.Errorf("awsInstanceID(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func awsPool(name string) executionPool {
+	return executionPool{
+		Metadata: objectMeta{Name: name, Generation: 1},
+		Spec: executionPoolSpec{
+			Provider: "aws-asg", Architecture: "amd64", ExecutionProfileRevision: testProfile,
+			Limits: executionPoolLimits{MaxNodes: 3, MaxMicroVMsPerNode: 1},
+			AWS:    &executionPoolAWS{AccountID: "123456789012", Region: "us-east-1", AutoScalingGroupName: "ampule-pool-a", LaunchTemplateID: "lt-0123456789abcdef0", LaunchTemplateVersion: "1", AdmissionPolicyRevision: "policy-v1", ScaleDownDelaySeconds: 300, RegistrationGraceSeconds: 600, DrainDeadlineSeconds: 300},
+		},
+	}
+}
+
+func awsGroup(desired int32) awsasg.Group {
+	group := awsasg.Group{DesiredCapacity: desired, MaxSize: 3}
+	if desired > 0 {
+		group.Instances = []awsasg.Instance{{ID: "i-0123456789abcdef0", Lifecycle: "InService", Health: "Healthy", ProtectedFromScaleIn: true, LaunchTime: time.Now().UTC().Add(-time.Hour)}}
+	}
+	return group
+}
+
+func testFleetPolicy(pool string) capacity.AWSFleetPolicyIdentity {
+	return capacity.AWSFleetPolicyIdentity{
+		CatalogRevision: "policy-v1", Pool: pool, Partition: "aws", AccountID: "123456789012",
+		Region: "us-east-1", AutoScalingGroup: "ampule-pool-a",
+		LaunchTemplateID: "lt-0123456789abcdef0", LaunchTemplateVersion: "1",
+	}
+}
+
+func testOperator(kube poolStore, capacity capacityAPI, asg asgAPI) *operator {
+	return &operator{kube: kube, capacity: capacity, asg: asg, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+}
+
+func operationPhase(status executionPoolStatus) string {
+	if status.ScaleInOperation != nil {
+		return status.ScaleInOperation.Phase
+	}
+	if status.UnregisteredReplacementOperation != nil {
+		return status.UnregisteredReplacementOperation.Phase
+	}
+	return ""
+}
+
+func ptrTime(value time.Time) *time.Time { return &value }

@@ -67,7 +67,15 @@ modelRoutes:
 
 operator:
   repository: ampule/execution-pool-operator
+  # One replica is the safe v1 contract. Lease-based active/standby operation
+  # will be introduced only when multi-replica reconciliation is implemented.
   replicas: 1
+  capacityURL: http://session-api-ops:8082
+  credentials:
+    existingSecret: ""
+    credential: ""
+  serviceAccount:
+    annotations: {}
   resources:
     requests:
       cpu: 10m

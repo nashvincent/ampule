@@ -37,6 +37,64 @@ type NodeCounts struct {
 	Offline  int64 `json:"offline"`
 }
 
+type NodeInventory struct {
+	Items     []NodeInventoryItem `json:"items"`
+	Truncated bool                `json:"truncated"`
+}
+
+// NodeInventoryTarget pins the exact offline incarnation referenced by a
+// durable scale-in operation. Unrelated offline history is not operational
+// fleet state and must not consume the bounded reconciliation inventory.
+type NodeInventoryTarget struct {
+	NodeID        string
+	IncarnationID string
+}
+
+// NodeInventoryItem intentionally exposes only infrastructure state. Active
+// work is a boolean so the operator never learns product session identities.
+type NodeInventoryItem struct {
+	NodeID                 string     `json:"node_id"`
+	IncarnationID          string     `json:"incarnation_id"`
+	Pool                   string     `json:"pool"`
+	State                  string     `json:"state"`
+	Active                 bool       `json:"active"`
+	ProfileRevision        string     `json:"profile_revision"`
+	RegisteredAt           time.Time  `json:"registered_at"`
+	LastHeartbeatAt        time.Time  `json:"last_heartbeat_at"`
+	DrainRequestedAt       *time.Time `json:"drain_requested_at,omitempty"`
+	TerminationRequestedAt *time.Time `json:"termination_requested_at,omitempty"`
+}
+
+type NodeAction string
+
+const (
+	NodeActionRetire  NodeAction = "retire"
+	NodeActionOffline NodeAction = "offline"
+)
+
+func (a NodeAction) Valid() bool {
+	return a == NodeActionRetire || a == NodeActionOffline
+}
+
+type NodeActionRequest struct {
+	NodeID        string     `json:"node_id"`
+	IncarnationID string     `json:"incarnation_id"`
+	Action        NodeAction `json:"action"`
+}
+
+// AWSFleetPolicyIdentity is the non-secret, immutable fleet identity the
+// execution-pool operator must match before it can mutate AWS capacity.
+type AWSFleetPolicyIdentity struct {
+	CatalogRevision       string `json:"catalog_revision"`
+	Pool                  string `json:"pool"`
+	Partition             string `json:"partition"`
+	AccountID             string `json:"account_id"`
+	Region                string `json:"region"`
+	AutoScalingGroup      string `json:"auto_scaling_group"`
+	LaunchTemplateID      string `json:"launch_template_id"`
+	LaunchTemplateVersion string `json:"launch_template_version"`
+}
+
 type PhaseDuration struct {
 	ExecutionPool    string
 	ExecutionProfile string

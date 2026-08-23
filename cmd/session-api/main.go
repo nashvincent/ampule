@@ -14,6 +14,7 @@ import (
 	"github.com/ampule-project/ampule/internal/controlplane"
 	"github.com/ampule-project/ampule/internal/modelaccess"
 	"github.com/ampule-project/ampule/internal/nodeauth"
+	"github.com/ampule-project/ampule/internal/operatorauth"
 	"github.com/ampule-project/ampule/internal/store/postgres"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 )
@@ -87,7 +88,15 @@ func main() {
 		logger.Error("node authentication unavailable", "error", err)
 		os.Exit(1)
 	}
-	control := controlplane.NewAuthenticated(store, logger, modelRoutes, nodeSecurity)
+	var operatorCredential *operatorauth.Credential
+	if operatorCredentialPath := os.Getenv("AMPULE_OPERATOR_CREDENTIAL_PATH"); operatorCredentialPath != "" {
+		operatorCredential, err = operatorauth.Load(operatorCredentialPath)
+		if err != nil {
+			logger.Error("operator authentication unavailable", "error", err)
+			os.Exit(1)
+		}
+	}
+	control := controlplane.NewAuthenticated(store, logger, modelRoutes, nodeSecurity, operatorCredential)
 	go control.RunScheduler(ctx)
 	publicServer := &http.Server{
 		Addr:              envOr("HTTP_ADDR", ":8080"),

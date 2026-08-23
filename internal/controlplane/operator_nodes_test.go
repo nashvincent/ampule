@@ -1,0 +1,248 @@
+package controlplane
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/ampule-project/ampule/internal/capacity"
+	"github.com/ampule-project/ampule/internal/operatorauth"
+	"github.com/ampule-project/ampule/internal/store/postgres"
+)
+
+const testOperatorSecret = "0123456789abcdef0123456789abcdef"
+
+func testOperatorCredential(t *testing.T) *operatorauth.Credential {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "operator-credential")
+	if err := os.WriteFile(path, []byte(testOperatorSecret), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	credential, err := operatorauth.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return credential
+}
+
+func TestOperatorEndpointsRequireExactlyOneCredentialWithoutCallingStore(t *testing.T) {
+	called := false
+	server := &Server{
+		logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+		operatorCredential: testOperatorCredential(t),
+		operatorNodeList: func(context.Context, string, int, capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
+			called = true
+			return capacity.NodeInventory{}, nil
+		},
+	}
+	for name, headers := range map[string][]string{
+		"missing":   nil,
+		"forged":    {"Ampule-Operator wrong"},
+		"duplicate": {"Ampule-Operator " + testOperatorSecret, "Ampule-Operator " + testOperatorSecret},
+	} {
+		t.Run(name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, "/internal/v1/capacity/nodes?execution_pool=local", nil)
+			for _, value := range headers {
+				request.Header.Add("Authorization", value)
+			}
+			response := httptest.NewRecorder()
+			server.OpsHandler().ServeHTTP(response, request)
+			if response.Code != http.StatusUnauthorized || response.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("status/cache = %d/%q", response.Code, response.Header().Get("Cache-Control"))
+			}
+		})
+	}
+	if called {
+		t.Fatal("unauthenticated request reached the store")
+	}
+}
+
+func TestOperatorInventoryIsBoundedAndReturnsInfrastructureOnly(t *testing.T) {
+	now := time.Now().UTC()
+	server := &Server{
+		logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+		operatorCredential: testOperatorCredential(t),
+		operatorNodeList: func(_ context.Context, pool string, limit int, target capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
+			if pool != "pool-a" || limit != postgres.MaxNodeInventoryRows {
+				t.Fatalf("pool/limit = %q/%d", pool, limit)
+			}
+			if target != (capacity.NodeInventoryTarget{NodeID: "node-target", IncarnationID: "ninc-target"}) {
+				t.Fatalf("target = %+v", target)
+			}
+			return capacity.NodeInventory{Items: []capacity.NodeInventoryItem{{
+				NodeID: "node-a", IncarnationID: "ninc-a", Pool: pool, State: "busy", Active: true,
+				ProfileRevision: "sha256:profile", RegisteredAt: now, LastHeartbeatAt: now,
+			}}}, nil
+		},
+	}
+	request := httptest.NewRequest(http.MethodGet, "/internal/v1/capacity/nodes?execution_pool=pool-a&target_node_id=node-target&target_incarnation_id=ninc-target", nil)
+	request.Header.Set("Authorization", "Ampule-Operator "+testOperatorSecret)
+	response := httptest.NewRecorder()
+	server.OpsHandler().ServeHTTP(response, request)
+	if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("status/cache = %d/%q: %s", response.Code, response.Header().Get("Cache-Control"), response.Body.String())
+	}
+	var inventory capacity.NodeInventory
+	if err := json.NewDecoder(response.Body).Decode(&inventory); err != nil {
+		t.Fatal(err)
+	}
+	if len(inventory.Items) != 1 || !inventory.Items[0].Active || inventory.Items[0].NodeID != "node-a" {
+		t.Fatalf("inventory = %+v", inventory)
+	}
+}
+
+func TestOperatorInventoryRejectsPartialOrAmbiguousRecoveryTarget(t *testing.T) {
+	called := false
+	server := &Server{
+		logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+		operatorCredential: testOperatorCredential(t),
+		operatorNodeList: func(context.Context, string, int, capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
+			called = true
+			return capacity.NodeInventory{}, nil
+		},
+	}
+	for _, path := range []string{
+		"/internal/v1/capacity/nodes?execution_pool=pool-a&target_node_id=node-a",
+		"/internal/v1/capacity/nodes?execution_pool=pool-a&target_incarnation_id=ninc-a",
+		"/internal/v1/capacity/nodes?execution_pool=pool-a&target_node_id=node-a&target_node_id=node-b&target_incarnation_id=ninc-a",
+	} {
+		request := httptest.NewRequest(http.MethodGet, path, nil)
+		request.Header.Set("Authorization", "Ampule-Operator "+testOperatorSecret)
+		response := httptest.NewRecorder()
+		server.OpsHandler().ServeHTTP(response, request)
+		if response.Code != http.StatusBadRequest {
+			t.Fatalf("%s status = %d", path, response.Code)
+		}
+	}
+	if called {
+		t.Fatal("invalid recovery target reached store")
+	}
+}
+
+func TestOperatorNodeActionsAreIncarnationFenced(t *testing.T) {
+	var got capacity.NodeActionRequest
+	server := &Server{
+		logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+		operatorCredential: testOperatorCredential(t),
+		operatorNodeRetire: func(_ context.Context, nodeID, incarnationID string) error {
+			got = capacity.NodeActionRequest{NodeID: nodeID, IncarnationID: incarnationID, Action: capacity.NodeActionRetire}
+			return nil
+		},
+		operatorNodeOffline: func(context.Context, string, string) error { return postgres.ErrStaleIncarnation },
+	}
+	for action, wantStatus := range map[string]int{"retire": http.StatusNoContent, "offline": http.StatusConflict} {
+		t.Run(action, func(t *testing.T) {
+			body := []byte(`{"node_id":"node-a","incarnation_id":"ninc-a","action":"` + action + `"}`)
+			request := httptest.NewRequest(http.MethodPost, "/internal/v1/capacity/node-actions", bytes.NewReader(body))
+			request.Header.Set("Authorization", "Ampule-Operator "+testOperatorSecret)
+			response := httptest.NewRecorder()
+			server.OpsHandler().ServeHTTP(response, request)
+			if response.Code != wantStatus {
+				t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+			}
+		})
+	}
+	if got.NodeID != "node-a" || got.IncarnationID != "ninc-a" || got.Action != capacity.NodeActionRetire {
+		t.Fatalf("retire action = %+v", got)
+	}
+}
+
+func TestOperatorAWSFleetPolicyIdentityIsAuthenticatedAndServerOwned(t *testing.T) {
+	want := capacity.AWSFleetPolicyIdentity{
+		CatalogRevision: "catalog-r4", Pool: "pool-a", Partition: "aws", AccountID: "123456789012",
+		Region: "us-east-1", AutoScalingGroup: "ampule-prod", LaunchTemplateID: "lt-0123456789abcdef0",
+		LaunchTemplateVersion: "17",
+	}
+	calls := 0
+	server := &Server{
+		logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+		operatorCredential: testOperatorCredential(t),
+		operatorAWSFleetPolicy: func(pool string) (capacity.AWSFleetPolicyIdentity, bool) {
+			calls++
+			if pool != want.Pool {
+				return capacity.AWSFleetPolicyIdentity{}, false
+			}
+			return want, true
+		},
+	}
+	for name, authorizations := range map[string][]string{
+		"missing": nil,
+		"forged":  {"Ampule-Operator wrong"},
+		"duplicate": {
+			"Ampule-Operator " + testOperatorSecret,
+			"Ampule-Operator " + testOperatorSecret,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, "/internal/v1/capacity/aws-fleet-policy?execution_pool=pool-a", nil)
+			for _, authorization := range authorizations {
+				request.Header.Add("Authorization", authorization)
+			}
+			response := httptest.NewRecorder()
+			server.OpsHandler().ServeHTTP(response, request)
+			if response.Code != http.StatusUnauthorized || response.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("status/cache = %d/%q", response.Code, response.Header().Get("Cache-Control"))
+			}
+		})
+	}
+	if calls != 0 {
+		t.Fatal("unauthenticated fleet-policy request reached node authentication")
+	}
+
+	request := httptest.NewRequest(http.MethodGet, "/internal/v1/capacity/aws-fleet-policy?execution_pool=pool-a", nil)
+	request.Header.Set("Authorization", "Ampule-Operator "+testOperatorSecret)
+	response := httptest.NewRecorder()
+	server.OpsHandler().ServeHTTP(response, request)
+	if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("status/cache = %d/%q: %s", response.Code, response.Header().Get("Cache-Control"), response.Body.String())
+	}
+	responseBody := append([]byte(nil), response.Body.Bytes()...)
+	var got capacity.AWSFleetPolicyIdentity
+	if err := json.Unmarshal(responseBody, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got != want || calls != 1 {
+		t.Fatalf("identity/calls = %+v/%d", got, calls)
+	}
+	if bytes.Contains(responseBody, []byte("allowed_ami")) || bytes.Contains(responseBody, []byte("sts_endpoint")) {
+		t.Fatalf("response exposed admission-only policy: %s", responseBody)
+	}
+}
+
+func TestOperatorAWSFleetPolicyIdentityStrictQueryAndNotFound(t *testing.T) {
+	server := &Server{
+		logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+		operatorCredential: testOperatorCredential(t),
+		operatorAWSFleetPolicy: func(string) (capacity.AWSFleetPolicyIdentity, bool) {
+			return capacity.AWSFleetPolicyIdentity{}, false
+		},
+	}
+	for name, rawQuery := range map[string]string{
+		"missing": "", "duplicate": "execution_pool=a&execution_pool=b", "extra": "execution_pool=a&other=b", "blank": "execution_pool=",
+	} {
+		t.Run(name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, "/internal/v1/capacity/aws-fleet-policy?"+rawQuery, nil)
+			request.Header.Set("Authorization", "Ampule-Operator "+testOperatorSecret)
+			response := httptest.NewRecorder()
+			server.OpsHandler().ServeHTTP(response, request)
+			if response.Code != http.StatusBadRequest || response.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("status/cache = %d/%q", response.Code, response.Header().Get("Cache-Control"))
+			}
+		})
+	}
+	request := httptest.NewRequest(http.MethodGet, "/internal/v1/capacity/aws-fleet-policy?execution_pool=unknown", nil)
+	request.Header.Set("Authorization", "Ampule-Operator "+testOperatorSecret)
+	response := httptest.NewRecorder()
+	server.OpsHandler().ServeHTTP(response, request)
+	if response.Code != http.StatusNotFound || response.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("status/cache = %d/%q", response.Code, response.Header().Get("Cache-Control"))
+	}
+}

@@ -8,7 +8,7 @@ IMAGE_TAG ?= dev
 LIMA_INSTANCE ?= firecracker-lab
 SECOND_LIMA_INSTANCE ?= firecracker-lab-b
 
-.PHONY: fmt fmt-check test vet guest-test mock-test shell-check context-check helm-check check build images require-local-context deploy smoke undeploy gateway-up gateway-down guest-build pi-lab-setup pi-lab-status claude-lab-setup claude-lab-status model-relay-build model-relay-lab-setup model-relay-lab-status node-build node-deploy node-status two-node-lab-setup mvp-up raw-smoke pi-smoke claude-code-smoke model-relay-smoke checkpoint-smoke two-node-smoke capacity-smoke node-security-smoke mvp-smoke
+.PHONY: fmt fmt-check test vet guest-test mock-test shell-check context-check helm-check check build images require-local-context crd-upgrade deploy smoke undeploy gateway-up gateway-down guest-build pi-lab-setup pi-lab-status claude-lab-setup claude-lab-status model-relay-build model-relay-lab-setup model-relay-lab-status node-build node-deploy node-status two-node-lab-setup mvp-up raw-smoke pi-smoke claude-code-smoke model-relay-smoke checkpoint-smoke two-node-smoke capacity-smoke node-security-smoke mvp-smoke
 
 fmt:
 	gofmt -w $$(find cmd internal pkg -name '*.go' -type f)
@@ -43,8 +43,8 @@ context-check:
 
 helm-check:
 	"$(HELM)" --kube-context "$(KUBE_CONTEXT)" lint deploy/helm/ampule
-	@local_render=$$(mktemp); unsupported_render=$$(mktemp); \
-		trap 'rm -f "$$local_render" "$$unsupported_render"' EXIT HUP INT TERM; \
+	@local_render=$$(mktemp); unsupported_render=$$(mktemp); replicas_render=$$(mktemp); \
+		trap 'rm -f "$$local_render" "$$unsupported_render" "$$replicas_render"' EXIT HUP INT TERM; \
 		"$(HELM)" --kube-context "$(KUBE_CONTEXT)" template ampule deploy/helm/ampule >"$$local_render"; \
 		if "$(HELM)" --kube-context "$(KUBE_CONTEXT)" template ampule deploy/helm/ampule \
 			--set localDevelopment.enabled=false \
@@ -52,6 +52,11 @@ helm-check:
 			echo 'unsupported non-local Helm profile rendered successfully' >&2; exit 1; \
 		fi; \
 		grep -q "AWS node enrollment and TLS profile is not implemented" "$$unsupported_render"; \
+		if "$(HELM)" --kube-context "$(KUBE_CONTEXT)" template ampule deploy/helm/ampule \
+			--set operator.replicas=2 >"$$replicas_render" 2>&1; then \
+			echo 'unsafe multi-replica operator rendered successfully' >&2; exit 1; \
+		fi; \
+		grep -q "requires exactly one replica" "$$replicas_render"; \
 		grep -q '^  name: node-api$$' "$$local_render"; \
 		grep -q '^  name: session-api-ops$$' "$$local_render"; \
 		grep -A10 '^  name: node-api$$' "$$local_render" | grep -q '^  type: LoadBalancer$$'; \
@@ -63,6 +68,11 @@ helm-check:
 		grep -q '^            - name: AMPULE_NODE_API_ALLOW_INSECURE$$' "$$local_render"; \
 		grep -q '^            - name: AMPULE_NODE_SIGNING_KEYS_PATH$$' "$$local_render"; \
 		grep -q '^            - name: AMPULE_NODE_BOOTSTRAP_SECRET_PATH$$' "$$local_render"; \
+		grep -q '^            - name: AMPULE_CAPACITY_URL$$' "$$local_render"; \
+		grep -q '^            - name: AMPULE_OPERATOR_CREDENTIAL_PATH$$' "$$local_render"; \
+		grep -q '^  name: ampule-operator-auth$$' "$$local_render"; \
+		grep -q '^    type: Recreate$$' "$$local_render"; \
+		test "$$(grep -c '^        fsGroup: 65532$$' "$$local_render")" -ge 2; \
 		grep -A1 'name: AMPULE_NODE_API_ALLOW_INSECURE' "$$local_render" | grep -q 'value: "true"'
 
 check: fmt-check test vet guest-test mock-test shell-check context-check
@@ -120,7 +130,11 @@ images:
 require-local-context:
 	./scripts/require-local-context.sh "$(KUBE_CONTEXT)" "$(KUBECTL)"
 
-deploy: require-local-context images
+crd-upgrade: require-local-context
+	$(KUBECTL) --context "$(KUBE_CONTEXT)" apply --server-side --force-conflicts --field-manager=ampule-crd-upgrader -f deploy/helm/ampule/crds/executionpools.yaml
+	$(KUBECTL) --context "$(KUBE_CONTEXT)" wait --for=condition=Established crd/executionpools.execution.ampule.io --timeout=60s
+
+deploy: require-local-context images crd-upgrade
 	"$(HELM)" --kube-context "$(KUBE_CONTEXT)" upgrade --install ampule ./deploy/helm/ampule \
 		--namespace "$(NAMESPACE)" --create-namespace --set image.tag="$(IMAGE_TAG)" --wait --timeout 3m
 	$(KUBECTL) --context "$(KUBE_CONTEXT)" -n "$(NAMESPACE)" rollout restart deployment/session-api deployment/execution-pool-operator

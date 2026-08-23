@@ -1,3 +1,6 @@
+{{- if ne (int .Values.operator.replicas) 1 }}
+{{- fail "Ampule's execution-pool operator requires exactly one replica until lease-based leader election is implemented" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,6 +10,8 @@ metadata:
     {{- include "ampule.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.operator.replicas }}
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: execution-pool-operator
@@ -19,12 +24,20 @@ spec:
       serviceAccountName: execution-pool-operator
       securityContext:
         runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: operator
           image: "{{ .Values.operator.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: AMPULE_CAPACITY_URL
+              value: {{ .Values.operator.capacityURL | quote }}
+            - name: AMPULE_OPERATOR_CREDENTIAL_PATH
+              value: /etc/ampule/operator-auth/credential
           ports:
             - name: health
               containerPort: 8081
@@ -41,3 +54,15 @@ spec:
               drop: [ALL]
           resources:
             {{- toYaml .Values.operator.resources | nindent 12 }}
+          volumeMounts:
+            - name: operator-auth
+              mountPath: /etc/ampule/operator-auth
+              readOnly: true
+      volumes:
+        - name: operator-auth
+          secret:
+            secretName: {{ include "ampule.operatorAuthSecretName" . }}
+            defaultMode: 0440
+            items:
+              - key: credential
+                path: credential

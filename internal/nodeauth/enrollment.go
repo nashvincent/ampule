@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ampule-project/ampule/internal/capacity"
 	nodev1 "github.com/ampule-project/ampule/pkg/protocol/node/v1"
 )
 
@@ -85,4 +86,27 @@ func (s *Service) CredentialTTL() time.Duration {
 		return 0
 	}
 	return s.tokens.ttl
+}
+
+// AWSFleetPolicyIdentity returns only the immutable, non-secret AWS identity
+// owned by the server's admission catalog. Policies without a pinned launch
+// template are not safe operator targets and are treated as unconfigured.
+func (s *Service) AWSFleetPolicyIdentity(pool string) (capacity.AWSFleetPolicyIdentity, bool) {
+	if s == nil || s.aws == nil || s.aws.catalog == nil {
+		return capacity.AWSFleetPolicyIdentity{}, false
+	}
+	policy, ok := s.aws.catalog.Policy(pool)
+	if !ok || policy.LaunchTemplateID == "" || policy.LaunchTemplateVersion == "" {
+		return capacity.AWSFleetPolicyIdentity{}, false
+	}
+	return capacity.AWSFleetPolicyIdentity{
+		CatalogRevision:       s.aws.catalog.Revision(),
+		Pool:                  policy.Pool,
+		Partition:             policy.Partition,
+		AccountID:             policy.AccountID,
+		Region:                policy.Region,
+		AutoScalingGroup:      policy.AutoScalingGroup,
+		LaunchTemplateID:      policy.LaunchTemplateID,
+		LaunchTemplateVersion: policy.LaunchTemplateVersion,
+	}, true
 }
