@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/ampule-project/ampule/internal/modelaccess"
@@ -19,10 +20,11 @@ const (
 // Config contains only node-local relay configuration. Route credential values
 // are read from CredentialsDirectory and are never part of the route catalog.
 type Config struct {
-	Catalog              *modelaccess.Catalog
-	ListenAddress        string
-	ControlSocket        string
-	CredentialsDirectory string
+	Catalog               *modelaccess.Catalog
+	ListenAddress         string
+	ControlSocket         string
+	CredentialsDirectory  string
+	RequireHTTPSUpstreams bool
 }
 
 func LoadConfig() (Config, error) {
@@ -37,6 +39,13 @@ func LoadConfig() (Config, error) {
 		ControlSocket:        envOr("AMPULE_MODEL_RELAY_CONTROL_SOCKET", defaultControlSocket),
 		CredentialsDirectory: os.Getenv("CREDENTIALS_DIRECTORY"),
 	}
+	if raw := os.Getenv("AMPULE_MODEL_RELAY_REQUIRE_HTTPS_UPSTREAMS"); raw != "" {
+		requireHTTPS, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("AMPULE_MODEL_RELAY_REQUIRE_HTTPS_UPSTREAMS must be true or false")
+		}
+		config.RequireHTTPSUpstreams = requireHTTPS
+	}
 	if err := config.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -46,6 +55,11 @@ func LoadConfig() (Config, error) {
 func (c Config) Validate() error {
 	if c.Catalog == nil {
 		return fmt.Errorf("model-route catalog is required")
+	}
+	if c.RequireHTTPSUpstreams {
+		if err := c.Catalog.RequireHTTPSUpstreams(); err != nil {
+			return err
+		}
 	}
 	host, port, err := net.SplitHostPort(c.ListenAddress)
 	if err != nil || host == "" || port == "" {

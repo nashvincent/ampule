@@ -53,6 +53,7 @@ type Config struct {
 	CheckpointRegion          string
 	CheckpointPathStyle       bool
 	CheckpointCreateBucket    bool
+	RequireRemoteCheckpoints  bool
 	CheckpointLocalDir        string
 	CheckpointCacheDir        string
 	CheckpointCacheGC         checkpointartifact.GCPolicy
@@ -71,6 +72,10 @@ func LoadConfig() (Config, error) {
 		return Config{}, err
 	}
 	checkpointCreateBucket, err := envBool("AMPULE_CHECKPOINT_CREATE_BUCKET", false)
+	if err != nil {
+		return Config{}, err
+	}
+	requireRemoteCheckpoints, err := envBool("AMPULE_REQUIRE_REMOTE_CHECKPOINTS", false)
 	if err != nil {
 		return Config{}, err
 	}
@@ -135,6 +140,7 @@ func LoadConfig() (Config, error) {
 		CheckpointRegion:          envOr("AMPULE_CHECKPOINT_REGION", "us-east-1"),
 		CheckpointPathStyle:       checkpointPathStyle,
 		CheckpointCreateBucket:    checkpointCreateBucket,
+		RequireRemoteCheckpoints:  requireRemoteCheckpoints,
 		CheckpointLocalDir:        envOr("AMPULE_CHECKPOINT_LOCAL_DIR", filepath.Join(dataDir, "checkpoints", "objects")),
 		CheckpointCacheDir:        filepath.Join(dataDir, "checkpoints", "cache"),
 		CheckpointCacheGC: checkpointartifact.GCPolicy{
@@ -246,6 +252,9 @@ func (c Config) Validate() error {
 	}
 	if c.CheckpointBucket == "" && !filepath.IsAbs(c.CheckpointLocalDir) {
 		return fmt.Errorf("local checkpoint object directory must be absolute when S3 is not configured: %s", c.CheckpointLocalDir)
+	}
+	if c.RequireRemoteCheckpoints && c.CheckpointBucket == "" {
+		return fmt.Errorf("remote checkpoint storage is required but AMPULE_CHECKPOINT_BUCKET is empty")
 	}
 	if c.CheckpointBucket == "" && (c.CheckpointEndpoint != "" || c.CheckpointCreateBucket) {
 		return fmt.Errorf("checkpoint bucket is required when checkpoint storage is configured")

@@ -174,6 +174,18 @@ func TestConfigRejectsRelativeLocalCheckpointStorageWithoutBucket(t *testing.T) 
 	}
 }
 
+func TestConfigFailsClosedWhenRemoteCheckpointsAreRequired(t *testing.T) {
+	config := validTestConfig(t)
+	config.RequireRemoteCheckpoints = true
+	if err := config.Validate(); err == nil {
+		t.Fatal("required remote checkpoint storage accepted a local filesystem store")
+	}
+	config.CheckpointBucket = "organization-ampule-checkpoints"
+	if err := config.Validate(); err != nil {
+		t.Fatalf("remote checkpoint bucket was rejected: %v", err)
+	}
+}
+
 func TestLoadConfigBuildsProfileFromManifestAndActualImage(t *testing.T) {
 	tempDir := t.TempDir()
 	imagePath := filepath.Join(tempDir, "guest.ext4")

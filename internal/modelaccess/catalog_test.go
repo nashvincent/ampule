@@ -170,6 +170,30 @@ func TestNewAllowsNonCredentialUpstreamQuery(t *testing.T) {
 	}
 }
 
+func TestProductionPolicyRequiresHTTPSUpstreams(t *testing.T) {
+	route := Route{
+		ID: "route", Protocol: "anthropic-messages", LocalPath: "/claude", UpstreamURL: "https://models.example.test/gateway",
+		Authentication: Authentication{Type: "none"}, CompatibleHarnesses: []string{"claude-code"},
+		DefaultModel: "claude-sonnet", AllowedModels: []string{"claude-sonnet"},
+	}
+	catalog, err := New(Config{Routes: []Route{route}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.RequireHTTPSUpstreams(); err != nil {
+		t.Fatalf("HTTPS catalog was rejected: %v", err)
+	}
+
+	route.UpstreamURL = "http://models.example.test/gateway"
+	catalog, err = New(Config{Routes: []Route{route}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.RequireHTTPSUpstreams(); err == nil {
+		t.Fatal("plaintext model upstream was accepted by the production policy")
+	}
+}
+
 func TestCredentialQueryDetection(t *testing.T) {
 	for _, query := range []string{"access_token=x", "refresh_token=x", "client_secret=x", "x-goog-signature=x", "Authorization=x", "AWSAccessKeyId=x", "sig=x"} {
 		if !hasCredentialQuery(query) {

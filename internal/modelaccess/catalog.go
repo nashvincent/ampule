@@ -116,6 +116,18 @@ func (c *Catalog) Lookup(id string) (Route, bool) {
 	return route, true
 }
 
+// RequireHTTPSUpstreams validates the production relay transport policy over
+// the whole immutable catalog before the relay accepts guest bindings.
+func (c *Catalog) RequireHTTPSUpstreams() error {
+	for _, route := range c.routes {
+		parsed, err := url.Parse(route.UpstreamURL)
+		if err != nil || parsed.Scheme != "https" {
+			return fmt.Errorf("model route %q requires an HTTPS upstream", route.ID)
+		}
+	}
+	return nil
+}
+
 // Resolve returns only the safe session binding. The full route remains in the
 // administrator catalog and is not persisted into AgentSession or node commands.
 func (c *Catalog) Resolve(harness, requestedRoute string) (*domain.ModelBinding, error) {

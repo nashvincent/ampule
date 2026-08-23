@@ -504,6 +504,23 @@ func newTestRelay(t *testing.T, route modelaccess.Route, credentialsDirectory st
 	return relay, stored
 }
 
+func TestRelayProductionPolicyRejectsPlaintextUpstream(t *testing.T) {
+	route := testRoute("http://models.example.test", modelaccess.Authentication{Type: "none"})
+	catalog, err := modelaccess.New(modelaccess.Config{
+		DefaultRoutes: map[string]string{"claude-code": route.ID}, Routes: []modelaccess.Route{route},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = New(Config{
+		Catalog: catalog, ListenAddress: "127.0.0.1:18083",
+		ControlSocket: filepath.Join(t.TempDir(), "relay.sock"), RequireHTTPSUpstreams: true,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err == nil {
+		t.Fatal("relay accepted a plaintext upstream with production HTTPS policy enabled")
+	}
+}
+
 func activateTestBinding(t *testing.T, relay *Relay, sourceIP, attemptID string, route modelaccess.Route) {
 	t.Helper()
 	revision, err := route.Revision()
