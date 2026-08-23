@@ -6,11 +6,26 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
+	"time"
 
 	"github.com/ampule-project/ampule/internal/domain"
 	"github.com/ampule-project/ampule/internal/executionprofile"
 )
+
+type artifactObserver struct {
+	operations []string
+	accesses   []string
+}
+
+func (o *artifactObserver) ObserveCheckpointOperation(operation, outcome string, _ time.Duration) {
+	o.operations = append(o.operations, operation+":"+outcome)
+}
+
+func (o *artifactObserver) ObserveCheckpointCacheAccess(artifact, outcome string) {
+	o.accesses = append(o.accesses, artifact+":"+outcome)
+}
 
 func artifactTestProfile(t *testing.T) domain.ExecutionProfile {
 	t.Helper()
@@ -96,8 +111,13 @@ func TestMaterializeRepairsCorruptImmutableCache(t *testing.T) {
 	}
 	cache := filepath.Join(t.TempDir(), "consumer")
 	consumer, _ := NewManager(FilesystemStore{Root: remote}, cache, profile)
+	observer := &artifactObserver{}
+	consumer.SetObserver(observer)
 	restore := Restore{CheckpointID: "chk_test", ManifestDigest: result.ManifestDigest, ManifestKey: result.ManifestKey}
 	destination := filepath.Join(t.TempDir(), "workspace.ext4")
+	if err := consumer.Materialize(ctx, restore, destination); err != nil {
+		t.Fatal(err)
+	}
 	if err := consumer.Materialize(ctx, restore, destination); err != nil {
 		t.Fatal(err)
 	}
@@ -118,6 +138,18 @@ func TestMaterializeRepairsCorruptImmutableCache(t *testing.T) {
 	}
 	if err := consumer.Materialize(ctx, restore, destination); err != nil {
 		t.Fatalf("corrupt cache was not repaired from remote: %v", err)
+	}
+	wantOperations := []string{"restore:success", "restore:success", "restore:success"}
+	if !reflect.DeepEqual(observer.operations, wantOperations) {
+		t.Fatalf("operation observations = %v, want %v", observer.operations, wantOperations)
+	}
+	wantAccesses := []string{
+		"manifest:miss", "blob:miss",
+		"manifest:hit", "blob:hit",
+		"manifest:hit", "blob:repair",
+	}
+	if !reflect.DeepEqual(observer.accesses, wantAccesses) {
+		t.Fatalf("cache observations = %v, want %v", observer.accesses, wantAccesses)
 	}
 }
 

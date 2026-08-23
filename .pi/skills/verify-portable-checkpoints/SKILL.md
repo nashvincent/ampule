@@ -47,6 +47,16 @@ The profile includes both the guest-kernel and guest-image content digests.
    do not present in-cluster MinIO as a production topology.
 4. Run `make mvp-up`, then `make checkpoint-smoke`.
 
+Cache-GC changes must additionally prove that the configured absolute cap and
+filesystem high/low watermarks are validated, young and unknown-format files
+are retained, enumeration failures delete nothing, and GC serializes with
+active upload/materialization. The runtime verifier installs one old sparse
+cache-only object above the local cap, restarts the idle node, and requires the
+startup pass to remove only that object before registration.
+The node-local loopback metrics endpoint must record restore success,
+corrupt-cache repair, startup GC outcome, and deleted bytes without identity
+labels.
+
 ## Runtime proof
 
 The real Firecracker proof must:
@@ -69,6 +79,8 @@ The real Firecracker proof must:
   data, unit configuration, logs, and native replay without printing values;
   and
 - leave no Firecracker process behind.
+- prove startup cache GC removes an old over-cap cache object without touching
+  the mutable workspace or committed object store.
 
 Do not accept a same-node continuation with its old mutable disk still present
 as proof of portability.

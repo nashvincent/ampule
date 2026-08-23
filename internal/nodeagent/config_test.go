@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/ampule-project/ampule/internal/checkpointartifact"
 	"github.com/ampule-project/ampule/internal/domain"
 	"github.com/ampule-project/ampule/internal/executionprofile"
 )
@@ -33,7 +35,34 @@ func validTestConfig(t *testing.T) Config {
 		KernelPath: "/kernel", GuestImagePath: "/guest.ext4",
 		GuestImageManifestPath: "/guest.ext4.manifest.json", NetworkTap: "ampule-tap0",
 		GuestSourceIP: "172.16.0.2", ModelRelaySocket: "/run/ampule/model-relay.sock",
+		MetricsAddress:     "127.0.0.1:9091",
 		CheckpointLocalDir: "/objects", CheckpointCacheDir: "/cache",
+		CheckpointCacheGC: checkpointartifact.GCPolicy{
+			HighWatermarkPercent: 85, LowWatermarkPercent: 75,
+			MaxBytes: 1 << 30, MinAge: time.Minute,
+		},
+		CheckpointCacheGCInterval: time.Minute,
+	}
+}
+
+func TestConfigRejectsNonLoopbackMetricsAddress(t *testing.T) {
+	config := validTestConfig(t)
+	config.MetricsAddress = "0.0.0.0:9091"
+	if err := config.Validate(); err == nil {
+		t.Fatal("non-loopback node metrics listener was accepted")
+	}
+}
+
+func TestConfigRejectsInvalidCacheGCPolicy(t *testing.T) {
+	config := validTestConfig(t)
+	config.CheckpointCacheGC.LowWatermarkPercent = config.CheckpointCacheGC.HighWatermarkPercent
+	if err := config.Validate(); err == nil {
+		t.Fatal("invalid cache GC watermarks were accepted")
+	}
+	config = validTestConfig(t)
+	config.CheckpointCacheGCInterval = 0
+	if err := config.Validate(); err == nil {
+		t.Fatal("zero cache GC interval was accepted")
 	}
 }
 
@@ -121,6 +150,13 @@ func TestLoadConfigBuildsProfileFromManifestAndActualImage(t *testing.T) {
 	}
 	if config.NodeIncarnationID != "ninc_test_override" {
 		t.Fatalf("node incarnation = %q", config.NodeIncarnationID)
+	}
+	if config.CheckpointCacheGC.HighWatermarkPercent != 85 ||
+		config.CheckpointCacheGC.LowWatermarkPercent != 75 ||
+		config.CheckpointCacheGC.MaxBytes != 20<<30 ||
+		config.CheckpointCacheGC.MinAge != 10*time.Minute ||
+		config.CheckpointCacheGCInterval != 5*time.Minute {
+		t.Fatalf("checkpoint cache GC defaults = %+v every %s", config.CheckpointCacheGC, config.CheckpointCacheGCInterval)
 	}
 	if config.ExecutionProfile.ID != "guest-v0.7.2-arm64" ||
 		config.ExecutionProfile.HarnessVersions["raw-process"] != "builtin-v1" ||

@@ -12,6 +12,7 @@ run_token="checkpoint-verify-$(date +%s)-$$"
 marker="AMPULE_PORTABLE_$run_token"
 workspace_path=
 workspace_backup=
+gc_filler=
 
 for command in curl jq limactl "$kubectl_bin"; do
 	command -v "$command" >/dev/null 2>&1 || {
@@ -29,6 +30,9 @@ cleanup() {
 				mv -- "$2" "$1"
 			fi
 		' sh "$workspace_path" "$workspace_backup" >/dev/null 2>&1 || true
+	fi
+	if [ -n "$gc_filler" ]; then
+		limactl shell "$lima_instance" -- sudo rm -f -- "$gc_filler" >/dev/null 2>&1 || true
 	fi
 }
 trap cleanup EXIT HUP INT TERM
@@ -124,7 +128,7 @@ assert_lifecycle_order() {
 	}
 }
 
-echo "[1/7] checking API, PostgreSQL, checkpoint store, and node configuration"
+echo "[1/8] checking API, PostgreSQL, checkpoint store, and node configuration"
 curl -fsS "$api_url/readyz" | jq -e '.status == "ready"' >/dev/null
 curl -fsS http://127.0.0.1:19090/minio/health/ready >/dev/null
 psql -c 'SELECT 1' | grep -qx 1
@@ -136,6 +140,12 @@ for setting in \
 	'Environment=AMPULE_CHECKPOINT_REGION=us-east-1' \
 	'Environment=AMPULE_CHECKPOINT_PATH_STYLE=true' \
 	'Environment=AMPULE_CHECKPOINT_CREATE_BUCKET=true' \
+	'Environment=AMPULE_CHECKPOINT_CACHE_GC_HIGH_PERCENT=85' \
+	'Environment=AMPULE_CHECKPOINT_CACHE_GC_LOW_PERCENT=75' \
+	'Environment=AMPULE_CHECKPOINT_CACHE_GC_MAX_BYTES=1073741824' \
+	'Environment=AMPULE_CHECKPOINT_CACHE_GC_MIN_AGE=10m' \
+	'Environment=AMPULE_CHECKPOINT_CACHE_GC_INTERVAL=5m' \
+	'Environment=AMPULE_NODE_METRICS_ADDRESS=127.0.0.1:9091' \
 	'LoadCredential=checkpoint-access-key:/etc/ampule/credentials/checkpoint-access-key' \
 	'LoadCredential=checkpoint-secret-key:/etc/ampule/credentials/checkpoint-secret-key'; do
 	printf '%s\n' "$unit" | grep -Fqx "$setting" || {
@@ -151,7 +161,7 @@ limactl shell "$lima_instance" -- sudo sh -ec '
 	tr "\0" "\n" <"/proc/$pid/environ" | grep -Fxq "AMPULE_CHECKPOINT_PATH_STYLE=true"
 '
 
-echo "[2/7] writing a unique workspace marker and waiting for its committed checkpoint"
+echo "[2/8] writing a unique workspace marker and waiting for its committed checkpoint"
 session_json=$(curl -fsS -X POST "$api_url/v1/sessions" \
 	-H 'Content-Type: application/json' \
 	-H "Idempotency-Key: $run_token-session" \
@@ -216,7 +226,7 @@ object_hex=${object_digest#sha256:}
 object_key="workspace/blobs/sha256/$object_hex.ext4.gz"
 assert_lifecycle_order "$first_attempt"
 
-echo "[3/7] validating the exact manifest, cache blob, and mutable workspace named by trusted state"
+echo "[3/8] validating the exact manifest, cache blob, and mutable workspace named by trusted state"
 cache_root=/var/lib/ampule/checkpoints/cache
 manifest_cache="$cache_root/$manifest_key"
 blob_cache="$cache_root/$object_key"
@@ -246,7 +256,7 @@ validate_digest workspace "$workspace_digest"
 	exit 1
 }
 
-echo "[4/7] moving only the validated workspace aside and corrupting only its validated cache blob"
+echo "[4/8] moving only the validated workspace aside and corrupting only its validated cache blob"
 limactl shell "$lima_instance" -- sudo test ! -e "$workspace_backup"
 limactl shell "$lima_instance" -- sudo mv -- "$workspace_path" "$workspace_backup"
 limactl shell "$lima_instance" -- sudo dd if=/dev/zero of="$blob_cache" bs=1 count=1 conv=notrunc status=none
@@ -257,7 +267,7 @@ limactl shell "$lima_instance" -- sudo dd if=/dev/zero of="$blob_cache" bs=1 cou
 limactl shell "$lima_instance" -- sudo systemctl restart ampule-node-agent.service
 limactl shell "$lima_instance" -- systemctl is-active --quiet ampule-node-agent.service
 
-echo "[5/7] cold-restoring the next request from object storage on a distinct attempt"
+echo "[5/8] cold-restoring the next request from object storage on a distinct attempt"
 second_body='{"input":{"argv":["/bin/sh","-lc","cat /workspace/portable-marker"],"cwd":"/workspace"}}'
 second_json=$(curl -fsS -X POST "$api_url/v1/sessions/$session_id/requests" \
 	-H 'Content-Type: application/json' \
@@ -275,7 +285,7 @@ printf '%s' "$stream" | grep -Fq "$marker" || {
 	exit 1
 }
 
-echo "[6/7] proving restore identity, advancing checkpoints, and lifecycle ordering"
+echo "[6/8] proving restore identity, advancing checkpoints, and lifecycle ordering"
 second_row=$(checkpoint_row_for_request "$second_request")
 old_ifs=$IFS
 IFS='|'
@@ -309,8 +319,21 @@ validate_id att "$second_attempt"
 	exit 1
 }
 assert_lifecycle_order "$second_attempt"
+node_metrics=$(limactl shell "$lima_instance" -- curl -fsS http://127.0.0.1:9091/metrics)
+printf '%s\n' "$node_metrics" | grep -Eq '^ampule_node_checkpoint_operation_duration_seconds_count\{operation="restore",outcome="success"\} [1-9][0-9]*(\.0+)?$' || {
+	echo "node metrics did not record the successful cold restore" >&2
+	exit 1
+}
+printf '%s\n' "$node_metrics" | grep -Eq '^ampule_node_checkpoint_cache_access_total\{artifact="blob",outcome="repair"\} [1-9][0-9]*(\.0+)?$' || {
+	echo "node metrics did not record corrupt-cache repair" >&2
+	exit 1
+}
+if printf '%s\n' "$node_metrics" | grep -Eq '(session_id|request_id|attempt_id|checkpoint_id|node_id)='; then
+	echo "a high-cardinality identity entered node metrics" >&2
+	exit 1
+fi
 
-echo "[7/7] proving checkpoint credentials did not cross into execution data and cleanup is complete"
+echo "[7/8] proving checkpoint credentials did not cross into execution data"
 # Keep credential values wholly inside the trusted execution host. They are
 # never copied into this verifier's arguments, environment, output, or files.
 limactl shell "$lima_instance" -- sudo sh -ec '
@@ -355,6 +378,54 @@ limactl shell "$lima_instance" -- sudo sh -ec '
 		assert_absent_file "$credential_file" "$stream_file" "a checkpoint credential entered native replay"
 	done
 ' sh "$session_id" "$lima_api_url"
+
+echo "[8/8] forcing startup cache GC above the absolute cap"
+gc_filler="$cache_root/workspace/blobs/sha256/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.ext4.gz"
+limactl shell "$lima_instance" -- sudo sh -ec '
+	test ! -e "$1"
+	install -d -m 0750 "$(dirname "$1")"
+	truncate -s 1073741825 "$1"
+	touch -d "1970-01-02 UTC" "$1"
+	chmod 0440 "$1"
+' sh "$gc_filler"
+limactl shell "$lima_instance" -- sudo systemctl restart ampule-node-agent.service
+check=1
+while [ "$check" -le 30 ]; do
+	if limactl shell "$lima_instance" -- sudo test ! -e "$gc_filler"; then
+		break
+	fi
+	sleep 1
+	check=$((check + 1))
+done
+[ "$check" -le 30 ] || {
+	echo "startup cache GC did not remove the old over-cap cache object" >&2
+	exit 1
+}
+check=1
+while [ "$check" -le 30 ]; do
+	node_state=$(psql -c "SELECT state FROM execution_nodes WHERE id = 'local-lima'")
+	[ "$node_state" = ready ] && break
+	sleep 1
+	check=$((check + 1))
+done
+[ "$node_state" = ready ] || {
+	echo "execution node did not register ready after startup cache GC" >&2
+	exit 1
+}
+limactl shell "$lima_instance" -- sudo test -f "$workspace_path"
+node_metrics=$(limactl shell "$lima_instance" -- curl -fsS http://127.0.0.1:9091/metrics)
+printf '%s\n' "$node_metrics" | grep -Eq '^ampule_node_checkpoint_cache_gc_runs_total\{outcome="success",trigger="startup"\} 1(\.0+)?$' || {
+	echo "node metrics did not record successful startup cache GC" >&2
+	exit 1
+}
+printf '%s\n' "$node_metrics" | grep -Eq '^ampule_node_checkpoint_cache_gc_deleted_bytes_total [1-9][0-9]*(\.[0-9]+)?([eE][+-]?[0-9]+)?$' || {
+	echo "node metrics did not record cache eviction bytes" >&2
+	exit 1
+}
+printf '%s\n' "$node_metrics" | grep -Eq '^ampule_node_checkpoint_cache_gc_deleted_files_total 1(\.0+)?$' || {
+	echo "startup cache GC removed an unexpected number of cache files" >&2
+	exit 1
+}
 
 if limactl shell "$lima_instance" -- pgrep -x firecracker >/dev/null 2>&1; then
 	echo "a Firecracker process remained after checkpoint verification" >&2

@@ -8,21 +8,26 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/ampule-project/ampule/internal/checkpointartifact"
+	"github.com/ampule-project/ampule/internal/telemetry"
 	nodev1 "github.com/ampule-project/ampule/pkg/protocol/node/v1"
 )
 
 var errRetryCommand = errors.New("retry node command")
 
 type Agent struct {
-	config  Config
-	client  *ControlClient
-	manager *Manager
-	logger  *slog.Logger
+	config    Config
+	client    *ControlClient
+	manager   *Manager
+	artifacts *checkpointartifact.Manager
+	metrics   *telemetry.NodeMetrics
+	logger    *slog.Logger
 }
 
 func NewAgent(config Config, logger *slog.Logger) *Agent {
 	client := NewControlClient(config.ControlPlaneURL, config.NodeIncarnationID)
 	agent := &Agent{config: config, client: client, logger: logger}
+	agent.metrics = telemetry.NewNode()
 	agent.manager = NewManager(config, logger, agent.reportEvent)
 	return agent
 }
@@ -33,6 +38,11 @@ func (a *Agent) Run(ctx context.Context) error {
 	// attempt reaches its committed checkpoint boundary. Pretending that a
 	// cancelled command loop can complete that protocol strands checkpoints.
 	defer a.manager.Close()
+	stopMetrics, err := a.metrics.Start(ctx, a.config.MetricsAddress)
+	if err != nil {
+		return fmt.Errorf("start node metrics: %w", err)
+	}
+	defer stopMetrics()
 	if err := a.configureCheckpointStorage(ctx); err != nil {
 		return err
 	}
@@ -53,6 +63,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	heartbeatCtx, stopHeartbeat := context.WithCancel(runCtx)
 	defer stopHeartbeat()
 	go a.heartbeatLoop(heartbeatCtx, stopRun)
+	go a.cacheGCLoop(runCtx)
 
 	for {
 		command, present, err := a.client.PollCommand(runCtx, a.config.NodeID)

@@ -23,10 +23,18 @@ const (
 )
 
 type Manager struct {
-	store    Store
-	cacheDir string
-	mu       sync.Mutex
-	profile  domain.ExecutionProfile
+	store     Store
+	cacheDir  string
+	mu        sync.Mutex
+	profile   domain.ExecutionProfile
+	diskUsage func(string) (filesystemUsage, error)
+	now       func() time.Time
+	observer  Observer
+}
+
+type Observer interface {
+	ObserveCheckpointOperation(operation, outcome string, duration time.Duration)
+	ObserveCheckpointCacheAccess(artifact, outcome string)
 }
 
 func NewManager(store Store, cacheDir string, profile domain.ExecutionProfile) (*Manager, error) {
@@ -39,13 +47,24 @@ func NewManager(store Store, cacheDir string, profile domain.ExecutionProfile) (
 	if err := executionprofile.Validate(profile); err != nil {
 		return nil, fmt.Errorf("checkpoint execution profile: %w", err)
 	}
-	return &Manager{store: store, cacheDir: cacheDir, profile: profile}, nil
+	return &Manager{
+		store: store, cacheDir: cacheDir, profile: profile,
+		diskUsage: filesystemUsageAt, now: time.Now,
+	}, nil
+}
+
+func (m *Manager) SetObserver(observer Observer) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.observer = observer
 }
 
 // CreateAndUpload seals a full ext4 disk. The gzip header is fixed so the same
 // bytes produce the same blob and manifest digests. The manifest is uploaded
 // last; callers may publish the returned result only after this returns.
-func (m *Manager) CreateAndUpload(ctx context.Context, workspacePath string) (Result, error) {
+func (m *Manager) CreateAndUpload(ctx context.Context, workspacePath string) (result Result, err error) {
+	started := time.Now()
+	defer func() { m.observeOperation("upload", err, time.Since(started)) }()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -139,7 +158,9 @@ func (m *Manager) CreateAndUpload(ctx context.Context, workspacePath string) (Re
 
 // Materialize verifies the manifest, compressed blob, and uncompressed ext4
 // digest before atomically replacing destination with a writable private copy.
-func (m *Manager) Materialize(ctx context.Context, restore Restore, destination string) error {
+func (m *Manager) Materialize(ctx context.Context, restore Restore, destination string) (err error) {
+	started := time.Now()
+	defer func() { m.observeOperation("restore", err, time.Since(started)) }()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if restore.CheckpointID == "" || !validDigest(restore.ManifestDigest) || ValidateObjectKey(restore.ManifestKey) != nil || restore.ManifestKey != ManifestKey(restore.ManifestDigest) {
@@ -178,12 +199,22 @@ func (m *Manager) Materialize(ctx context.Context, restore Restore, destination 
 	return materializeGzip(blobPath, destination, manifest.Workspace)
 }
 
-func (m *Manager) ensureCached(ctx context.Context, key, digest string, expectedSize, maxSize int64) (string, error) {
+func (m *Manager) ensureCached(ctx context.Context, key, digest string, expectedSize, maxSize int64) (cachedPath string, err error) {
+	artifact := cacheArtifactKind(key)
+	outcome := "miss"
+	defer func() {
+		if err != nil {
+			outcome = "error"
+		}
+		m.observeCacheAccess(artifact, outcome)
+	}()
 	destination := m.cachePath(key)
 	if info, err := os.Stat(destination); err == nil {
 		if (expectedSize < 0 || info.Size() == expectedSize) && info.Size() <= maxSize && verifyFile(destination, digest, info.Size()) == nil {
+			outcome = "hit"
 			return destination, nil
 		}
+		outcome = "repair"
 		if err := os.Remove(destination); err != nil {
 			return "", err
 		}
@@ -231,6 +262,34 @@ func (m *Manager) ensureCached(ctx context.Context, key, digest string, expected
 		return "", err
 	}
 	return destination, nil
+}
+
+func cacheArtifactKind(key string) string {
+	switch {
+	case strings.HasPrefix(key, "workspace/manifests/"):
+		return "manifest"
+	case strings.HasPrefix(key, "workspace/blobs/"):
+		return "blob"
+	default:
+		return "other"
+	}
+}
+
+func (m *Manager) observeOperation(operation string, err error, duration time.Duration) {
+	if m.observer == nil {
+		return
+	}
+	outcome := "success"
+	if err != nil {
+		outcome = "error"
+	}
+	m.observer.ObserveCheckpointOperation(operation, outcome, duration)
+}
+
+func (m *Manager) observeCacheAccess(artifact, outcome string) {
+	if m.observer != nil {
+		m.observer.ObserveCheckpointCacheAccess(artifact, outcome)
+	}
 }
 
 func materializeGzip(blobPath, destination string, disk DiskDescriptor) error {

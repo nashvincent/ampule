@@ -38,8 +38,54 @@ func (a *Agent) configureCheckpointStorage(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("configure checkpoint cache: %w", err)
 	}
+	artifacts.SetObserver(a.metrics)
+	result, err := artifacts.Prune(a.config.CheckpointCacheGC)
+	if err != nil {
+		return fmt.Errorf("initial checkpoint cache GC: %w", err)
+	}
+	if result.Shortfall {
+		return fmt.Errorf("initial checkpoint cache GC could free only %d of %d required bytes", result.DeletedBytes, result.TargetBytes)
+	}
+	a.artifacts = artifacts
 	a.manager.SetCheckpointManager(artifacts)
+	a.logCacheGC("startup", result, nil)
 	return nil
+}
+
+func (a *Agent) cacheGCLoop(ctx context.Context) {
+	delay := a.config.CheckpointCacheGCInterval
+	maximumDelay := delay * 8
+	for {
+		if !wait(ctx, delay) {
+			return
+		}
+		result, err := a.artifacts.Prune(a.config.CheckpointCacheGC)
+		a.logCacheGC("periodic", result, err)
+		if err != nil || result.Shortfall {
+			delay = min(delay*2, maximumDelay)
+		} else {
+			delay = a.config.CheckpointCacheGCInterval
+		}
+	}
+}
+
+func (a *Agent) logCacheGC(trigger string, result checkpointartifact.GCResult, err error) {
+	a.metrics.ObserveCacheGC(trigger, result, err)
+	if err != nil {
+		a.logger.Error("checkpoint cache GC failed", "trigger", trigger, "error", err)
+		return
+	}
+	if result.Shortfall {
+		a.logger.Error("checkpoint cache GC pressure remains",
+			"trigger", trigger, "target_bytes", result.TargetBytes,
+			"deleted_bytes", result.DeletedBytes, "cache_bytes", result.AfterBytes)
+		return
+	}
+	if result.Pressure {
+		a.logger.Info("checkpoint cache GC completed",
+			"trigger", trigger, "deleted_files", result.DeletedFiles,
+			"deleted_bytes", result.DeletedBytes, "cache_bytes", result.AfterBytes)
+	}
 }
 
 func (a *Agent) handleCheckpoint(ctx context.Context, command Command) error {

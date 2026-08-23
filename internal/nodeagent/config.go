@@ -12,38 +12,43 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/ampule-project/ampule/internal/checkpointartifact"
 	"github.com/ampule-project/ampule/internal/domain"
 	"github.com/ampule-project/ampule/internal/executionprofile"
 	"github.com/ampule-project/ampule/internal/identity"
 )
 
 type Config struct {
-	NodeID                 string
-	NodeIncarnationID      string
-	Pool                   string
-	Architecture           string
-	ExecutionProfile       domain.ExecutionProfile
-	ControlPlaneURL        string
-	LabRoot                string
-	DataDir                string
-	FirecrackerPath        string
-	KernelPath             string
-	GuestImagePath         string
-	GuestImageManifestPath string
-	NetworkTap             string
-	GuestSourceIP          string
-	PiModelsPath           string
-	PiModelsJSON           []byte
-	ModelRelaySocket       string
-	CheckpointEndpoint     string
-	CheckpointBucket       string
-	CheckpointRegion       string
-	CheckpointPathStyle    bool
-	CheckpointCreateBucket bool
-	CheckpointLocalDir     string
-	CheckpointCacheDir     string
-	CredentialsDirectory   string
+	NodeID                    string
+	NodeIncarnationID         string
+	Pool                      string
+	Architecture              string
+	ExecutionProfile          domain.ExecutionProfile
+	ControlPlaneURL           string
+	LabRoot                   string
+	DataDir                   string
+	FirecrackerPath           string
+	KernelPath                string
+	GuestImagePath            string
+	GuestImageManifestPath    string
+	NetworkTap                string
+	GuestSourceIP             string
+	PiModelsPath              string
+	PiModelsJSON              []byte
+	ModelRelaySocket          string
+	MetricsAddress            string
+	CheckpointEndpoint        string
+	CheckpointBucket          string
+	CheckpointRegion          string
+	CheckpointPathStyle       bool
+	CheckpointCreateBucket    bool
+	CheckpointLocalDir        string
+	CheckpointCacheDir        string
+	CheckpointCacheGC         checkpointartifact.GCPolicy
+	CheckpointCacheGCInterval time.Duration
+	CredentialsDirectory      string
 }
 
 func LoadConfig() (Config, error) {
@@ -57,6 +62,26 @@ func LoadConfig() (Config, error) {
 		return Config{}, err
 	}
 	checkpointCreateBucket, err := envBool("AMPULE_CHECKPOINT_CREATE_BUCKET", false)
+	if err != nil {
+		return Config{}, err
+	}
+	checkpointGCHigh, err := envInt("AMPULE_CHECKPOINT_CACHE_GC_HIGH_PERCENT", 85)
+	if err != nil {
+		return Config{}, err
+	}
+	checkpointGCLow, err := envInt("AMPULE_CHECKPOINT_CACHE_GC_LOW_PERCENT", 75)
+	if err != nil {
+		return Config{}, err
+	}
+	checkpointGCMaxBytes, err := envInt64("AMPULE_CHECKPOINT_CACHE_GC_MAX_BYTES", 20<<30)
+	if err != nil {
+		return Config{}, err
+	}
+	checkpointGCMinAge, err := envDuration("AMPULE_CHECKPOINT_CACHE_GC_MIN_AGE", 10*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	checkpointGCInterval, err := envDuration("AMPULE_CHECKPOINT_CACHE_GC_INTERVAL", 5*time.Minute)
 	if err != nil {
 		return Config{}, err
 	}
@@ -85,6 +110,7 @@ func LoadConfig() (Config, error) {
 		GuestSourceIP:          envOr("AMPULE_GUEST_SOURCE_IP", "172.16.0.2"),
 		PiModelsPath:           os.Getenv("AMPULE_PI_MODELS_PATH"),
 		ModelRelaySocket:       envOr("AMPULE_MODEL_RELAY_CONTROL_SOCKET", "/run/ampule/model-relay.sock"),
+		MetricsAddress:         envOr("AMPULE_NODE_METRICS_ADDRESS", "127.0.0.1:9091"),
 		CheckpointEndpoint:     os.Getenv("AMPULE_CHECKPOINT_ENDPOINT"),
 		CheckpointBucket:       os.Getenv("AMPULE_CHECKPOINT_BUCKET"),
 		CheckpointRegion:       envOr("AMPULE_CHECKPOINT_REGION", "us-east-1"),
@@ -92,7 +118,14 @@ func LoadConfig() (Config, error) {
 		CheckpointCreateBucket: checkpointCreateBucket,
 		CheckpointLocalDir:     envOr("AMPULE_CHECKPOINT_LOCAL_DIR", filepath.Join(dataDir, "checkpoints", "objects")),
 		CheckpointCacheDir:     filepath.Join(dataDir, "checkpoints", "cache"),
-		CredentialsDirectory:   os.Getenv("CREDENTIALS_DIRECTORY"),
+		CheckpointCacheGC: checkpointartifact.GCPolicy{
+			HighWatermarkPercent: checkpointGCHigh,
+			LowWatermarkPercent:  checkpointGCLow,
+			MaxBytes:             checkpointGCMaxBytes,
+			MinAge:               checkpointGCMinAge,
+		},
+		CheckpointCacheGCInterval: checkpointGCInterval,
+		CredentialsDirectory:      os.Getenv("CREDENTIALS_DIRECTORY"),
 	}
 	profile, err := loadExecutionProfile(config.KernelPath, config.GuestImagePath, config.GuestImageManifestPath, config.Architecture)
 	if err != nil {
@@ -144,8 +177,18 @@ func (c Config) Validate() error {
 	if !filepath.IsAbs(c.ModelRelaySocket) {
 		return fmt.Errorf("model relay control socket must be absolute: %s", c.ModelRelaySocket)
 	}
+	metricsHost, _, err := net.SplitHostPort(c.MetricsAddress)
+	if err != nil || net.ParseIP(metricsHost) == nil || !net.ParseIP(metricsHost).IsLoopback() {
+		return fmt.Errorf("node metrics address must use a literal loopback IP and port: %s", c.MetricsAddress)
+	}
 	if !filepath.IsAbs(c.CheckpointCacheDir) {
 		return fmt.Errorf("checkpoint cache directory must be absolute: %s", c.CheckpointCacheDir)
+	}
+	if err := c.CheckpointCacheGC.Validate(); err != nil {
+		return fmt.Errorf("invalid checkpoint cache GC policy: %w", err)
+	}
+	if c.CheckpointCacheGCInterval <= 0 {
+		return fmt.Errorf("checkpoint cache GC interval must be positive")
 	}
 	if c.CheckpointBucket == "" && !filepath.IsAbs(c.CheckpointLocalDir) {
 		return fmt.Errorf("local checkpoint object directory must be absolute when S3 is not configured: %s", c.CheckpointLocalDir)
@@ -260,6 +303,42 @@ func envBool(name string, fallback bool) (bool, error) {
 	parsed, err := strconv.ParseBool(value)
 	if err != nil {
 		return false, fmt.Errorf("%s must be true or false", name)
+	}
+	return parsed, nil
+}
+
+func envInt(name string, fallback int) (int, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer: %w", name, err)
+	}
+	return parsed, nil
+}
+
+func envInt64(name string, fallback int64) (int64, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer: %w", name, err)
+	}
+	return parsed, nil
+}
+
+func envDuration(name string, fallback time.Duration) (time.Duration, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a duration: %w", name, err)
 	}
 	return parsed, nil
 }

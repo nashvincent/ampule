@@ -18,11 +18,17 @@ Environment=AMPULE_NETWORK_TAP=ampule-tap0
 Environment=AMPULE_GUEST_SOURCE_IP=172.16.0.2
 Environment=AMPULE_PI_MODELS_PATH=/etc/ampule/pi-models.json
 Environment=AMPULE_MODEL_RELAY_CONTROL_SOCKET=/run/ampule/model-relay.sock
+Environment=AMPULE_NODE_METRICS_ADDRESS=127.0.0.1:9091
 Environment=AMPULE_CHECKPOINT_ENDPOINT=http://host.lima.internal:19090
 Environment=AMPULE_CHECKPOINT_BUCKET=ampule-checkpoints
 Environment=AMPULE_CHECKPOINT_REGION=us-east-1
 Environment=AMPULE_CHECKPOINT_PATH_STYLE=true
 Environment=AMPULE_CHECKPOINT_CREATE_BUCKET=true
+Environment=AMPULE_CHECKPOINT_CACHE_GC_HIGH_PERCENT=85
+Environment=AMPULE_CHECKPOINT_CACHE_GC_LOW_PERCENT=75
+Environment=AMPULE_CHECKPOINT_CACHE_GC_MAX_BYTES=1073741824
+Environment=AMPULE_CHECKPOINT_CACHE_GC_MIN_AGE=10m
+Environment=AMPULE_CHECKPOINT_CACHE_GC_INTERVAL=5m
 LoadCredential=checkpoint-access-key:/etc/ampule/credentials/checkpoint-access-key
 LoadCredential=checkpoint-secret-key:/etc/ampule/credentials/checkpoint-secret-key
 ExecStart=/usr/local/bin/ampule-node-agent
