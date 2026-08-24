@@ -54,7 +54,7 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	session, err := s.store.CreateSession(r.Context(), id, token, body.Harness, binding)
+	session, err := s.store.CreateSessionInPool(r.Context(), id, token, body.Harness, s.defaultExecutionPool, binding)
 	if err != nil {
 		writeStoreError(w, err)
 		return

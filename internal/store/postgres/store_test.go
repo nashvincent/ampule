@@ -192,17 +192,20 @@ func TestSessionCreateMatchesHarnessAndSemanticBinding(t *testing.T) {
 		RouteID: "claude", Revision: "sha256:test", Protocol: "anthropic-messages",
 		DefaultModel: "sonnet", AllowedModels: []string{"haiku", "sonnet"},
 	}
-	existing := domain.AgentSession{Harness: "claude-code", ModelBinding: binding}
+	existing := domain.AgentSession{Harness: "claude-code", ExecutionPool: "local", ModelBinding: binding}
 	copyOfBinding := *binding
 	copyOfBinding.AllowedModels = append([]string(nil), binding.AllowedModels...)
-	if !sessionCreateMatches(existing, "claude-code", &copyOfBinding) {
+	if !sessionCreateMatches(existing, "claude-code", "local", &copyOfBinding) {
 		t.Fatal("equivalent create input did not match the stored session")
 	}
-	if sessionCreateMatches(existing, "pi", &copyOfBinding) {
+	if sessionCreateMatches(existing, "pi", "local", &copyOfBinding) {
 		t.Fatal("different harness matched the stored session")
 	}
+	if sessionCreateMatches(existing, "claude-code", "default", &copyOfBinding) {
+		t.Fatal("different execution pool matched the stored session")
+	}
 	copyOfBinding.Revision = "sha256:different"
-	if sessionCreateMatches(existing, "claude-code", &copyOfBinding) {
+	if sessionCreateMatches(existing, "claude-code", "local", &copyOfBinding) {
 		t.Fatal("different route revision matched the stored session")
 	}
 }

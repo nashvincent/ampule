@@ -143,15 +143,19 @@ func (s *Store) Migrate(ctx context.Context) error {
 }
 
 func (s *Store) CreateSession(ctx context.Context, id, token, harness string, binding *domain.ModelBinding) (domain.AgentSession, error) {
+	return s.CreateSessionInPool(ctx, id, token, harness, "local", binding)
+}
+
+func (s *Store) CreateSessionInPool(ctx context.Context, id, token, harness, executionPool string, binding *domain.ModelBinding) (domain.AgentSession, error) {
 	now := time.Now().UTC()
 	bindingValue, err := encodeModelBinding(binding)
 	if err != nil {
 		return domain.AgentSession{}, err
 	}
 	result, err := s.db.ExecContext(ctx, `
-		INSERT INTO agent_sessions(id, create_token, harness, model_binding, state, labels, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, 'active', '{}'::jsonb, $5, $5)
-		ON CONFLICT (create_token) DO NOTHING`, id, token, harness, bindingValue, now)
+		INSERT INTO agent_sessions(id, create_token, harness, execution_pool, model_binding, state, labels, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, 'active', '{}'::jsonb, $6, $6)
+		ON CONFLICT (create_token) DO NOTHING`, id, token, harness, executionPool, bindingValue, now)
 	if err != nil {
 		return domain.AgentSession{}, fmt.Errorf("insert session: %w", err)
 	}
@@ -166,8 +170,8 @@ func (s *Store) CreateSession(ctx context.Context, id, token, harness string, bi
 	if err != nil {
 		return domain.AgentSession{}, err
 	}
-	if !sessionCreateMatches(existing, harness, binding) {
-		return domain.AgentSession{}, fmt.Errorf("%w: idempotency key was used with another harness or model route", ErrConflict)
+	if !sessionCreateMatches(existing, harness, executionPool, binding) {
+		return domain.AgentSession{}, fmt.Errorf("%w: idempotency key was used with another harness, execution pool, or model route", ErrConflict)
 	}
 	return existing, nil
 }
@@ -199,8 +203,8 @@ func (s *Store) getSessionByCreateToken(ctx context.Context, token string) (doma
 	return session, nil
 }
 
-func sessionCreateMatches(existing domain.AgentSession, harness string, binding *domain.ModelBinding) bool {
-	return existing.Harness == harness && reflect.DeepEqual(existing.ModelBinding, binding)
+func sessionCreateMatches(existing domain.AgentSession, harness, executionPool string, binding *domain.ModelBinding) bool {
+	return existing.Harness == harness && existing.ExecutionPool == executionPool && reflect.DeepEqual(existing.ModelBinding, binding)
 }
 
 func (s *Store) GetSession(ctx context.Context, id string) (domain.AgentSession, error) {

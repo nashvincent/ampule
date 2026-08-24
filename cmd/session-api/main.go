@@ -97,6 +97,10 @@ func main() {
 		}
 	}
 	control := controlplane.NewAuthenticated(store, logger, modelRoutes, nodeSecurity, operatorCredential)
+	if err := control.SetDefaultExecutionPool(envOr("AMPULE_DEFAULT_EXECUTION_POOL", "local")); err != nil {
+		logger.Error("default execution pool unavailable", "error", err)
+		os.Exit(1)
+	}
 	go control.RunScheduler(ctx)
 	publicServer := &http.Server{
 		Addr:              envOr("HTTP_ADDR", ":8080"),

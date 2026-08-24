@@ -77,6 +77,7 @@ run "existing_eks_composition" {
   assert {
     condition = (
       module.foundation.helm_values.sessionApi.serviceAccount.name == "ampule-session-identity" &&
+      module.default_pool.helm_values.sessionApi.defaultExecutionPool == "default" &&
       module.foundation.helm_values.operator.serviceAccount.name == "ampule-operator-identity"
     )
     error_message = "helm_values must use keys consumed directly by the Ampule chart"

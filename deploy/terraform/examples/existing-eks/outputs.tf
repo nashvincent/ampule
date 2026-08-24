@@ -23,5 +23,11 @@ output "execution_pool_manifest_yaml" {
 
 output "helm_values" {
   description = "Non-secret values accepted directly by Ampule's AWS Helm profile."
-  value       = module.foundation.helm_values
+  value = {
+    sessionApi = merge(
+      module.foundation.helm_values.sessionApi,
+      module.default_pool.helm_values.sessionApi,
+    )
+    operator = module.foundation.helm_values.operator
+  }
 }

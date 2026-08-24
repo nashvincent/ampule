@@ -100,3 +100,12 @@ output "execution_pool_manifest_yaml" {
   description = "ExecutionPool YAML for kubectl apply."
   value       = yamlencode(local.execution_pool)
 }
+
+output "helm_values" {
+  description = "Non-secret placement values accepted directly by Ampule's Helm chart."
+  value = {
+    sessionApi = {
+      defaultExecutionPool = var.pool_name
+    }
+  }
+}

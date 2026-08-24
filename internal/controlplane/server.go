@@ -2,8 +2,10 @@ package controlplane
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 
 	"github.com/ampule-project/ampule/internal/capacity"
 	"github.com/ampule-project/ampule/internal/modelaccess"
@@ -14,6 +16,8 @@ import (
 )
 
 const maxBodyBytes = 1 << 20
+
+var executionPoolNamePattern = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$`)
 
 type Server struct {
 	store                    *postgres.Store
@@ -29,10 +33,11 @@ type Server struct {
 	operatorNodeFence        func(context.Context, string, string, string, string) error
 	nodeEnrollmentAuthorizer func(context.Context, string, string, string, string) error
 	operatorAWSFleetPolicy   func(string) (capacity.AWSFleetPolicyIdentity, bool)
+	defaultExecutionPool     string
 }
 
 func New(store *postgres.Store, logger *slog.Logger, modelRoutes *modelaccess.Catalog) *Server {
-	server := &Server{store: store, logger: logger, modelRoutes: modelRoutes, metrics: telemetry.NewControl(store)}
+	server := &Server{store: store, logger: logger, modelRoutes: modelRoutes, metrics: telemetry.NewControl(store), defaultExecutionPool: "local"}
 	if store != nil {
 		server.operatorNodeList = store.ListExecutionNodes
 		server.operatorNodeRetire = store.RetireExecutionNode
@@ -41,6 +46,17 @@ func New(store *postgres.Store, logger *slog.Logger, modelRoutes *modelaccess.Ca
 		server.nodeEnrollmentAuthorizer = store.AuthorizeNodeEnrollment
 	}
 	return server
+}
+
+// SetDefaultExecutionPool configures the server-owned placement target used
+// for newly created sessions. It is startup configuration, not a caller-owned
+// field in the public session API.
+func (s *Server) SetDefaultExecutionPool(pool string) error {
+	if s == nil || !executionPoolNamePattern.MatchString(pool) {
+		return fmt.Errorf("default execution pool must be a valid Kubernetes name")
+	}
+	s.defaultExecutionPool = pool
+	return nil
 }
 
 func NewAuthenticated(store *postgres.Store, logger *slog.Logger, modelRoutes *modelaccess.Catalog, auth *nodeauth.Service, operatorCredentials ...*operatorauth.Credential) *Server {

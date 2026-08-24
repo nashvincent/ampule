@@ -7,6 +7,7 @@ sessionApi:
   repository: REPLACE_WITH_REGISTRY/ampule/session-api
   digest: sha256:REPLACE_WITH_64_HEX_DIGEST
   replicas: 2
+  defaultExecutionPool: default
   service:
     type: ClusterIP
     port: 8080

@@ -627,6 +627,17 @@ func TestCreateSessionConcurrentIdempotencyPostgres(t *testing.T) {
 	if _, err := store.CreateSession(ctx, "ses_conflict", "concurrent-create-token", "claude-code", &different); !errors.Is(err, ErrConflict) {
 		t.Fatalf("different binding error = %v, want ErrConflict", err)
 	}
+
+	pooled, err := store.CreateSessionInPool(ctx, "ses_pool", "pool-create-token", "raw-process", "aws-default", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pooled.ExecutionPool != "aws-default" {
+		t.Fatalf("execution pool = %q, want aws-default", pooled.ExecutionPool)
+	}
+	if _, err := store.CreateSessionInPool(ctx, "ses_pool_conflict", "pool-create-token", "raw-process", "other-pool", nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("different execution pool error = %v, want ErrConflict", err)
+	}
 }
 
 func TestScheduleOneSkipsAndReportsLegacyNullBindingPostgres(t *testing.T) {

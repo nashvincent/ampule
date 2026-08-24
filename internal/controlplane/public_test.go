@@ -174,3 +174,21 @@ func TestListHarnessesAdvertisesClaudeCodeNativeDurableSessions(t *testing.T) {
 	}
 	t.Fatal("Claude Code harness is missing")
 }
+
+func TestServerOwnedDefaultExecutionPool(t *testing.T) {
+	server := New(nil, nil, nil)
+	if server.defaultExecutionPool != "local" {
+		t.Fatalf("default execution pool = %q, want local", server.defaultExecutionPool)
+	}
+	if err := server.SetDefaultExecutionPool("aws-default"); err != nil {
+		t.Fatal(err)
+	}
+	if server.defaultExecutionPool != "aws-default" {
+		t.Fatalf("configured execution pool = %q", server.defaultExecutionPool)
+	}
+	for _, invalid := range []string{"", "UPPER", "bad/pool", "-leading"} {
+		if err := server.SetDefaultExecutionPool(invalid); err == nil {
+			t.Fatalf("invalid execution pool %q was accepted", invalid)
+		}
+	}
+}

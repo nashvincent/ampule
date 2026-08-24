@@ -38,6 +38,7 @@ grep -q 'automountServiceAccountToken: true' "$aws_render"
 grep -q 'REPLACE_WITH_REGISTRY/ampule/session-api@sha256:aaaaaaaa' "$aws_render"
 grep -q 'REPLACE_WITH_REGISTRY/ampule/execution-pool-operator@sha256:bbbbbbbb' "$aws_render"
 grep -q '^            - name: AMPULE_NODE_AWS_FLEET_CATALOG_PATH$' "$aws_render"
+grep -A1 '^            - name: AMPULE_DEFAULT_EXECUTION_POOL$' "$aws_render" | grep -q 'value: "default"'
 grep -q '^            - name: AMPULE_NODE_API_TLS_CERT_PATH$' "$aws_render"
 grep -q '^              mountPath: /etc/ampule/database-ca$' "$aws_render"
 grep -q 'service.beta.kubernetes.io/aws-load-balancer-scheme: internal' "$aws_render"
@@ -65,6 +66,7 @@ fi
 for override in \
   'sessionApi.digest=dev' \
   'sessionApi.replicas=1' \
+  'sessionApi.defaultExecutionPool=INVALID/POOL' \
   'postgres.enabled=true' \
   'nodeApi.tls.existingSecret=' \
   'externalDatabase.ca.existingConfigMap=' \
