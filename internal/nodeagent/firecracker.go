@@ -558,6 +558,7 @@ func (m *Manager) readEvents(run *microVMRun) {
 func (m *Manager) cleanup(run *microVMRun) bool {
 	run.cleanupOnce.Do(func() {
 		processStopped := true
+		jailStopProven := run.jailID == ""
 		if run.conn != nil {
 			_ = run.conn.Close()
 		}
@@ -570,6 +571,8 @@ func (m *Manager) cleanup(run *microVMRun) bool {
 				if output, err := command.CombinedOutput(); err != nil {
 					m.logger.Error("Firecracker jail stop failed", "attempt_id", run.attemptID, "error", err, "output", strings.TrimSpace(string(output)))
 					processStopped = false
+				} else {
+					jailStopProven = true
 				}
 				cancel()
 			} else {
@@ -579,7 +582,10 @@ func (m *Manager) cleanup(run *microVMRun) bool {
 			go func() { _ = run.process.Wait(); close(done) }()
 			select {
 			case <-done:
-				processStopped = true
+				// With --new-pid-ns the jailer parent exits after cloning
+				// Firecracker, so its exit is not VM-death evidence. Only the
+				// privileged helper's empty-cgroup proof is authoritative.
+				processStopped = jailStopProven
 			case <-time.After(5 * time.Second):
 				if run.jailID == "" {
 					_ = syscall.Kill(-run.process.Process.Pid, syscall.SIGKILL)
