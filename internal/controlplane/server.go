@@ -103,7 +103,7 @@ func (s *Server) OpsHandler() http.Handler {
 		mux.Handle("GET /metrics", s.metrics.Handler())
 	}
 	mux.HandleFunc("GET /internal/v1/capacity/demand", s.capacityDemand)
-	mux.HandleFunc("GET /internal/v1/capacity/nodes", s.requireOperatorCredential(s.operatorNodeInventory))
+	mux.HandleFunc("POST /internal/v1/capacity/node-inventory", s.requireOperatorCredential(s.operatorNodeInventory))
 	mux.HandleFunc("POST /internal/v1/capacity/node-actions", s.requireOperatorCredential(s.operatorNodeAction))
 	mux.HandleFunc("GET /internal/v1/capacity/aws-fleet-policy", s.requireOperatorCredential(s.operatorAWSFleetPolicyIdentity))
 	return requestLogger(s.logger, mux)

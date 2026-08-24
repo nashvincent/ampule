@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -50,7 +51,7 @@ func TestOperatorEndpointsRequireExactlyOneCredentialWithoutCallingStore(t *test
 		"duplicate": {"Ampule-Operator " + testOperatorSecret, "Ampule-Operator " + testOperatorSecret},
 	} {
 		t.Run(name, func(t *testing.T) {
-			request := httptest.NewRequest(http.MethodGet, "/internal/v1/capacity/nodes?execution_pool=local", nil)
+			request := httptest.NewRequest(http.MethodPost, "/internal/v1/capacity/node-inventory", bytes.NewBufferString(`{"execution_pool":"local"}`))
 			for _, value := range headers {
 				request.Header.Add("Authorization", value)
 			}
@@ -85,7 +86,8 @@ func TestOperatorInventoryIsBoundedAndReturnsInfrastructureOnly(t *testing.T) {
 			}}}, nil
 		},
 	}
-	request := httptest.NewRequest(http.MethodGet, "/internal/v1/capacity/nodes?execution_pool=pool-a&target_node_id=node-target&target_incarnation_id=ninc-target", nil)
+	request := httptest.NewRequest(http.MethodPost, "/internal/v1/capacity/node-inventory", bytes.NewBufferString(
+		`{"execution_pool":"pool-a","targets":[{"node_id":"node-target","incarnation_id":"ninc-target"}]}`))
 	request.Header.Set("Authorization", "Ampule-Operator "+testOperatorSecret)
 	response := httptest.NewRecorder()
 	server.OpsHandler().ServeHTTP(response, request)
@@ -111,17 +113,17 @@ func TestOperatorInventoryRejectsPartialOrAmbiguousRecoveryTarget(t *testing.T) 
 			return capacity.NodeInventory{}, nil
 		},
 	}
-	for _, path := range []string{
-		"/internal/v1/capacity/nodes?execution_pool=pool-a&target_node_id=node-a",
-		"/internal/v1/capacity/nodes?execution_pool=pool-a&target_incarnation_id=ninc-a",
-		"/internal/v1/capacity/nodes?execution_pool=pool-a&target_node_id=node-a&target_node_id=node-b&target_incarnation_id=ninc-a",
+	for _, body := range []string{
+		`{"execution_pool":"","targets":[]}`,
+		`{"execution_pool":"pool-a","targets":[{"node_id":"","incarnation_id":"ninc-a"}]}`,
+		`{"execution_pool":"pool-a","targets":[{"node_id":"node-a"},{"node_id":"node-a"}]}`,
 	} {
-		request := httptest.NewRequest(http.MethodGet, path, nil)
+		request := httptest.NewRequest(http.MethodPost, "/internal/v1/capacity/node-inventory", bytes.NewBufferString(body))
 		request.Header.Set("Authorization", "Ampule-Operator "+testOperatorSecret)
 		response := httptest.NewRecorder()
 		server.OpsHandler().ServeHTTP(response, request)
 		if response.Code != http.StatusBadRequest {
-			t.Fatalf("%s status = %d", path, response.Code)
+			t.Fatalf("%s status = %d", body, response.Code)
 		}
 	}
 	if called {
@@ -141,8 +143,8 @@ func TestOperatorInventoryAcceptsMultipleLifecycleRecoveryTargets(t *testing.T) 
 			return capacity.NodeInventory{}, nil
 		},
 	}
-	request := httptest.NewRequest(http.MethodGet,
-		"/internal/v1/capacity/nodes?execution_pool=pool-a&target_node_id=node-a&target_incarnation_id=ninc-a&target_node_id=node-b&target_incarnation_id=", nil)
+	request := httptest.NewRequest(http.MethodPost, "/internal/v1/capacity/node-inventory", bytes.NewBufferString(
+		`{"execution_pool":"pool-a","targets":[{"node_id":"node-a","incarnation_id":"ninc-a"},{"node_id":"node-b"}]}`))
 	request.Header.Set("Authorization", "Ampule-Operator "+testOperatorSecret)
 	response := httptest.NewRecorder()
 	server.OpsHandler().ServeHTTP(response, request)
@@ -152,6 +154,32 @@ func TestOperatorInventoryAcceptsMultipleLifecycleRecoveryTargets(t *testing.T) 
 	want := []capacity.NodeInventoryTarget{{NodeID: "node-a", IncarnationID: "ninc-a"}, {NodeID: "node-b"}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("targets = %+v, want %+v", got, want)
+	}
+}
+
+func TestOperatorInventoryRejectsOversizedBatchBeforeStore(t *testing.T) {
+	called := false
+	server := &Server{
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)), operatorCredential: testOperatorCredential(t),
+		operatorNodeList: func(context.Context, string, int, []capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
+			called = true
+			return capacity.NodeInventory{}, nil
+		},
+	}
+	requestBody := capacity.NodeInventoryRequest{ExecutionPool: "pool-a", Targets: make([]capacity.NodeInventoryTarget, postgres.MaxNodeInventoryRows+1)}
+	for index := range requestBody.Targets {
+		requestBody.Targets[index] = capacity.NodeInventoryTarget{NodeID: fmt.Sprintf("node-%03d", index)}
+	}
+	encoded, err := json.Marshal(requestBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/internal/v1/capacity/node-inventory", bytes.NewReader(encoded))
+	request.Header.Set("Authorization", "Ampule-Operator "+testOperatorSecret)
+	response := httptest.NewRecorder()
+	server.OpsHandler().ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest || called {
+		t.Fatalf("status/store = %d/%v", response.Code, called)
 	}
 }
 

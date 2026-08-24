@@ -17,6 +17,7 @@ import (
 )
 
 const maxCapacityResponseBytes = 4 << 20
+const maxInventoryTargetsPerRequest = 500
 
 type capacityClient struct {
 	baseURL        *url.URL
@@ -55,14 +56,44 @@ func (c *capacityClient) snapshot(ctx context.Context) (capacity.Snapshot, error
 }
 
 func (c *capacityClient) nodes(ctx context.Context, pool string, targets []capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
-	var result capacity.NodeInventory
-	query := url.Values{"execution_pool": []string{pool}}
-	for _, target := range targets {
-		query.Add("target_node_id", target.NodeID)
-		query.Add("target_incarnation_id", target.IncarnationID)
+	if len(targets) == 0 {
+		return c.nodeInventoryPage(ctx, capacity.NodeInventoryRequest{ExecutionPool: pool})
 	}
-	path := "/internal/v1/capacity/nodes?" + query.Encode()
-	if err := c.doJSON(ctx, http.MethodGet, path, nil, true, &result); err != nil {
+	result := capacity.NodeInventory{Items: make([]capacity.NodeInventoryItem, 0)}
+	seen := make(map[string]struct{})
+	pages := 0
+	for start := 0; start < len(targets); start += maxInventoryTargetsPerRequest {
+		end := start + maxInventoryTargetsPerRequest
+		if end > len(targets) {
+			end = len(targets)
+		}
+		page, err := c.nodeInventoryPage(ctx, capacity.NodeInventoryRequest{ExecutionPool: pool, Targets: targets[start:end]})
+		if err != nil {
+			return capacity.NodeInventory{}, fmt.Errorf("read node inventory target batch %d: %w", pages+1, err)
+		}
+		pages++
+		result.Truncated = result.Truncated || page.Truncated
+		for _, item := range page.Items {
+			key := item.NodeID + "\x00" + item.IncarnationID
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			result.Items = append(result.Items, item)
+		}
+	}
+	// Multiple HTTP reads are not one database snapshot. Targeted lifecycle
+	// evidence remains exact, but ordinary fleet planning must hold rather than
+	// act on a merged generic inventory that may have changed between pages.
+	if pages > 1 {
+		result.Truncated = true
+	}
+	return result, nil
+}
+
+func (c *capacityClient) nodeInventoryPage(ctx context.Context, request capacity.NodeInventoryRequest) (capacity.NodeInventory, error) {
+	var result capacity.NodeInventory
+	if err := c.doJSON(ctx, http.MethodPost, "/internal/v1/capacity/node-inventory", request, true, &result); err != nil {
 		return capacity.NodeInventory{}, err
 	}
 	return result, nil

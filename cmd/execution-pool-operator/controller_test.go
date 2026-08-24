@@ -408,6 +408,44 @@ func TestAllConcurrentOfflineLifecycleTargetsAreRequestedAndCleanedUp(t *testing
 	}
 }
 
+func TestReconcileHeartbeatsMoreThanFiveHundredLifecycleTargets(t *testing.T) {
+	now := time.Now().UTC()
+	pool := awsPool("pool-a")
+	pool.Status.ObservedGeneration = pool.Metadata.Generation
+	const targetCount = 501
+	instances := make([]awsasg.Instance, 0, targetCount)
+	items := make([]capacity.NodeInventoryItem, 0, targetCount)
+	for index := 0; index < targetCount; index++ {
+		instanceID := fmt.Sprintf("i-%017x", index+1)
+		nodeID := "aws/aws/123456789012/us-east-1/" + instanceID
+		incarnation := fmt.Sprintf("ninc-%d", index+1)
+		instances = append(instances, awsasg.Instance{ID: instanceID, Lifecycle: "Terminating:Wait", Health: "Healthy", LaunchTime: now.Add(-time.Hour)})
+		pool.Status.TerminationLifecycleOperations = append(pool.Status.TerminationLifecycleOperations, terminationLifecycleOperationStatus{
+			InstanceID: instanceID, NodeID: nodeID, IncarnationID: incarnation,
+			Phase: string(executionpool.TerminationDraining), StartedAt: now.Add(-time.Minute), DeadlineAt: now.Add(time.Minute),
+		})
+		items = append(items, capacity.NodeInventoryItem{
+			NodeID: nodeID, IncarnationID: incarnation, Pool: "pool-a", State: "draining", Active: true,
+			ProfileRevision: testProfile, RegisteredAt: now.Add(-time.Hour), LastHeartbeatAt: now,
+		})
+	}
+	kube := &fakePoolStore{pools: []executionPool{pool}}
+	cap := &fakeCapacityAPI{snapshotValue: capacity.Snapshot{GeneratedAt: now}, inventory: capacity.NodeInventory{Items: items, Truncated: true}}
+	asg := &fakeASGAPI{group: awsasg.Group{DesiredCapacity: 0, MaxSize: 500, Instances: instances}}
+	if err := testOperator(kube, cap, asg).reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(cap.targets) != 1 || len(cap.targets[0]) != targetCount {
+		t.Fatalf("inventory targets = %d", len(cap.targets[0]))
+	}
+	if len(asg.heartbeats) != targetCount {
+		t.Fatalf("heartbeats = %d, want %d", len(asg.heartbeats), targetCount)
+	}
+	if len(kube.patches) != 2 || len(kube.patches[1].TerminationLifecycleOperations) != targetCount {
+		t.Fatalf("durable lifecycle operations were truncated: patches=%d operations=%d", len(kube.patches), len(kube.patches[len(kube.patches)-1].TerminationLifecycleOperations))
+	}
+}
+
 func TestUnregisteredReplacementSuccessPreservesLifecycleOperations(t *testing.T) {
 	now := time.Now().UTC()
 	pool := awsPool("pool-a")

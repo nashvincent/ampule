@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -51,11 +53,13 @@ func TestCapacityClientRequestsAllInventoryRecoveryTargets(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		query := r.URL.Query()
-		if query.Get("execution_pool") != "pool/a" ||
-			!reflect.DeepEqual(query["target_node_id"], []string{"node/a", "node/b"}) ||
-			!reflect.DeepEqual(query["target_incarnation_id"], []string{"ninc/a", ""}) || len(query) != 3 {
-			t.Errorf("inventory query = %q", r.URL.RawQuery)
+		var request capacity.NodeInventoryRequest
+		if r.Method != http.MethodPost || r.URL.Path != "/internal/v1/capacity/node-inventory" || json.NewDecoder(r.Body).Decode(&request) != nil {
+			t.Errorf("inventory request = %s %s", r.Method, r.URL.Path)
+		}
+		want := capacity.NodeInventoryRequest{ExecutionPool: "pool/a", Targets: []capacity.NodeInventoryTarget{{NodeID: "node/a", IncarnationID: "ninc/a"}, {NodeID: "node/b"}}}
+		if !reflect.DeepEqual(request, want) {
+			t.Errorf("inventory request = %+v, want %+v", request, want)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"items":[]}`))
@@ -68,6 +72,49 @@ func TestCapacityClientRequestsAllInventoryRecoveryTargets(t *testing.T) {
 	targets := []capacity.NodeInventoryTarget{{NodeID: "node/a", IncarnationID: "ninc/a"}, {NodeID: "node/b"}}
 	if _, err := client.nodes(context.Background(), "pool/a", targets); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCapacityClientBatchesTenThousandLifecycleTargets(t *testing.T) {
+	credentialPath := filepath.Join(t.TempDir(), "credential")
+	if err := os.WriteFile(credentialPath, []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		var request capacity.NodeInventoryRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			return
+		}
+		if request.ExecutionPool != "pool-a" || len(request.Targets) == 0 || len(request.Targets) > maxInventoryTargetsPerRequest {
+			t.Errorf("batch %d = pool %q, targets %d", requests, request.ExecutionPool, len(request.Targets))
+		}
+		items := make([]capacity.NodeInventoryItem, 0, len(request.Targets))
+		for _, target := range request.Targets {
+			items = append(items, capacity.NodeInventoryItem{NodeID: target.NodeID, IncarnationID: target.IncarnationID})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(capacity.NodeInventory{Items: items}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	client, err := newCapacityClient(server.URL, credentialPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := make([]capacity.NodeInventoryTarget, 10_000)
+	for index := range targets {
+		targets[index] = capacity.NodeInventoryTarget{NodeID: fmt.Sprintf("node-%05d", index), IncarnationID: fmt.Sprintf("ninc-%05d", index)}
+	}
+	inventory, err := client.nodes(context.Background(), "pool-a", targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requests != 20 || len(inventory.Items) != len(targets) || !inventory.Truncated {
+		t.Fatalf("batched inventory requests=%d items=%d truncated=%v", requests, len(inventory.Items), inventory.Truncated)
 	}
 }
 

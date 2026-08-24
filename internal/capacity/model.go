@@ -53,6 +53,14 @@ type NodeInventoryTarget struct {
 	IncarnationID string `json:"incarnation_id"`
 }
 
+// NodeInventoryRequest is the authenticated operator-only request for a
+// bounded operational inventory page plus explicitly pinned recovery targets.
+// The client batches large lifecycle sets; individual requests stay small.
+type NodeInventoryRequest struct {
+	ExecutionPool string                `json:"execution_pool"`
+	Targets       []NodeInventoryTarget `json:"targets,omitempty"`
+}
+
 // NodeInventoryItem intentionally exposes only infrastructure state. Active
 // work is a boolean so the operator never learns product session identities.
 type NodeInventoryItem struct {
