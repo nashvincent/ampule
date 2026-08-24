@@ -158,7 +158,7 @@ func TestOperatorNodeRetirementFencePostgres(t *testing.T) {
 		}
 	}
 
-	inventory, err := store.ListExecutionNodes(ctx, registration.Pool, MaxNodeInventoryRows, capacity.NodeInventoryTarget{})
+	inventory, err := store.ListExecutionNodes(ctx, registration.Pool, MaxNodeInventoryRows, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +172,7 @@ func TestOperatorNodeRetirementFencePostgres(t *testing.T) {
 	if err := store.RegisterNode(ctx, registration); err != nil {
 		t.Fatalf("same-incarnation registration was not idempotent: %v", err)
 	}
-	inventory, err = store.ListExecutionNodes(ctx, registration.Pool, MaxNodeInventoryRows, capacity.NodeInventoryTarget{})
+	inventory, err = store.ListExecutionNodes(ctx, registration.Pool, MaxNodeInventoryRows, nil)
 	if err != nil || inventory.Items[0].State != "draining" || inventory.Items[0].TerminationRequestedAt == nil {
 		t.Fatalf("same-incarnation registration cleared retirement: %+v, %v", inventory.Items, err)
 	}
@@ -203,7 +203,7 @@ func TestOperatorNodeRetirementFencePostgres(t *testing.T) {
 	}
 	// Offline history is excluded from the operational inventory unless the
 	// caller pins the exact recovery target. Live nodes are newest-first.
-	inventory, err = store.ListExecutionNodes(ctx, registration.Pool, 2, capacity.NodeInventoryTarget{})
+	inventory, err = store.ListExecutionNodes(ctx, registration.Pool, 2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,9 +220,9 @@ func TestOperatorNodeRetirementFencePostgres(t *testing.T) {
 		WHERE id = $1`, registration.ID); err != nil {
 		t.Fatal(err)
 	}
-	inventory, err = store.ListExecutionNodes(ctx, registration.Pool, MaxNodeInventoryRows, capacity.NodeInventoryTarget{
+	inventory, err = store.ListExecutionNodes(ctx, registration.Pool, MaxNodeInventoryRows, []capacity.NodeInventoryTarget{{
 		NodeID: registration.ID, IncarnationID: registration.IncarnationID,
-	})
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +366,7 @@ func TestOperationalNodeInventoryPinsOnlyExactOfflineRecoveryTargetPostgres(t *t
 		t.Fatal(err)
 	}
 
-	inventory, err := store.ListExecutionNodes(ctx, live.Pool, MaxNodeInventoryRows, capacity.NodeInventoryTarget{})
+	inventory, err := store.ListExecutionNodes(ctx, live.Pool, MaxNodeInventoryRows, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,17 +374,71 @@ func TestOperationalNodeInventoryPinsOnlyExactOfflineRecoveryTargetPostgres(t *t
 		t.Fatalf("operational inventory was poisoned by history: %+v", inventory)
 	}
 
-	target := capacity.NodeInventoryTarget{
-		NodeID: "node_inventory_history_501", IncarnationID: "ninc_inventory_history_501",
+	targets := []capacity.NodeInventoryTarget{
+		{NodeID: "node_inventory_history_500", IncarnationID: "ninc_inventory_history_500"},
+		{NodeID: "node_inventory_history_501", IncarnationID: "ninc_inventory_history_501"},
 	}
-	inventory, err = store.ListExecutionNodes(ctx, live.Pool, MaxNodeInventoryRows, target)
+	inventory, err = store.ListExecutionNodes(ctx, live.Pool, MaxNodeInventoryRows, targets)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if inventory.Truncated || len(inventory.Items) != 2 || inventory.Items[0].NodeID != live.ID ||
-		inventory.Items[1].NodeID != target.NodeID || inventory.Items[1].IncarnationID != target.IncarnationID ||
-		inventory.Items[1].State != "offline" || inventory.Items[1].TerminationRequestedAt == nil {
-		t.Fatalf("exact recovery target inventory = %+v", inventory)
+	if inventory.Truncated || len(inventory.Items) != 3 || inventory.Items[0].NodeID != live.ID {
+		t.Fatalf("concurrent recovery target inventory = %+v", inventory)
+	}
+	for index, target := range targets {
+		item := inventory.Items[index+1]
+		if item.NodeID != target.NodeID || item.IncarnationID != target.IncarnationID ||
+			item.State != "offline" || item.TerminationRequestedAt == nil {
+			t.Fatalf("recovery target %d = %+v", index, item)
+		}
+	}
+}
+
+func TestTruncatedOperationalInventoryStillIncludesLifecycleTargetsPostgres(t *testing.T) {
+	store := openIntegrationStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	seed := integrationRegistration(t, "node_inventory_overflow_seed")
+	seed.Pool = "pool-inventory-overflow"
+	if err := store.RegisterNode(ctx, seed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO execution_nodes(
+			id, incarnation_id, pool, architecture, execution_profile, state,
+			capacity, active_attempt_id, last_heartbeat_at, registered_at
+		)
+		SELECT
+			'node_inventory_overflow_' || series,
+			'ninc_inventory_overflow_' || series,
+			pool, architecture, execution_profile, 'draining', capacity, NULL,
+			now() - (series || ' seconds')::interval,
+			now() - (series || ' seconds')::interval
+		FROM execution_nodes CROSS JOIN generate_series(1, 501) AS series
+		WHERE id = $1`, seed.ID); err != nil {
+		t.Fatal(err)
+	}
+	targets := []capacity.NodeInventoryTarget{
+		{NodeID: "node_inventory_overflow_500", IncarnationID: "ninc_inventory_overflow_500"},
+		{NodeID: "node_inventory_overflow_501"},
+	}
+	inventory, err := store.ListExecutionNodes(ctx, seed.Pool, MaxNodeInventoryRows, targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !inventory.Truncated || len(inventory.Items) != MaxNodeInventoryRows+2 {
+		t.Fatalf("truncated targeted inventory size = %+v", inventory)
+	}
+	seen := make(map[string]capacity.NodeInventoryItem)
+	for _, item := range inventory.Items {
+		seen[item.NodeID] = item
+	}
+	for _, target := range targets {
+		item, ok := seen[target.NodeID]
+		if !ok || (target.IncarnationID != "" && item.IncarnationID != target.IncarnationID) {
+			t.Fatalf("target %q missing from truncated inventory", target.NodeID)
+		}
 	}
 }
 
@@ -420,9 +474,9 @@ func TestRetireOfflineUntombstonedNodePreservesOfflinePostgres(t *testing.T) {
 	if state != "offline" || !drainRequestedAt.Valid || !terminationRequestedAt.Valid {
 		t.Fatalf("recovered retirement state=%q drain=%v termination=%v", state, drainRequestedAt, terminationRequestedAt)
 	}
-	inventory, err := store.ListExecutionNodes(ctx, registration.Pool, MaxNodeInventoryRows, capacity.NodeInventoryTarget{
+	inventory, err := store.ListExecutionNodes(ctx, registration.Pool, MaxNodeInventoryRows, []capacity.NodeInventoryTarget{{
 		NodeID: registration.ID, IncarnationID: registration.IncarnationID,
-	})
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}

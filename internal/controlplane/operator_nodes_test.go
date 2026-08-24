@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -38,7 +39,7 @@ func TestOperatorEndpointsRequireExactlyOneCredentialWithoutCallingStore(t *test
 	server := &Server{
 		logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
 		operatorCredential: testOperatorCredential(t),
-		operatorNodeList: func(context.Context, string, int, capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
+		operatorNodeList: func(context.Context, string, int, []capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
 			called = true
 			return capacity.NodeInventory{}, nil
 		},
@@ -70,12 +71,13 @@ func TestOperatorInventoryIsBoundedAndReturnsInfrastructureOnly(t *testing.T) {
 	server := &Server{
 		logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
 		operatorCredential: testOperatorCredential(t),
-		operatorNodeList: func(_ context.Context, pool string, limit int, target capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
+		operatorNodeList: func(_ context.Context, pool string, limit int, targets []capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
 			if pool != "pool-a" || limit != postgres.MaxNodeInventoryRows {
 				t.Fatalf("pool/limit = %q/%d", pool, limit)
 			}
-			if target != (capacity.NodeInventoryTarget{NodeID: "node-target", IncarnationID: "ninc-target"}) {
-				t.Fatalf("target = %+v", target)
+			want := []capacity.NodeInventoryTarget{{NodeID: "node-target", IncarnationID: "ninc-target"}}
+			if !reflect.DeepEqual(targets, want) {
+				t.Fatalf("targets = %+v", targets)
 			}
 			return capacity.NodeInventory{Items: []capacity.NodeInventoryItem{{
 				NodeID: "node-a", IncarnationID: "ninc-a", Pool: pool, State: "busy", Active: true,
@@ -104,7 +106,7 @@ func TestOperatorInventoryRejectsPartialOrAmbiguousRecoveryTarget(t *testing.T) 
 	server := &Server{
 		logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
 		operatorCredential: testOperatorCredential(t),
-		operatorNodeList: func(context.Context, string, int, capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
+		operatorNodeList: func(context.Context, string, int, []capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
 			called = true
 			return capacity.NodeInventory{}, nil
 		},
@@ -124,6 +126,32 @@ func TestOperatorInventoryRejectsPartialOrAmbiguousRecoveryTarget(t *testing.T) 
 	}
 	if called {
 		t.Fatal("invalid recovery target reached store")
+	}
+}
+
+func TestOperatorInventoryAcceptsMultipleLifecycleRecoveryTargets(t *testing.T) {
+	var got []capacity.NodeInventoryTarget
+	server := &Server{
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)), operatorCredential: testOperatorCredential(t),
+		operatorNodeList: func(_ context.Context, pool string, limit int, targets []capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
+			if pool != "pool-a" || limit != postgres.MaxNodeInventoryRows {
+				t.Fatalf("pool/limit = %q/%d", pool, limit)
+			}
+			got = append([]capacity.NodeInventoryTarget(nil), targets...)
+			return capacity.NodeInventory{}, nil
+		},
+	}
+	request := httptest.NewRequest(http.MethodGet,
+		"/internal/v1/capacity/nodes?execution_pool=pool-a&target_node_id=node-a&target_incarnation_id=ninc-a&target_node_id=node-b&target_incarnation_id=", nil)
+	request.Header.Set("Authorization", "Ampule-Operator "+testOperatorSecret)
+	response := httptest.NewRecorder()
+	server.OpsHandler().ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", response.Code, response.Body.String())
+	}
+	want := []capacity.NodeInventoryTarget{{NodeID: "node-a", IncarnationID: "ninc-a"}, {NodeID: "node-b"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("targets = %+v, want %+v", got, want)
 	}
 }
 

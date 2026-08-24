@@ -54,12 +54,12 @@ func (c *capacityClient) snapshot(ctx context.Context) (capacity.Snapshot, error
 	return result, nil
 }
 
-func (c *capacityClient) nodes(ctx context.Context, pool string, target *capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
+func (c *capacityClient) nodes(ctx context.Context, pool string, targets []capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
 	var result capacity.NodeInventory
 	query := url.Values{"execution_pool": []string{pool}}
-	if target != nil {
-		query.Set("target_node_id", target.NodeID)
-		query.Set("target_incarnation_id", target.IncarnationID)
+	for _, target := range targets {
+		query.Add("target_node_id", target.NodeID)
+		query.Add("target_incarnation_id", target.IncarnationID)
 	}
 	path := "/internal/v1/capacity/nodes?" + query.Encode()
 	if err := c.doJSON(ctx, http.MethodGet, path, nil, true, &result); err != nil {

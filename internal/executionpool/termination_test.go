@@ -130,6 +130,29 @@ func TestNonInServiceNodesAreExcludedFromUsableCapacity(t *testing.T) {
 	}
 }
 
+func TestRetainedInstanceAlongsideMaximumReplacementDoesNotExceedPolicy(t *testing.T) {
+	in := baseInput()
+	in.Spec.MaxNodes = 1
+	in.ASG.MaxSize = 1
+	in.ASG.DesiredCapacity = 1
+	in.ASG.Instances = []ASGInstance{
+		{InstanceID: "i-replacement", LifecycleState: "InService", HealthStatus: "Healthy", LaunchTime: in.Now.Add(-time.Minute)},
+		{InstanceID: "i-retained", LifecycleState: "Terminating:Retained", HealthStatus: "Healthy", LaunchTime: in.Now.Add(-time.Hour)},
+	}
+	in.Nodes = nil
+	in.Demand.Queued = 0
+	plan := BuildPlan(in)
+	if len(plan.Status.Conditions) == 1 && plan.Status.Conditions[0].Reason == "FleetExceedsPolicyMaximum" {
+		t.Fatalf("retained instance counted as capacity-bearing: %+v", plan)
+	}
+
+	in.ASG.Instances[1].LifecycleState = "InService"
+	plan = BuildPlan(in)
+	if len(plan.Status.Conditions) != 1 || plan.Status.Conditions[0].Reason != "FleetExceedsPolicyMaximum" {
+		t.Fatalf("two capacity-bearing instances were accepted: %+v", plan)
+	}
+}
+
 func TestActiveTerminationSuppressesOrdinaryScaleIn(t *testing.T) {
 	in := scaleInInput()
 	idle := in.Now.Add(-time.Hour)

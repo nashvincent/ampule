@@ -204,6 +204,9 @@ type Input struct {
 	ASG             ASGState
 	Status          Status
 	SuppressScaleIn bool
+	// InventoryTruncated holds ordinary capacity mutations while allowing the
+	// separately targeted termination lifecycle state machine to make progress.
+	InventoryTruncated bool
 }
 
 // BuildPlan returns the next durable status and, at most, one external action.
@@ -442,6 +445,9 @@ func resumeUnregisteredReplacement(plan Plan, in Input) Plan {
 }
 
 func validateInput(in Input) string {
+	if in.InventoryTruncated {
+		return "NodeInventoryTruncated"
+	}
 	if in.Now.IsZero() || in.Spec.Name == "" || in.Spec.Architecture == "" || in.Spec.ProfileRevision == "" || in.Spec.PolicyRevision == "" {
 		return "InvalidConfiguration"
 	}
@@ -458,10 +464,11 @@ func validateInput(in Input) string {
 	if in.ASG.DesiredCapacity < 0 || in.ASG.MinSize < 0 || in.ASG.MaxSize < in.ASG.MinSize {
 		return "InvalidFleetState"
 	}
-	// The planner must have a complete, policy-bounded inventory before it
-	// can safely choose an exact instance. Until the AWS client supports
-	// pagination, an oversized observed fleet is not actionable.
-	if in.ASG.DesiredCapacity > in.Spec.MaxNodes || len(in.ASG.Instances) > in.Spec.MaxNodes {
+	// Retained and lifecycle-wait instances are already leaving the capacity
+	// set. AWS can legitimately report them alongside replacement instances at
+	// the configured maximum; counting them here would deadlock the lifecycle
+	// cleanup that removes them.
+	if in.ASG.DesiredCapacity > in.Spec.MaxNodes || capacityBearingASGInstances(in.ASG.Instances) > in.Spec.MaxNodes {
 		return "FleetExceedsPolicyMaximum"
 	}
 	if in.Demand.Queued < 0 || in.Demand.EligibleSlots < 0 || in.Demand.ProfileMismatches < 0 ||
@@ -476,6 +483,17 @@ func validateInput(in Input) string {
 		return "StaleDemand"
 	}
 	return ""
+}
+
+func capacityBearingASGInstances(instances []ASGInstance) int {
+	count := 0
+	for _, instance := range instances {
+		if instance.LifecycleState == "Terminating:Wait" || instance.LifecycleState == "Terminating:Retained" {
+			continue
+		}
+		count++
+	}
+	return count
 }
 
 func sameFleet(spec PoolSpec, asg ASGState) bool {

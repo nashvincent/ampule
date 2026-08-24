@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"reflect"
@@ -57,20 +58,15 @@ type fakeCapacityAPI struct {
 	policy        capacity.AWSFleetPolicyIdentity
 	policyErr     error
 	actions       []capacity.NodeActionRequest
-	targets       []*capacity.NodeInventoryTarget
+	targets       [][]capacity.NodeInventoryTarget
 	events        *[]string
 }
 
 func (f *fakeCapacityAPI) snapshot(context.Context) (capacity.Snapshot, error) {
 	return f.snapshotValue, f.snapshotErr
 }
-func (f *fakeCapacityAPI) nodes(_ context.Context, _ string, target *capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
-	if target == nil {
-		f.targets = append(f.targets, nil)
-	} else {
-		value := *target
-		f.targets = append(f.targets, &value)
-	}
+func (f *fakeCapacityAPI) nodes(_ context.Context, _ string, targets []capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
+	f.targets = append(f.targets, append([]capacity.NodeInventoryTarget(nil), targets...))
 	return f.inventory, nil
 }
 func (f *fakeCapacityAPI) fleetPolicy(_ context.Context, pool string) (capacity.AWSFleetPolicyIdentity, error) {
@@ -242,7 +238,7 @@ func TestTerminationPersistsPendingThenIssued(t *testing.T) {
 	if !reflect.DeepEqual(asg.terminations, []string{"i-0123456789abcdef0"}) {
 		t.Fatalf("terminations = %v", asg.terminations)
 	}
-	if len(cap.targets) != 1 || cap.targets[0] == nil || cap.targets[0].NodeID != nodeID || cap.targets[0].IncarnationID != incarnation {
+	if len(cap.targets) != 1 || len(cap.targets[0]) != 1 || cap.targets[0][0].NodeID != nodeID || cap.targets[0][0].IncarnationID != incarnation {
 		t.Fatalf("inventory recovery target = %+v", cap.targets)
 	}
 }
@@ -338,6 +334,110 @@ func TestTruncatedInventoryHoldsWithoutAWSMutation(t *testing.T) {
 	}
 	if len(kube.patches) != 1 || kube.patches[0].Conditions[0].Reason != "NodeInventoryTruncated" {
 		t.Fatalf("status = %+v", kube.patches)
+	}
+}
+
+func TestTruncatedGenericInventoryStillFencesExactLifecycleTarget(t *testing.T) {
+	now := time.Now().UTC()
+	nodeID := "aws/aws/123456789012/us-east-1/i-0123456789abcdef0"
+	kube := &fakePoolStore{pools: []executionPool{awsPool("pool-a")}}
+	cap := &fakeCapacityAPI{
+		snapshotValue: capacity.Snapshot{GeneratedAt: now},
+		inventory: capacity.NodeInventory{Truncated: true, Items: []capacity.NodeInventoryItem{{
+			NodeID: nodeID, IncarnationID: "ninc-a", Pool: "pool-a", State: "busy", Active: true,
+			ProfileRevision: testProfile, RegisteredAt: now.Add(-time.Hour), LastHeartbeatAt: now,
+		}}},
+	}
+	asg := &fakeASGAPI{group: awsGroup(1)}
+	asg.group.Instances[0].Lifecycle = "Terminating:Wait"
+	if err := testOperator(kube, cap, asg).reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(cap.actions) != 1 || cap.actions[0].Action != capacity.NodeActionFenceTermination ||
+		cap.actions[0].NodeID != nodeID || cap.actions[0].IncarnationID != "ninc-a" {
+		t.Fatalf("targeted lifecycle action = %+v", cap.actions)
+	}
+	if len(asg.desired) != 0 || len(asg.terminations) != 0 {
+		t.Fatal("truncated generic inventory caused an ordinary AWS mutation")
+	}
+	if len(kube.patches) != 2 || kube.patches[0].Conditions[0].Reason != "NodeInventoryTruncated" ||
+		kube.patches[1].Conditions[0].Reason != "NodeInventoryTruncated" {
+		t.Fatalf("truncated lifecycle status = %+v", kube.patches)
+	}
+	if len(cap.targets) != 1 || !reflect.DeepEqual(cap.targets[0], []capacity.NodeInventoryTarget{{NodeID: nodeID}}) {
+		t.Fatalf("target discovery request = %+v", cap.targets)
+	}
+}
+
+func TestAllConcurrentOfflineLifecycleTargetsAreRequestedAndCleanedUp(t *testing.T) {
+	now := time.Now().UTC()
+	pool := awsPool("pool-a")
+	pool.Status.ObservedGeneration = pool.Metadata.Generation
+	instances := []awsasg.Instance{
+		{ID: "i-00000000000000001", Lifecycle: "Terminating:Retained", Health: "Healthy", LaunchTime: now.Add(-time.Hour)},
+		{ID: "i-00000000000000002", Lifecycle: "Terminating:Retained", Health: "Healthy", LaunchTime: now.Add(-time.Hour)},
+	}
+	items := make([]capacity.NodeInventoryItem, 0, len(instances))
+	for index, instance := range instances {
+		nodeID := "aws/aws/123456789012/us-east-1/" + instance.ID
+		incarnation := fmt.Sprintf("ninc-%d", index+1)
+		pool.Status.TerminationLifecycleOperations = append(pool.Status.TerminationLifecycleOperations, terminationLifecycleOperationStatus{
+			InstanceID: instance.ID, NodeID: nodeID, IncarnationID: incarnation,
+			Phase: string(executionpool.TerminationAbandonIssued), StartedAt: now.Add(-time.Minute), DeadlineAt: now.Add(time.Minute),
+		})
+		items = append(items, capacity.NodeInventoryItem{
+			NodeID: nodeID, IncarnationID: incarnation, Pool: "pool-a", State: "offline",
+			ProfileRevision: testProfile, RegisteredAt: now.Add(-time.Hour), LastHeartbeatAt: now,
+		})
+	}
+	kube := &fakePoolStore{pools: []executionPool{pool}}
+	cap := &fakeCapacityAPI{snapshotValue: capacity.Snapshot{GeneratedAt: now}, inventory: capacity.NodeInventory{Items: items}}
+	asg := &fakeASGAPI{group: awsasg.Group{DesiredCapacity: 0, MaxSize: 3, Instances: instances}}
+	if err := testOperator(kube, cap, asg).reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	wantTargets := []capacity.NodeInventoryTarget{
+		{NodeID: pool.Status.TerminationLifecycleOperations[0].NodeID, IncarnationID: "ninc-1"},
+		{NodeID: pool.Status.TerminationLifecycleOperations[1].NodeID, IncarnationID: "ninc-2"},
+	}
+	if len(cap.targets) != 1 || !reflect.DeepEqual(cap.targets[0], wantTargets) {
+		t.Fatalf("concurrent recovery targets = %+v, want %+v", cap.targets, wantTargets)
+	}
+	if !reflect.DeepEqual(asg.retainedTerminations, []string{"i-00000000000000001", "i-00000000000000002"}) {
+		t.Fatalf("retained cleanup = %v", asg.retainedTerminations)
+	}
+}
+
+func TestUnregisteredReplacementSuccessPreservesLifecycleOperations(t *testing.T) {
+	now := time.Now().UTC()
+	pool := awsPool("pool-a")
+	pool.Status.ObservedGeneration = pool.Metadata.Generation
+	pool.Status.LastFreshDemandAt = ptrTime(now.Add(-time.Second))
+	pool.Status.UnregisteredReplacementOperation = &unregisteredReplacementOperationStatus{
+		InstanceID: "i-00000000000000001", Phase: string(executionpool.UnregisteredReplacementTerminatePending),
+		StartedAt: now.Add(-time.Minute), DeadlineAt: now.Add(time.Minute),
+	}
+	pool.Status.TerminationLifecycleOperations = []terminationLifecycleOperationStatus{{
+		InstanceID: "i-00000000000000002", NodeID: "aws/aws/123456789012/us-east-1/i-00000000000000002",
+		Phase: string(executionpool.TerminationContinueIssued), StartedAt: now.Add(-time.Minute), DeadlineAt: now.Add(time.Minute),
+	}}
+	kube := &fakePoolStore{pools: []executionPool{pool}}
+	cap := &fakeCapacityAPI{snapshotValue: capacity.Snapshot{GeneratedAt: now, Items: []capacity.Demand{{
+		ExecutionPool: "pool-a", ExecutionProfile: capacity.UnassignedProfile, QueuedRequests: 1,
+	}}}}
+	asg := &fakeASGAPI{group: awsasg.Group{DesiredCapacity: 1, MaxSize: 3, Instances: []awsasg.Instance{
+		{ID: "i-00000000000000001", Lifecycle: "InService", Health: "Healthy", ProtectedFromScaleIn: true, LaunchTime: now.Add(-time.Hour)},
+		{ID: "i-00000000000000002", Lifecycle: "Terminating:Wait", Health: "Healthy", LaunchTime: now.Add(-time.Hour)},
+	}}}
+	if err := testOperator(kube, cap, asg).reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(kube.patches) != 2 || len(kube.patches[1].TerminationLifecycleOperations) != 1 ||
+		kube.patches[1].TerminationLifecycleOperations[0].InstanceID != "i-00000000000000002" {
+		t.Fatalf("issued status lost lifecycle operations: %+v", kube.patches)
+	}
+	if !reflect.DeepEqual(asg.terminations, []string{"i-00000000000000001"}) {
+		t.Fatalf("replacement termination = %v", asg.terminations)
 	}
 }
 

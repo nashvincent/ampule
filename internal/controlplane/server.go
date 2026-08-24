@@ -23,7 +23,7 @@ type Server struct {
 	nodeAuth                 *nodeauth.Service
 	operatorCredential       *operatorauth.Credential
 	nodePoolAuthorizer       func(context.Context, string, string, string) error
-	operatorNodeList         func(context.Context, string, int, capacity.NodeInventoryTarget) (capacity.NodeInventory, error)
+	operatorNodeList         func(context.Context, string, int, []capacity.NodeInventoryTarget) (capacity.NodeInventory, error)
 	operatorNodeRetire       func(context.Context, string, string) error
 	operatorNodeOffline      func(context.Context, string, string) error
 	operatorNodeFence        func(context.Context, string, string, string, string) error

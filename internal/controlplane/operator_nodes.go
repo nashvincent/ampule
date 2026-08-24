@@ -24,26 +24,40 @@ func (s *Server) requireOperatorCredential(next http.HandlerFunc) http.HandlerFu
 func (s *Server) operatorNodeInventory(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	pool := query.Get("execution_pool")
-	target := capacity.NodeInventoryTarget{
-		NodeID:        query.Get("target_node_id"),
-		IncarnationID: query.Get("target_incarnation_id"),
-	}
-	targetSupplied := target.NodeID != "" || target.IncarnationID != ""
+	targetNodeIDs := query["target_node_id"]
+	targetIncarnationIDs := query["target_incarnation_id"]
+	targetSupplied := len(targetNodeIDs) != 0 || len(targetIncarnationIDs) != 0
 	wantFields := 1
 	if targetSupplied {
 		wantFields = 3
 	}
 	if len(query) != wantFields || len(query["execution_pool"]) != 1 || !validOperatorIdentity(pool) ||
-		(targetSupplied && (len(query["target_node_id"]) != 1 || len(query["target_incarnation_id"]) != 1 ||
-			!validOperatorIdentity(target.NodeID) || !validOperatorIdentity(target.IncarnationID))) {
+		(targetSupplied && (len(targetNodeIDs) == 0 || len(targetNodeIDs) != len(targetIncarnationIDs) ||
+			len(targetNodeIDs) > postgres.MaxNodeInventoryRows)) {
 		writeProblem(w, http.StatusBadRequest, "Invalid execution pool", "execution_pool must be supplied exactly once")
 		return
+	}
+	targets := make([]capacity.NodeInventoryTarget, 0, len(targetNodeIDs))
+	seen := make(map[string]struct{}, len(targetNodeIDs))
+	for index, nodeID := range targetNodeIDs {
+		incarnationID := targetIncarnationIDs[index]
+		if !validOperatorIdentity(nodeID) || (incarnationID != "" && !validOperatorIdentity(incarnationID)) {
+			writeProblem(w, http.StatusBadRequest, "Invalid execution pool", "node inventory targets are invalid")
+			return
+		}
+		key := nodeID + "\x00" + incarnationID
+		if _, exists := seen[key]; exists {
+			writeProblem(w, http.StatusBadRequest, "Invalid execution pool", "node inventory targets must be unique")
+			return
+		}
+		seen[key] = struct{}{}
+		targets = append(targets, capacity.NodeInventoryTarget{NodeID: nodeID, IncarnationID: incarnationID})
 	}
 	if s.operatorNodeList == nil {
 		writeProblem(w, http.StatusServiceUnavailable, "Node inventory is unavailable", "node inventory is not configured")
 		return
 	}
-	inventory, err := s.operatorNodeList(r.Context(), pool, postgres.MaxNodeInventoryRows, target)
+	inventory, err := s.operatorNodeList(r.Context(), pool, postgres.MaxNodeInventoryRows, targets)
 	if err != nil {
 		writeProblem(w, http.StatusServiceUnavailable, "Node inventory is unavailable", err.Error())
 		return

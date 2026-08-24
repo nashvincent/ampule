@@ -42,12 +42,15 @@ type NodeInventory struct {
 	Truncated bool                `json:"truncated"`
 }
 
-// NodeInventoryTarget pins the exact offline incarnation referenced by a
-// durable scale-in operation. Unrelated offline history is not operational
-// fleet state and must not consume the bounded reconciliation inventory.
+// NodeInventoryTarget pins a node referenced by a durable capacity operation.
+// IncarnationID is required once an operation has captured an incarnation. It
+// may be empty only while an AWS lifecycle operation is discovering whether
+// the provider instance ever registered. Unrelated offline history is not
+// operational fleet state and must not consume the bounded reconciliation
+// inventory.
 type NodeInventoryTarget struct {
-	NodeID        string
-	IncarnationID string
+	NodeID        string `json:"node_id"`
+	IncarnationID string `json:"incarnation_id"`
 }
 
 // NodeInventoryItem intentionally exposes only infrastructure state. Active

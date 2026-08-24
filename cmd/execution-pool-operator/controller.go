@@ -19,7 +19,7 @@ type poolStore interface {
 
 type capacityAPI interface {
 	snapshot(context.Context) (capacity.Snapshot, error)
-	nodes(context.Context, string, *capacity.NodeInventoryTarget) (capacity.NodeInventory, error)
+	nodes(context.Context, string, []capacity.NodeInventoryTarget) (capacity.NodeInventory, error)
 	fleetPolicy(context.Context, string) (capacity.AWSFleetPolicyIdentity, error)
 	nodeAction(context.Context, capacity.NodeActionRequest) error
 }
@@ -127,27 +127,36 @@ func (o *operator) reconcileAWS(ctx context.Context, pool executionPool, snapsho
 		return err
 	}
 
-	var inventoryTarget *capacity.NodeInventoryTarget
+	inventoryTargets := make([]capacity.NodeInventoryTarget, 0, 1+len(group.Instances))
 	if operation := pool.Status.ScaleInOperation; operation != nil {
-		inventoryTarget = &capacity.NodeInventoryTarget{NodeID: operation.NodeID, IncarnationID: operation.IncarnationID}
-	} else if len(pool.Status.TerminationLifecycleOperations) != 0 {
-		operation := pool.Status.TerminationLifecycleOperations[0]
-		if operation.IncarnationID != "" {
-			inventoryTarget = &capacity.NodeInventoryTarget{NodeID: operation.NodeID, IncarnationID: operation.IncarnationID}
-		}
+		inventoryTargets = append(inventoryTargets, capacity.NodeInventoryTarget{NodeID: operation.NodeID, IncarnationID: operation.IncarnationID})
 	}
-	inventory, err := o.capacity.nodes(ctx, pool.Metadata.Name, inventoryTarget)
+	knownLifecycle := make(map[string]terminationLifecycleOperationStatus, len(pool.Status.TerminationLifecycleOperations))
+	for _, operation := range pool.Status.TerminationLifecycleOperations {
+		knownLifecycle[operation.InstanceID] = operation
+	}
+	for _, instance := range group.Instances {
+		if instance.Lifecycle != "Terminating:Wait" && instance.Lifecycle != "Terminating:Retained" {
+			continue
+		}
+		operation := knownLifecycle[instance.ID]
+		nodeID := operation.NodeID
+		if nodeID == "" {
+			nodeID = strings.Join([]string{"aws", policy.Partition, policy.AccountID, policy.Region, instance.ID}, "/")
+		}
+		inventoryTargets = append(inventoryTargets, capacity.NodeInventoryTarget{NodeID: nodeID, IncarnationID: operation.IncarnationID})
+	}
+	inventoryTargets = uniqueInventoryTargets(inventoryTargets)
+	inventory, err := o.capacity.nodes(ctx, pool.Metadata.Name, inventoryTargets)
 	if err != nil {
 		if patchErr := o.patchFailure(ctx, pool, "NodeInventoryUnavailable", "node inventory is unavailable; capacity is held"); patchErr != nil {
 			return errors.Join(err, patchErr)
 		}
 		return err
 	}
-	if inventory.Truncated {
-		return o.patchFailure(ctx, pool, "NodeInventoryTruncated", "node inventory is incomplete; capacity is held")
-	}
 	now := time.Now().UTC()
 	input := plannerInput(now, pool, policy, snapshot, inventory, group)
+	input.InventoryTruncated = inventory.Truncated
 	terminationPlan := executionpool.BuildTerminationPlan(now, input.Spec, input.Nodes, input.ASG.Instances, plannerTerminationOperations(pool.Status))
 	input.SuppressScaleIn = terminationPlan.Active
 	plan := executionpool.BuildPlan(input)
@@ -186,6 +195,7 @@ func (o *operator) reconcileAWS(ctx context.Context, pool executionPool, snapsho
 	if _, terminating := plan.Action.(executionpool.TerminateInstance); terminating {
 		plan.Status = executionpool.ActionSucceeded(plan.Status, plan.Action)
 		issuedStatus := statusFromPlan(time.Now().UTC(), persistedPool, snapshot, inventory, group, plan)
+		issuedStatus.TerminationLifecycleOperations = status.TerminationLifecycleOperations
 		if _, err := o.kube.patchStatus(ctx, persistedPool.Metadata, issuedStatus); err != nil {
 			// The pending pre-action record remains durable, so the next pass
 			// safely retries when this acknowledgement write is lost.
@@ -194,6 +204,20 @@ func (o *operator) reconcileAWS(ctx context.Context, pool executionPool, snapsho
 	}
 	o.logger.Info("applied execution-pool action", "pool", pool.Metadata.Name, "action", fmt.Sprintf("%T", plan.Action))
 	return nil
+}
+
+func uniqueInventoryTargets(targets []capacity.NodeInventoryTarget) []capacity.NodeInventoryTarget {
+	result := make([]capacity.NodeInventoryTarget, 0, len(targets))
+	seen := make(map[string]struct{}, len(targets))
+	for _, target := range targets {
+		key := target.NodeID + "\x00" + target.IncarnationID
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		result = append(result, target)
+	}
+	return result
 }
 
 func (o *operator) executeTerminationAction(ctx context.Context, config awsasg.Config, action executionpool.TerminationAction) error {

@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -143,29 +144,35 @@ func (s *Store) AuthorizeNodeEnrollment(ctx context.Context, nodeID, incarnation
 	return tx.Commit()
 }
 
-func (s *Store) ListExecutionNodes(ctx context.Context, pool string, limit int, target capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
+func (s *Store) ListExecutionNodes(ctx context.Context, pool string, limit int, targets []capacity.NodeInventoryTarget) (capacity.NodeInventory, error) {
 	if !validInfrastructureIdentity(pool) {
 		return capacity.NodeInventory{}, fmt.Errorf("invalid execution pool")
 	}
 	if limit <= 0 || limit > MaxNodeInventoryRows {
 		return capacity.NodeInventory{}, fmt.Errorf("node inventory limit must be between 1 and %d", MaxNodeInventoryRows)
 	}
-	hasTarget := target.NodeID != "" || target.IncarnationID != ""
-	if hasTarget && (!validInfrastructureIdentity(target.NodeID) || !validInfrastructureIdentity(target.IncarnationID)) {
-		return capacity.NodeInventory{}, fmt.Errorf("invalid node inventory target")
+	if len(targets) > MaxNodeInventoryRows {
+		return capacity.NodeInventory{}, fmt.Errorf("node inventory targets must not exceed %d", MaxNodeInventoryRows)
+	}
+	seenTargets := make(map[string]struct{}, len(targets))
+	for _, target := range targets {
+		if !validInfrastructureIdentity(target.NodeID) || (target.IncarnationID != "" && !validInfrastructureIdentity(target.IncarnationID)) {
+			return capacity.NodeInventory{}, fmt.Errorf("invalid node inventory target")
+		}
+		key := target.NodeID + "\x00" + target.IncarnationID
+		if _, exists := seenTargets[key]; exists {
+			return capacity.NodeInventory{}, fmt.Errorf("duplicate node inventory target")
+		}
+		seenTargets[key] = struct{}{}
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, incarnation_id, pool, state, active_attempt_id IS NOT NULL,
 		       execution_profile->>'revision', registered_at, last_heartbeat_at,
 		       drain_requested_at, termination_requested_at
 		FROM execution_nodes
-		WHERE pool = $1
-		  AND (
-		    state <> 'offline'
-		    OR ($3 <> '' AND id = $3 AND incarnation_id = $4)
-		  )
-		ORDER BY (state = 'offline'), termination_requested_at DESC NULLS LAST, registered_at DESC, id, incarnation_id
-		LIMIT $2 + 1`, pool, limit, target.NodeID, target.IncarnationID)
+		WHERE pool = $1 AND state <> 'offline'
+		ORDER BY termination_requested_at DESC NULLS LAST, registered_at DESC, id, incarnation_id
+		LIMIT $2 + 1`, pool, limit)
 	if err != nil {
 		return capacity.NodeInventory{}, fmt.Errorf("query node inventory: %w", err)
 	}
@@ -198,6 +205,65 @@ func (s *Store) ListExecutionNodes(ctx context.Context, pool string, limit int, 
 	}
 	if err := rows.Err(); err != nil {
 		return capacity.NodeInventory{}, err
+	}
+
+	// Recovery targets are read separately from the bounded operational page.
+	// This makes every concurrent lifecycle target visible even when more than
+	// limit unrelated nodes exist. Truncated still reports that the generic
+	// inventory is incomplete, so ordinary placement mutations remain held.
+	byIdentity := make(map[string]struct{}, len(result.Items))
+	for _, item := range result.Items {
+		byIdentity[item.NodeID+"\x00"+item.IncarnationID] = struct{}{}
+	}
+	if len(targets) == 0 {
+		return result, nil
+	}
+	encodedTargets, err := json.Marshal(targets)
+	if err != nil {
+		return capacity.NodeInventory{}, fmt.Errorf("encode node inventory targets: %w", err)
+	}
+	targetRows, err := s.db.QueryContext(ctx, `
+		SELECT n.id, n.incarnation_id, n.pool, n.state, n.active_attempt_id IS NOT NULL,
+		       n.execution_profile->>'revision', n.registered_at, n.last_heartbeat_at,
+		       n.drain_requested_at, n.termination_requested_at
+		FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS requested(value, ordinal)
+		JOIN execution_nodes n
+		  ON n.id = requested.value->>'node_id'
+		 AND (requested.value->>'incarnation_id' = '' OR n.incarnation_id = requested.value->>'incarnation_id')
+		WHERE n.pool = $1
+		ORDER BY requested.ordinal`, pool, string(encodedTargets))
+	if err != nil {
+		return capacity.NodeInventory{}, fmt.Errorf("query targeted node inventory: %w", err)
+	}
+	defer targetRows.Close()
+	for targetRows.Next() {
+		var item capacity.NodeInventoryItem
+		var drain, termination sql.NullTime
+		if err := targetRows.Scan(
+			&item.NodeID, &item.IncarnationID, &item.Pool, &item.State, &item.Active,
+			&item.ProfileRevision, &item.RegisteredAt, &item.LastHeartbeatAt, &drain, &termination,
+		); err != nil {
+			return capacity.NodeInventory{}, fmt.Errorf("scan targeted node inventory: %w", err)
+		}
+		key := item.NodeID + "\x00" + item.IncarnationID
+		if _, exists := byIdentity[key]; exists {
+			continue
+		}
+		item.RegisteredAt = item.RegisteredAt.UTC()
+		item.LastHeartbeatAt = item.LastHeartbeatAt.UTC()
+		if drain.Valid {
+			value := drain.Time.UTC()
+			item.DrainRequestedAt = &value
+		}
+		if termination.Valid {
+			value := termination.Time.UTC()
+			item.TerminationRequestedAt = &value
+		}
+		result.Items = append(result.Items, item)
+		byIdentity[key] = struct{}{}
+	}
+	if err := targetRows.Err(); err != nil {
+		return capacity.NodeInventory{}, fmt.Errorf("read targeted node inventory: %w", err)
 	}
 	return result, nil
 }
