@@ -36,7 +36,7 @@ func validTestConfig(t *testing.T) Config {
 		NodeID: "node", NodeIncarnationID: "ninc_test", Pool: "local", Architecture: "arm64",
 		ExecutionProfile: profile, ControlPlaneURL: "http://localhost:8080", ControlPlaneAllowInsecure: true,
 		EnrollmentMode: "local-psk", BootstrapCredentialPath: bootstrapPath,
-		LabRoot: "/lab", DataDir: "/data", FirecrackerPath: "/firecracker",
+		LabRoot: "/lab", DataDir: "/data", FirecrackerPath: "/firecracker", FirecrackerLauncher: "direct",
 		KernelPath: "/kernel", GuestImagePath: "/guest.ext4",
 		GuestImageManifestPath: "/guest.ext4.manifest.json", NetworkTap: "ampule-tap0",
 		GuestSourceIP: "172.16.0.2", ModelRelaySocket: "/run/ampule/model-relay.sock",
@@ -147,6 +147,29 @@ func TestConfigRejectsRelativeMachinePaths(t *testing.T) {
 	config.FirecrackerPath = "firecracker"
 	if err := config.Validate(); err == nil {
 		t.Fatal("relative Firecracker path must be rejected")
+	}
+}
+
+func TestConfigRequiresPinnedAbsoluteJailerBoundary(t *testing.T) {
+	config := validTestConfig(t)
+	config.FirecrackerLauncher = "jailer"
+	config.JailerHelperPath = "/usr/local/libexec/ampule-jailer-helper"
+	config.JailerChrootBase = "/srv/ampule/jailer"
+	if err := config.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*Config){
+		"relative helper": func(value *Config) { value.JailerHelperPath = "helper" },
+		"root chroot":     func(value *Config) { value.JailerChrootBase = "/" },
+		"unknown mode":    func(value *Config) { value.FirecrackerLauncher = "sudo-firecracker" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			candidate := config
+			mutate(&candidate)
+			if err := candidate.Validate(); err == nil {
+				t.Fatal("unsafe launcher configuration was accepted")
+			}
+		})
 	}
 }
 

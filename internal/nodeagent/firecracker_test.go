@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,6 +30,27 @@ func TestStartRejectsMismatchedExecutionProfileBeforeSideEffects(t *testing.T) {
 	}
 	if manager.active != nil {
 		t.Fatal("profile mismatch mutated manager state")
+	}
+}
+
+func TestJailIDForAttemptIsStableAndJailerSafe(t *testing.T) {
+	first := jailIDForAttempt("att_0123456789abcdef0123456789abcdef")
+	second := jailIDForAttempt("att_0123456789abcdef0123456789abcdef")
+	other := jailIDForAttempt("att_fedcba9876543210fedcba9876543210")
+	if first != second || first == other {
+		t.Fatalf("jail identity mapping is not stable and unique: %q %q %q", first, second, other)
+	}
+	if len(first) != len("ampule-")+32 {
+		t.Fatalf("jail identity length = %d", len(first))
+	}
+	hexID := strings.TrimPrefix(first, "ampule-")
+	if len(hexID) != 32 {
+		t.Fatalf("jail identity suffix = %q", hexID)
+	}
+	for _, character := range hexID {
+		if (character < 'a' || character > 'f') && (character < '0' || character > '9') && character != '-' {
+			t.Fatalf("jailer-unsafe character %q in %q", character, first)
+		}
 	}
 }
 

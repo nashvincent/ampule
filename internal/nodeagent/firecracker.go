@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -72,6 +73,8 @@ type microVMRun struct {
 	rootfs      string
 	apiSocket   string
 	vsock       string
+	jailID      string
+	jailRoot    string
 	process     *exec.Cmd
 	console     *os.File
 	conn        net.Conn
@@ -79,6 +82,7 @@ type microVMRun struct {
 	writer      *bufio.Writer
 	writeMu     sync.Mutex
 	cleanupOnce sync.Once
+	cleanupOK   bool
 	relayBound  bool
 	done        chan struct{}
 }
@@ -123,8 +127,15 @@ func (m *Manager) Start(ctx context.Context, payload StartPayload) error {
 		done:      make(chan struct{}),
 	}
 	run.rootfs = filepath.Join(run.directory, "rootfs.ext4")
-	run.apiSocket = filepath.Join(run.directory, "firecracker.sock")
-	run.vsock = filepath.Join(run.directory, "vsock.sock")
+	if m.config.FirecrackerLauncher == "jailer" {
+		run.jailID = jailIDForAttempt(payload.AttemptID)
+		run.jailRoot = filepath.Join(m.config.JailerChrootBase, "firecracker", run.jailID, "root")
+		run.apiSocket = filepath.Join(run.jailRoot, "run", "firecracker.socket")
+		run.vsock = filepath.Join(run.jailRoot, "run", "vsock.sock")
+	} else {
+		run.apiSocket = filepath.Join(run.directory, "firecracker.sock")
+		run.vsock = filepath.Join(run.directory, "vsock.sock")
+	}
 
 	m.mu.Lock()
 	if m.active != nil {
@@ -351,12 +362,33 @@ func (m *Manager) boot(ctx context.Context, run *microVMRun, restore *checkpoint
 	if output, err := copyCommand.CombinedOutput(); err != nil {
 		return fmt.Errorf("copy guest image: %w: %s", err, output)
 	}
+	if err := os.Chmod(run.rootfs, 0o660); err != nil {
+		return fmt.Errorf("secure guest root filesystem: %w", err)
+	}
 	console, err := os.OpenFile(filepath.Join(run.directory, "console.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
 	if err != nil {
 		return err
 	}
 	run.console = console
-	run.process = exec.Command(m.config.FirecrackerPath, "--api-sock", run.apiSocket)
+	kernelPath := m.config.KernelPath
+	rootfsPath := run.rootfs
+	workspacePath := workspace
+	vsockPath := run.vsock
+	if m.config.FirecrackerLauncher == "jailer" {
+		// The root-owned helper validates these opaque identities, derives every
+		// host path from fixed roots, links the three resources into the jail,
+		// and invokes the same-version jailer. No caller-controlled path crosses
+		// the privilege boundary.
+		run.process = exec.Command("/usr/bin/sudo", "--non-interactive", m.config.JailerHelperPath,
+			"run", run.jailID, run.attemptID, run.sessionID)
+		kernelPath = "/kernel"
+		rootfsPath = "/rootfs.ext4"
+		workspacePath = "/workspace.ext4"
+		vsockPath = "/run/vsock.sock"
+	} else {
+		run.process = exec.Command(m.config.FirecrackerPath, "--api-sock", run.apiSocket)
+	}
+	run.process.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	run.process.Stdout = console
 	run.process.Stderr = console
 	if err := run.process.Start(); err != nil {
@@ -373,11 +405,11 @@ func (m *Manager) boot(ctx context.Context, run *microVMRun, restore *checkpoint
 		body any
 	}{
 		{"/machine-config", map[string]any{"vcpu_count": 1, "mem_size_mib": 256, "smt": false}},
-		{"/boot-source", map[string]any{"kernel_image_path": m.config.KernelPath, "boot_args": "keep_bootcon console=ttyS0 reboot=k panic=1"}},
-		{"/drives/rootfs", map[string]any{"drive_id": "rootfs", "path_on_host": run.rootfs, "is_root_device": true, "is_read_only": false}},
-		{"/drives/workspace", map[string]any{"drive_id": "workspace", "path_on_host": workspace, "is_root_device": false, "is_read_only": false}},
+		{"/boot-source", map[string]any{"kernel_image_path": kernelPath, "boot_args": "keep_bootcon console=ttyS0 reboot=k panic=1"}},
+		{"/drives/rootfs", map[string]any{"drive_id": "rootfs", "path_on_host": rootfsPath, "is_root_device": true, "is_read_only": false}},
+		{"/drives/workspace", map[string]any{"drive_id": "workspace", "path_on_host": workspacePath, "is_root_device": false, "is_read_only": false}},
 		{"/network-interfaces/eth0", map[string]any{"iface_id": "eth0", "guest_mac": "06:00:ac:10:00:02", "host_dev_name": m.config.NetworkTap}},
-		{"/vsock", map[string]any{"guest_cid": 3, "uds_path": run.vsock}},
+		{"/vsock", map[string]any{"guest_cid": 3, "uds_path": vsockPath}},
 		{"/actions", map[string]any{"action_type": "InstanceStart"}},
 	}
 	for _, request := range requests {
@@ -412,6 +444,9 @@ func (m *Manager) prepareWorkspace(ctx context.Context, sessionID string, restor
 		if err := artifacts.Materialize(ctx, *restore, path); err != nil {
 			return "", err
 		}
+		if err := os.Chmod(path, 0o660); err != nil {
+			return "", err
+		}
 		return path, nil
 	}
 	// No committed restore means a genuinely new workspace. Never silently
@@ -433,7 +468,7 @@ func (m *Manager) prepareWorkspace(ctx context.Context, sessionID string, restor
 	if output, err := command.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("mkfs.ext4: %w: %s", err, output)
 	}
-	if err := os.Chmod(temporaryPath, 0o640); err != nil {
+	if err := os.Chmod(temporaryPath, 0o660); err != nil {
 		return "", err
 	}
 	file, err := os.Open(temporaryPath)
@@ -497,7 +532,10 @@ func (m *Manager) readEvents(run *microVMRun) {
 			// Finish local teardown before the terminal event makes this node
 			// schedulable in the control plane.
 			terminal = true
-			m.cleanup(run)
+			if !m.cleanup(run) {
+				m.logger.Error("terminal event withheld because Firecracker teardown was not proven", "attempt_id", run.attemptID)
+				return
+			}
 		}
 		if err := m.reporter(context.Background(), run.attemptID, payload); err != nil {
 			m.logger.Error("native event could not be persisted", "attempt_id", run.attemptID, "error", err)
@@ -517,20 +555,45 @@ func (m *Manager) readEvents(run *microVMRun) {
 	}
 }
 
-func (m *Manager) cleanup(run *microVMRun) {
+func (m *Manager) cleanup(run *microVMRun) bool {
 	run.cleanupOnce.Do(func() {
+		processStopped := true
 		if run.conn != nil {
 			_ = run.conn.Close()
 		}
 		if run.process != nil && run.process.Process != nil {
-			_ = run.process.Process.Signal(syscall.SIGTERM)
+			// Jailer teardown crosses the privilege boundary only through the
+			// fixed-ID helper. Direct local mode retains process-group signals.
+			if run.jailID != "" {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				command := exec.CommandContext(ctx, "/usr/bin/sudo", "--non-interactive", m.config.JailerHelperPath, "stop", run.jailID)
+				if output, err := command.CombinedOutput(); err != nil {
+					m.logger.Error("Firecracker jail stop failed", "attempt_id", run.attemptID, "error", err, "output", strings.TrimSpace(string(output)))
+					processStopped = false
+				}
+				cancel()
+			} else {
+				_ = syscall.Kill(-run.process.Process.Pid, syscall.SIGTERM)
+			}
 			done := make(chan struct{})
 			go func() { _ = run.process.Wait(); close(done) }()
 			select {
 			case <-done:
-			case <-time.After(3 * time.Second):
-				_ = run.process.Process.Kill()
-				<-done
+				processStopped = true
+			case <-time.After(5 * time.Second):
+				if run.jailID == "" {
+					_ = syscall.Kill(-run.process.Process.Pid, syscall.SIGKILL)
+					select {
+					case <-done:
+						processStopped = true
+					case <-time.After(2 * time.Second):
+						m.logger.Error("Firecracker process did not exit after SIGKILL", "attempt_id", run.attemptID)
+						processStopped = false
+					}
+				} else {
+					m.logger.Error("jailed Firecracker process did not exit after cgroup kill", "attempt_id", run.attemptID)
+					processStopped = false
+				}
 			}
 		}
 		if run.console != nil {
@@ -544,16 +607,45 @@ func (m *Manager) cleanup(run *microVMRun) {
 			cancel()
 			run.relayBound = false
 		}
-		for _, path := range []string{run.rootfs, run.apiSocket, run.vsock, filepath.Join(run.directory, "firecracker.pid")} {
-			_ = os.Remove(path)
+		if run.jailID != "" && processStopped {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			command := exec.CommandContext(ctx, "/usr/bin/sudo", "--non-interactive", m.config.JailerHelperPath, "cleanup", run.jailID)
+			if output, err := command.CombinedOutput(); err != nil {
+				m.logger.Error("Firecracker jail cleanup failed", "attempt_id", run.attemptID, "error", err, "output", strings.TrimSpace(string(output)))
+				processStopped = false
+			}
+			cancel()
 		}
-		m.mu.Lock()
-		if m.active == run {
-			m.active = nil
+		if processStopped {
+			for _, path := range []string{run.rootfs, filepath.Join(run.directory, "firecracker.pid")} {
+				_ = os.Remove(path)
+			}
+			if run.jailID == "" {
+				for _, path := range []string{run.apiSocket, run.vsock} {
+					_ = os.Remove(path)
+				}
+			}
+			if !m.config.RetainAttemptLogs {
+				_ = os.Remove(filepath.Join(run.directory, "console.log"))
+				_ = os.Remove(run.directory)
+			}
+			m.mu.Lock()
+			if m.active == run {
+				m.active = nil
+			}
+			m.mu.Unlock()
+			run.cleanupOK = true
+		} else {
+			m.logger.Error("attempt remains fenced because Firecracker teardown was not proven", "attempt_id", run.attemptID)
 		}
-		m.mu.Unlock()
 		close(run.done)
 	})
+	return run.cleanupOK
+}
+
+func jailIDForAttempt(attemptID string) string {
+	digest := sha256.Sum256([]byte(attemptID))
+	return fmt.Sprintf("ampule-%x", digest[:16])
 }
 
 func (run *microVMRun) send(message any) error {

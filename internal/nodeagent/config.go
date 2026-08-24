@@ -39,6 +39,9 @@ type Config struct {
 	LabRoot                   string
 	DataDir                   string
 	FirecrackerPath           string
+	FirecrackerLauncher       string
+	JailerHelperPath          string
+	JailerChrootBase          string
 	KernelPath                string
 	GuestImagePath            string
 	GuestImageManifestPath    string
@@ -58,6 +61,7 @@ type Config struct {
 	CheckpointCacheDir        string
 	CheckpointCacheGC         checkpointartifact.GCPolicy
 	CheckpointCacheGCInterval time.Duration
+	RetainAttemptLogs         bool
 	CredentialsDirectory      string
 }
 
@@ -99,6 +103,10 @@ func LoadConfig() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	retainAttemptLogs, err := envBool("AMPULE_RETAIN_ATTEMPT_LOGS", true)
+	if err != nil {
+		return Config{}, err
+	}
 	dataDir := envOr("AMPULE_DATA_DIR", filepath.Join(home, ".local", "share", "ampule"))
 	controlPlaneAllowInsecure, err := envBool("AMPULE_NODE_API_ALLOW_INSECURE", false)
 	if err != nil {
@@ -127,6 +135,9 @@ func LoadConfig() (Config, error) {
 		LabRoot:                   labRoot,
 		DataDir:                   dataDir,
 		FirecrackerPath:           envOr("AMPULE_FIRECRACKER_PATH", filepath.Join(labRoot, "bin", "firecracker")),
+		FirecrackerLauncher:       envOr("AMPULE_FIRECRACKER_LAUNCHER", "direct"),
+		JailerHelperPath:          envOr("AMPULE_JAILER_HELPER_PATH", "/usr/local/libexec/ampule-jailer-helper"),
+		JailerChrootBase:          envOr("AMPULE_JAILER_CHROOT_BASE", "/srv/ampule/jailer"),
 		KernelPath:                envOr("AMPULE_KERNEL_PATH", filepath.Join(labRoot, "artifacts", "vmlinux-6.1.155")),
 		GuestImagePath:            guestImagePath,
 		GuestImageManifestPath:    envOr("AMPULE_GUEST_IMAGE_MANIFEST_PATH", guestImagePath+".manifest.json"),
@@ -150,6 +161,7 @@ func LoadConfig() (Config, error) {
 			MinAge:               checkpointGCMinAge,
 		},
 		CheckpointCacheGCInterval: checkpointGCInterval,
+		RetainAttemptLogs:         retainAttemptLogs,
 		CredentialsDirectory:      os.Getenv("CREDENTIALS_DIRECTORY"),
 	}
 	profile, err := loadExecutionProfile(config.KernelPath, config.GuestImagePath, config.GuestImageManifestPath, config.Architecture)
@@ -273,6 +285,18 @@ func (c Config) Validate() error {
 		if !filepath.IsAbs(path) {
 			return fmt.Errorf("%s path must be absolute: %s", label, path)
 		}
+	}
+	switch c.FirecrackerLauncher {
+	case "direct":
+	case "jailer":
+		if !filepath.IsAbs(c.JailerHelperPath) || !filepath.IsAbs(c.JailerChrootBase) {
+			return fmt.Errorf("jailer helper and chroot base must use absolute paths")
+		}
+		if filepath.Clean(c.JailerChrootBase) == "/" {
+			return fmt.Errorf("jailer chroot base cannot be the filesystem root")
+		}
+	default:
+		return fmt.Errorf("unsupported Firecracker launcher %q", c.FirecrackerLauncher)
 	}
 	return nil
 }
