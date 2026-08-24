@@ -1,7 +1,7 @@
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: execution-pool-operator
+  name: {{ .Values.operator.serviceAccount.name }}
   labels:
     {{- include "ampule.labels" . | nindent 4 }}
   {{- with .Values.operator.serviceAccount.annotations }}
@@ -46,5 +46,5 @@ roleRef:
   name: {{ .Release.Namespace }}-execution-pool-operator
 subjects:
   - kind: ServiceAccount
-    name: execution-pool-operator
+    name: {{ .Values.operator.serviceAccount.name }}
     namespace: {{ .Release.Namespace }}

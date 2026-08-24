@@ -39,8 +39,20 @@ grep -q 'REPLACE_WITH_REGISTRY/ampule/session-api@sha256:aaaaaaaa' "$aws_render"
 grep -q 'REPLACE_WITH_REGISTRY/ampule/execution-pool-operator@sha256:bbbbbbbb' "$aws_render"
 grep -q '^            - name: AMPULE_NODE_AWS_FLEET_CATALOG_PATH$' "$aws_render"
 grep -q '^            - name: AMPULE_NODE_API_TLS_CERT_PATH$' "$aws_render"
+grep -q '^              mountPath: /etc/ampule/database-ca$' "$aws_render"
 grep -q 'service.beta.kubernetes.io/aws-load-balancer-scheme: internal' "$aws_render"
 grep -q '^      port: 443$' "$aws_render"
+
+"$helm_bin" --kube-context "$kube_context" template ampule "$chart" \
+  -f "$chart/values-aws.yaml" \
+  --set "sessionApi.digest=$session_digest" \
+  --set "operator.digest=$operator_digest" \
+  --set 'sessionApi.serviceAccount.name=ampule-session-identity' \
+  --set 'operator.serviceAccount.name=ampule-operator-identity' >"$failure_render"
+grep -q '^  name: ampule-session-identity$' "$failure_render"
+grep -q '^  name: ampule-operator-identity$' "$failure_render"
+grep -q '^      serviceAccountName: ampule-session-identity$' "$failure_render"
+grep -q '^      serviceAccountName: ampule-operator-identity$' "$failure_render"
 if grep -q '^            - name: AMPULE_NODE_BOOTSTRAP_SECRET_PATH$' "$aws_render"; then
   echo 'AWS profile rendered the local bootstrap credential' >&2
   exit 1
@@ -55,6 +67,7 @@ for override in \
   'sessionApi.replicas=1' \
   'postgres.enabled=true' \
   'nodeApi.tls.existingSecret=' \
+  'externalDatabase.ca.existingConfigMap=' \
   'modelRoutes.existingConfigMap='
 do
   if "$helm_bin" --kube-context "$kube_context" template ampule "$chart" \

@@ -49,8 +49,10 @@ module "foundation" {
   database_client_security_group_ids = [
     data.aws_eks_cluster.this.vpc_config[0].cluster_security_group_id,
   ]
-  checkpoint_bucket_name  = var.checkpoint_bucket_name
-  database_instance_class = var.database_instance_class
+  checkpoint_bucket_name      = var.checkpoint_bucket_name
+  database_instance_class     = var.database_instance_class
+  session_api_service_account = var.session_api_service_account
+  operator_service_account    = var.operator_service_account
 }
 
 module "default_pool" {

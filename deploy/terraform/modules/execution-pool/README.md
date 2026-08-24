@@ -16,7 +16,9 @@ Outputs are deliberately coupled:
   `session-api`.
 - `execution_pool_manifest_yaml` contains the identical ASG, launch-template,
   and catalog revision for the operator.
-- `helm_values` carries the exact catalog JSON; it does not contain secrets.
+- `fleet_catalog_json` carries the exact catalog JSON; it does not contain
+  secrets. Create the chart's fleet-catalog ConfigMap from this output without
+  rewriting it.
 
 Do not edit or independently regenerate one of these artifacts. Their exact
 identity match is the guard against a CR redirecting the operator to an

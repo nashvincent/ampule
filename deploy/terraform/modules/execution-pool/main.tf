@@ -15,7 +15,8 @@ locals {
     "ampule.io/managed-by"     = "terraform"
   })
 
-  termination_hook_name = "${var.name}-${var.pool_name}-forced-termination"
+  termination_hook_name    = "${var.name}-${var.pool_name}-forced-termination"
+  execution_host_role_name = "${var.name}-${var.pool_name}-execution-host"
 
   operator_mutation_actions = [
     "autoscaling:CompleteLifecycleAction",
@@ -39,16 +40,24 @@ locals {
     Statement = concat(
       [
         {
-          Sid      = "PortableCheckpointObjects"
-          Effect   = "Allow"
-          Action   = ["s3:GetObject", "s3:PutObject"]
-          Resource = "${var.checkpoint_bucket_arn}/objects/*"
+          Sid    = "PortableCheckpointObjects"
+          Effect = "Allow"
+          Action = ["s3:GetObject", "s3:PutObject"]
+          Resource = [
+            "${var.checkpoint_bucket_arn}/workspace/blobs/sha256/*",
+            "${var.checkpoint_bucket_arn}/workspace/manifests/sha256/*",
+          ]
         },
         {
           Sid      = "CheckpointKey"
           Effect   = "Allow"
-          Action   = ["kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey"]
+          Action   = ["kms:Decrypt", "kms:GenerateDataKey"]
           Resource = var.checkpoint_kms_key_arn
+          Condition = {
+            StringEquals = {
+              "kms:ViaService" = "s3.${var.aws_region}.amazonaws.com"
+            }
+          }
         },
       ],
       length(var.credential_secret_arns) == 0 ? [] : [{
@@ -62,6 +71,11 @@ locals {
         Effect   = "Allow"
         Action   = "kms:Decrypt"
         Resource = sort(tolist(var.credential_kms_key_arns))
+        Condition = {
+          StringEquals = {
+            "kms:ViaService" = "secretsmanager.${var.aws_region}.amazonaws.com"
+          }
+        }
       }],
     )
   })
@@ -148,13 +162,20 @@ resource "aws_vpc_security_group_egress_rule" "amazon_time_sync" {
 }
 
 resource "aws_iam_role" "execution_host" {
-  name               = "${var.name}-${var.pool_name}-execution-host"
+  name               = local.execution_host_role_name
   assume_role_policy = local.ec2_trust
   tags               = local.tags
+
+  lifecycle {
+    precondition {
+      condition     = length(local.execution_host_role_name) <= 64
+      error_message = "name and pool_name produce an IAM role name longer than 64 characters"
+    }
+  }
 }
 
 resource "aws_iam_instance_profile" "execution_host" {
-  name = "${var.name}-${var.pool_name}-execution-host"
+  name = local.execution_host_role_name
   role = aws_iam_role.execution_host.name
   tags = local.tags
 }
@@ -199,10 +220,7 @@ resource "aws_launch_template" "execution_host" {
     associate_public_ip_address = false
     delete_on_termination       = true
     device_index                = 0
-    security_groups = sort(concat(
-      [aws_security_group.execution_host.id],
-      tolist(var.additional_security_group_ids),
-    ))
+    security_groups             = [aws_security_group.execution_host.id]
   }
 
   block_device_mappings {

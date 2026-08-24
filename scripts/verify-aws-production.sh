@@ -115,10 +115,6 @@ instance_lifecycle_is() {
 		'.AutoScalingGroups[0].Instances[] | select(.InstanceId == $id and .LifecycleState == $lifecycle)' >/dev/null
 }
 
-ready_node_count_is() {
-	inventory | jq -e --argjson wanted "$1" '[.items[] | select(.state == "ready")] | length == $wanted' >/dev/null
-}
-
 node_is_busy() {
 	inventory | jq -e --arg id "$1" '.items[] | select(.node_id == $id and .active == true)' >/dev/null
 }
@@ -143,11 +139,11 @@ request_attempt() {
 	curl -fsS "$api_origin/v1/sessions/$1/requests/$2" | jq -er .attempt_id
 }
 
-node_for_attempt() {
-	_attempt=$1
-	# One customer session occupies one VM and each node has one slot. During
-	# this serial proof, the only active/busy node owns the running attempt.
-	inventory | jq -er '.items[] | select(.state == "busy" or .state == "ready") | .node_id' | head -n 1
+active_node() {
+	# This release gate deliberately runs one session against a one-slot fleet.
+	# Capture the node while the request is still running so a fast scale-in
+	# cannot erase the attempt-to-instance evidence.
+	inventory | jq -er '[.items[] | select(.state == "busy" and .active == true)] | if length == 1 then .[0].node_id else empty end'
 }
 
 instance_from_node() {
@@ -194,32 +190,32 @@ forced_marker="AMPULE_AWS_FORCED_$run_id"
 echo '[2/9] scaling zero to one and committing an S3/KMS workspace checkpoint'
 session=$(curl -fsS -X POST "$api_origin/v1/sessions" -H 'Content-Type: application/json' \
 	-H "Idempotency-Key: $run_id-session" --data '{"harness":"raw-process"}' | jq -er .id)
-body=$(jq -nc --arg marker "$marker" '{input:{argv:["/bin/sh","-lc",("printf %s " + ($marker|@sh) + " > /workspace/aws-marker")],cwd:"/workspace"}}')
+body=$(jq -nc --arg marker "$marker" '{input:{argv:["/bin/sh","-lc",("printf %s " + ($marker|@sh) + " > /workspace/aws-marker; sleep 20")],cwd:"/workspace"}}')
 request1=$(create_request "$session" "$run_id-request-1" "$body")
+wait_request "$session" "$request1" running
+node1=$(active_node)
+instance1=$(instance_from_node "$node1")
+assert_instance_identity "$instance1"
 wait_request "$session" "$request1"
 checkpoint1=$(curl -fsS "$api_origin/v1/sessions/$session" | jq -er .latest_checkpoint_id)
 attempt1=$(request_attempt "$session" "$request1")
-wait_until 'first registered execution node' ready_node_count_is 1
-node1=$(node_for_attempt "$attempt1")
-instance1=$(instance_from_node "$node1")
-assert_instance_identity "$instance1"
 
 echo '[3/9] draining to zero through the lifecycle hook'
 wait_until 'ASG desired capacity zero' asg_desired_is 0
 wait_until 'first instance termination' instance_absent "$instance1"
 
 echo '[4/9] cold-restoring on a distinct EC2 host'
-body='{"input":{"argv":["/bin/sh","-lc","cat /workspace/aws-marker"],"cwd":"/workspace"}}'
+body='{"input":{"argv":["/bin/sh","-lc","cat /workspace/aws-marker; sleep 20"],"cwd":"/workspace"}}'
 request2=$(create_request "$session" "$run_id-request-2" "$body")
+wait_request "$session" "$request2" running
+node2=$(active_node)
+instance2=$(instance_from_node "$node2")
+[ "$instance2" != "$instance1" ] || { echo 'cold restore reused the terminated EC2 instance' >&2; exit 1; }
+assert_instance_identity "$instance2"
 wait_request "$session" "$request2"
 checkpoint2=$(curl -fsS "$api_origin/v1/sessions/$session" | jq -er .latest_checkpoint_id)
 [ "$checkpoint2" != "$checkpoint1" ] || { echo 'checkpoint did not advance after cold restore' >&2; exit 1; }
 stream_contains "$session" "$marker" || { echo 'cold-restored marker missing from native stream' >&2; exit 1; }
-wait_until 'second registered execution node' ready_node_count_is 1
-node2=$(node_for_attempt "$(request_attempt "$session" "$request2")")
-instance2=$(instance_from_node "$node2")
-[ "$instance2" != "$instance1" ] || { echo 'cold restore reused the terminated EC2 instance' >&2; exit 1; }
-assert_instance_identity "$instance2"
 
 echo '[5/9] starting work that outlives the termination-hook timeout'
 body=$(jq -nc --arg marker "$forced_marker" --arg seconds "$forced_hold" \
@@ -245,12 +241,13 @@ wait_until 'forced instance termination' instance_absent "$instance2"
 echo '[7/9] restoring the forced-drain checkpoint on its replacement'
 body='{"input":{"argv":["/bin/sh","-lc","cat /workspace/forced-marker"],"cwd":"/workspace"}}'
 request4=$(create_request "$session" "$run_id-request-4" "$body")
-wait_request "$session" "$request4"
-stream_contains "$session" "$forced_marker" || { echo 'forced-drain marker missing after replacement restore' >&2; exit 1; }
-node3=$(node_for_attempt "$(request_attempt "$session" "$request4")")
+wait_request "$session" "$request4" running
+node3=$(active_node)
 instance3=$(instance_from_node "$node3")
 [ "$instance3" != "$instance2" ] || { echo 'forced termination did not move work to a replacement host' >&2; exit 1; }
 assert_instance_identity "$instance3"
+wait_request "$session" "$request4"
+stream_contains "$session" "$forced_marker" || { echo 'forced-drain marker missing after replacement restore' >&2; exit 1; }
 
 echo '[8/9] verifying checkpoint-bucket encryption and final scale-to-zero'
 $aws_bin s3api get-bucket-encryption --region "$AMPULE_AWS_REGION" --bucket "$AMPULE_AWS_CHECKPOINT_BUCKET" --output json | \

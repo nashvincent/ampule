@@ -50,11 +50,19 @@ terraform apply ampule.tfplan
 
 Then:
 
-1. Materialize the RDS-managed master secret into the Helm chart's expected
-   `DATABASE_URL` Kubernetes Secret using the organization's secret operator.
-   Terraform never reads the database password into state.
-2. Pass the `helm_values` output to Ampule's AWS Helm profile.
-3. Mount `fleet_catalog_json` unchanged in `session-api`.
+1. Use the RDS-managed master secret only from a controlled bootstrap job to
+   create a login that owns the Ampule database/schema but has no RDS-wide
+   administration role. Materialize that narrower login as the Helm chart's
+   `DATABASE_URL` Secret using the organization's secret operator. Include
+   `sslmode=verify-full` and
+   `sslrootcert=/etc/ampule/database-ca/ca.pem`; create the chart's configured
+   database-CA ConfigMap from the current AWS RDS CA bundle. Terraform never
+   reads either password into state. The runtime login owns its schema because
+   session-api applies versioned migrations at startup.
+2. Merge the `helm_values` output into Ampule's AWS Helm profile. It contains
+   only the exact Pod Identity service-account names consumed by the chart.
+3. Create the configured fleet-catalog ConfigMap from `fleet_catalog_json`
+   unchanged and mount it in `session-api`.
 4. Install or upgrade the chart CRD, then apply
    `execution_pool_manifest_yaml`.
 
@@ -78,9 +86,10 @@ and never enter Terraform configuration or state.
 - Session API may only inspect enrollment evidence. The operator may observe
   fleets globally where AWS APIs require it, but may mutate only the exact ASG
   ARN created by a pool module.
-- Execution hosts may access only `objects/*` in the checkpoint bucket, its
-  KMS key, and explicitly supplied credential secrets. Lifecycle hook control
-  stays in the central operator role.
+- Execution hosts may access only the content-addressed
+  `workspace/blobs/sha256/*` and `workspace/manifests/sha256/*` prefixes in the
+  checkpoint bucket, its KMS key, and explicitly supplied credential secrets.
+  Lifecycle hook control stays in the central operator role.
 
 Run the module contracts without AWS credentials:
 

@@ -100,13 +100,3 @@ output "execution_pool_manifest_yaml" {
   description = "ExecutionPool YAML for kubectl apply."
   value       = yamlencode(local.execution_pool)
 }
-
-output "helm_values" {
-  description = "Exact non-secret fleet-catalog values consumed by Ampule's AWS Helm profile."
-  value = {
-    aws = {
-      region           = var.aws_region
-      fleetCatalogJSON = jsonencode(local.fleet_catalog)
-    }
-  }
-}

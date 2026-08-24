@@ -50,6 +50,8 @@ run "existing_eks_composition" {
     execution_host_ami_id                  = "ami-0123456789abcdef0"
     execution_profile_revision             = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     control_plane_url                      = "https://node-api.ampule.internal"
+    session_api_service_account            = "ampule-session-identity"
+    operator_service_account               = "ampule-operator-identity"
     node_api_ca_pem_path                   = "tests/fixtures/node-api-ca.pem"
     model_credential_secret_arns_json_path = "../../../aws/runtime/model-credential-secrets.example.json"
     max_nodes                              = 3
@@ -66,12 +68,19 @@ run "existing_eks_composition" {
 
   assert {
     condition = (
-      module.foundation.pod_identity.session_api.service_account == "session-api" &&
-      module.foundation.pod_identity.execution_pool_operator.service_account == "execution-pool-operator"
+      module.foundation.pod_identity.session_api.service_account == "ampule-session-identity" &&
+      module.foundation.pod_identity.execution_pool_operator.service_account == "ampule-operator-identity"
     )
     error_message = "the example must match production Helm service-account identities"
   }
 
+  assert {
+    condition = (
+      module.foundation.helm_values.sessionApi.serviceAccount.name == "ampule-session-identity" &&
+      module.foundation.helm_values.operator.serviceAccount.name == "ampule-operator-identity"
+    )
+    error_message = "helm_values must use keys consumed directly by the Ampule chart"
+  }
 
   assert {
     condition     = module.default_pool.execution_pool_manifest.spec.aws.terminationHookName == "ampule-default-forced-termination"

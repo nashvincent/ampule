@@ -59,17 +59,6 @@ variable "private_subnet_ids" {
   }
 }
 
-variable "additional_security_group_ids" {
-  description = "Optional existing security groups added to execution hosts."
-  type        = set(string)
-  default     = []
-
-  validation {
-    condition     = alltrue([for id in var.additional_security_group_ids : can(regex("^sg-[0-9a-f]{8,17}$", id))])
-    error_message = "additional_security_group_ids must contain only AWS security-group IDs."
-  }
-}
-
 variable "https_egress_cidrs" {
   description = "Explicit IPv4 CIDRs reachable on TCP/443, normally the VPC range containing private endpoints and organization gateways."
   type        = set(string)

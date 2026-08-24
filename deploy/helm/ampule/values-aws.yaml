@@ -45,6 +45,7 @@ operator:
   credentials:
     existingSecret: ampule-operator-auth
   serviceAccount:
+    name: execution-pool-operator
     annotations: {}
 
 postgres:
@@ -53,6 +54,9 @@ postgres:
 externalDatabase:
   existingSecret: ampule-database
   key: database-url
+  ca:
+    existingConfigMap: ampule-rds-ca
+    key: ca.pem
 
 checkpointStore:
   enabled: false

@@ -95,6 +95,28 @@ variable "namespace" {
   default     = "ampule"
 }
 
+variable "session_api_service_account" {
+  description = "Kubernetes service-account name used by session-api and EKS Pod Identity."
+  type        = string
+  default     = "session-api"
+
+  validation {
+    condition     = can(regex("^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$", var.session_api_service_account))
+    error_message = "session_api_service_account must be a valid Kubernetes name."
+  }
+}
+
+variable "operator_service_account" {
+  description = "Kubernetes service-account name used by the execution-pool operator and EKS Pod Identity."
+  type        = string
+  default     = "execution-pool-operator"
+
+  validation {
+    condition     = can(regex("^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$", var.operator_service_account))
+    error_message = "operator_service_account must be a valid Kubernetes name."
+  }
+}
+
 variable "pool_name" {
   description = "ExecutionPool and fleet ownership identity."
   type        = string

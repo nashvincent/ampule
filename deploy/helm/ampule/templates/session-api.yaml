@@ -22,6 +22,9 @@
 {{- if and (eq .Values.deploymentMode "aws") (empty .Values.modelRoutes.existingConfigMap) }}
 {{- fail "modelRoutes.existingConfigMap is required in deploymentMode=aws so the control plane and nodes use one catalog" }}
 {{- end }}
+{{- if and (eq .Values.deploymentMode "aws") (empty .Values.externalDatabase.ca.existingConfigMap) }}
+{{- fail "externalDatabase.ca.existingConfigMap is required in deploymentMode=aws for PostgreSQL certificate verification" }}
+{{- end }}
 {{- if and (eq .Values.deploymentMode "aws") (lt (int .Values.sessionApi.replicas) 2) }}
 {{- fail "sessionApi.replicas must be at least 2 in deploymentMode=aws" }}
 {{- end }}
@@ -133,6 +136,9 @@ spec:
             - name: node-tls
               mountPath: /etc/ampule/node-tls
               readOnly: true
+            - name: database-ca
+              mountPath: /etc/ampule/database-ca
+              readOnly: true
             {{- end }}
           readinessProbe:
             httpGet: { path: /readyz, port: http }
@@ -183,6 +189,12 @@ spec:
           secret:
             secretName: {{ .Values.nodeApi.tls.existingSecret }}
             defaultMode: 0440
+        - name: database-ca
+          configMap:
+            name: {{ .Values.externalDatabase.ca.existingConfigMap }}
+            items:
+              - key: {{ .Values.externalDatabase.ca.key }}
+                path: ca.pem
         {{- end }}
 ---
 apiVersion: v1

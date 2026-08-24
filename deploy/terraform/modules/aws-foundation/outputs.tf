@@ -44,24 +44,16 @@ output "operator_role_name" {
 }
 
 output "helm_values" {
-  description = "Non-secret values consumed by Ampule's AWS Helm profile."
+  description = "Non-secret values accepted directly by Ampule's AWS Helm profile."
   value = {
-    aws = {
-      region = var.aws_region
-      podIdentity = {
-        sessionApiServiceAccount = var.session_api_service_account
-        operatorServiceAccount   = var.operator_service_account
+    sessionApi = {
+      serviceAccount = {
+        name = var.session_api_service_account
       }
-      checkpoint = {
-        bucket    = aws_s3_bucket.checkpoints.id
-        kmsKeyArn = aws_kms_key.checkpoints.arn
-      }
-      database = {
-        host                   = aws_db_instance.this.address
-        port                   = aws_db_instance.this.port
-        name                   = var.database_name
-        username               = var.database_username
-        managedMasterSecretArn = one(aws_db_instance.this.master_user_secret).secret_arn
+    }
+    operator = {
+      serviceAccount = {
+        name = var.operator_service_account
       }
     }
   }

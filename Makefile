@@ -8,7 +8,7 @@ IMAGE_TAG ?= dev
 LIMA_INSTANCE ?= firecracker-lab
 SECOND_LIMA_INSTANCE ?= firecracker-lab-b
 
-.PHONY: fmt fmt-check test vet guest-test mock-test shell-check context-check helm-check check build images require-local-context crd-upgrade deploy smoke undeploy gateway-up gateway-down guest-build pi-lab-setup pi-lab-status claude-lab-setup claude-lab-status model-relay-build model-relay-lab-setup model-relay-lab-status node-build node-deploy node-status two-node-lab-setup mvp-up raw-smoke pi-smoke claude-code-smoke model-relay-smoke checkpoint-smoke two-node-smoke capacity-smoke node-security-smoke mvp-smoke
+.PHONY: fmt fmt-check test vet guest-test mock-test shell-check context-check helm-check terraform-check aws-package-check check build images require-local-context crd-upgrade deploy smoke undeploy gateway-up gateway-down guest-build pi-lab-setup pi-lab-status claude-lab-setup claude-lab-status model-relay-build model-relay-lab-setup model-relay-lab-status node-build node-deploy node-status two-node-lab-setup mvp-up raw-smoke pi-smoke claude-code-smoke model-relay-smoke checkpoint-smoke two-node-smoke capacity-smoke node-security-smoke mvp-smoke
 
 fmt:
 	gofmt -w $$(find cmd internal pkg -name '*.go' -type f)
@@ -36,6 +36,8 @@ shell-check:
 	sh -n scripts/verify-local-mvp.sh scripts/verify-pi-harness.sh scripts/verify-claude-code-harness.sh scripts/verify-model-relay.sh scripts/verify-portable-checkpoints.sh scripts/verify-two-node-restore.sh
 	sh -n scripts/verify-capacity-observability.sh scripts/verify-node-security.sh
 	sh -n scripts/verify-helm.sh
+	sh -n scripts/verify-terraform.sh scripts/verify-aws-production.sh
+	bash -n deploy/aws/ami/install-execution-host.sh deploy/aws/ami/verify-package.sh
 	sh -n deploy/lima/setup-host-only-network.sh deploy/lima/install-mock-llm.sh
 	bash -n scripts/build-guest-image.sh
 
@@ -44,6 +46,13 @@ context-check:
 
 helm-check:
 	HELM="$(HELM)" KUBE_CONTEXT="$(KUBE_CONTEXT)" ./scripts/verify-helm.sh
+
+terraform-check:
+	./scripts/verify-terraform.sh
+
+aws-package-check: check helm-check terraform-check
+	bash deploy/aws/ami/verify-package.sh
+	go test -race ./cmd/execution-pool-operator ./cmd/jailer-helper ./internal/executionpool ./internal/awsasg ./internal/nodeauth ./internal/controlplane ./internal/store/postgres ./internal/nodeagent ./internal/modelrelay ./internal/modelaccess -count=1
 
 check: fmt-check test vet guest-test mock-test shell-check context-check
 

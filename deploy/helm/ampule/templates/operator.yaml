@@ -21,7 +21,7 @@ spec:
         app.kubernetes.io/name: execution-pool-operator
         {{- include "ampule.labels" . | nindent 8 }}
     spec:
-      serviceAccountName: execution-pool-operator
+      serviceAccountName: {{ .Values.operator.serviceAccount.name }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

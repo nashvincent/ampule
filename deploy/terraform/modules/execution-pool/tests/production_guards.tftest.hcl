@@ -40,6 +40,7 @@ run "production_guards" {
     checkpoint_bucket_arn      = "arn:aws:s3:::ampule-test-checkpoints"
     checkpoint_kms_key_arn     = "arn:aws:kms:us-east-1:123456789012:key/01234567-89ab-cdef-0123-456789abcdef"
     credential_secret_arns     = ["arn:aws:secretsmanager:us-east-1:123456789012:secret:ampule/model/claude-AbCdEf"]
+    credential_kms_key_arns    = ["arn:aws:kms:us-east-1:123456789012:key/fedcba98-7654-3210-fedc-ba9876543210"]
     operator_role_name         = "ampule-test-execution-pool-operator"
   }
 
@@ -57,9 +58,10 @@ run "production_guards" {
       aws_launch_template.execution_host.metadata_options[0].http_tokens == "required" &&
       aws_launch_template.execution_host.metadata_options[0].http_put_response_hop_limit == 1 &&
       !aws_launch_template.execution_host.network_interfaces[0].associate_public_ip_address &&
+      length(aws_launch_template.execution_host.network_interfaces[0].security_groups) == 1 &&
       aws_launch_template.execution_host.block_device_mappings[0].ebs[0].encrypted
     )
-    error_message = "execution hosts must use IMDSv2 hop 1, no public IP, and encrypted EBS"
+    error_message = "execution hosts must use IMDSv2 hop 1, only the module security group, no public IP, and encrypted EBS"
   }
 
   assert {
@@ -82,8 +84,21 @@ run "production_guards" {
   }
 
   assert {
-    condition     = jsondecode(aws_iam_role_policy.execution_host.policy).Statement[0].Resource == "arn:aws:s3:::ampule-test-checkpoints/objects/*"
+    condition = toset(jsondecode(aws_iam_role_policy.execution_host.policy).Statement[0].Resource) == toset([
+      "arn:aws:s3:::ampule-test-checkpoints/workspace/blobs/sha256/*",
+      "arn:aws:s3:::ampule-test-checkpoints/workspace/manifests/sha256/*",
+    ])
     error_message = "execution role must be scoped to Ampule content-addressed checkpoint objects"
+  }
+
+  assert {
+    condition = (
+      jsondecode(aws_iam_role_policy.execution_host.policy).Statement[1].Action == ["kms:Decrypt", "kms:GenerateDataKey"] &&
+      jsondecode(aws_iam_role_policy.execution_host.policy).Statement[1].Condition.StringEquals["kms:ViaService"] == "s3.us-east-1.amazonaws.com" &&
+      jsondecode(aws_iam_role_policy.execution_host.policy).Statement[3].Action == "kms:Decrypt" &&
+      jsondecode(aws_iam_role_policy.execution_host.policy).Statement[3].Condition.StringEquals["kms:ViaService"] == "secretsmanager.us-east-1.amazonaws.com"
+    )
+    error_message = "execution-host KMS authority must be usable only through S3 and Secrets Manager"
   }
 
   assert {
@@ -129,6 +144,27 @@ run "reject_non_c8i_instance" {
   }
 
   expect_failures = [var.instance_type]
+}
+
+run "reject_overlong_execution_host_role_name" {
+  command = plan
+
+  variables {
+    name                       = "deployment-name-at-thirty-two-ch"
+    pool_name                  = "pool-name-that-makes-the-combined-role-name-too-long"
+    aws_region                 = "us-east-1"
+    vpc_id                     = "vpc-0123456789abcdef0"
+    private_subnet_ids         = ["subnet-0123456789abcdef0", "subnet-0fedcba9876543210"]
+    https_egress_cidrs         = ["10.0.0.0/8"]
+    ami_id                     = "ami-0123456789abcdef0"
+    execution_profile_revision = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    user_data                  = "#cloud-config\nwrite_files: []\n"
+    checkpoint_bucket_arn      = "arn:aws:s3:::ampule-test-checkpoints"
+    checkpoint_kms_key_arn     = "arn:aws:kms:us-east-1:123456789012:key/01234567-89ab-cdef-0123-456789abcdef"
+    operator_role_name         = "ampule-test-execution-pool-operator"
+  }
+
+  expect_failures = [aws_iam_role.execution_host]
 }
 
 run "reject_secret_private_key_in_user_data" {

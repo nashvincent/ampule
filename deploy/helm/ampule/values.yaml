@@ -97,6 +97,7 @@ operator:
     existingSecret: ""
     credential: ""
   serviceAccount:
+    name: execution-pool-operator
     annotations: {}
   resources:
     requests:
@@ -117,6 +118,9 @@ postgres:
 externalDatabase:
   existingSecret: ""
   key: database-url
+  ca:
+    existingConfigMap: ""
+    key: ca.pem
 
 # Local-only S3-compatible checkpoint store. Production deployments point
 # execution nodes at an organization-owned S3 bucket instead of installing it.
