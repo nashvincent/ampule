@@ -19,3 +19,12 @@ jobs:
           cache: false
       - name: Check
         run: make check
+      - name: AWS package contracts
+        run: |
+          bash deploy/aws/ami/verify-package.sh
+          ./scripts/verify-terraform.sh
+          go test -race ./cmd/execution-pool-operator ./cmd/jailer-helper \
+            ./internal/executionpool ./internal/awsasg ./internal/nodeauth \
+            ./internal/controlplane ./internal/store/postgres \
+            ./internal/nodeagent ./internal/modelrelay ./internal/modelaccess \
+            -count=1
