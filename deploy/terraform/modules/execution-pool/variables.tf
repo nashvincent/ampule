@@ -231,9 +231,9 @@ variable "registration_grace_seconds" {
 }
 
 variable "drain_deadline_seconds" {
-  description = "Operator-selected graceful drain deadline."
+  description = "Operator-selected graceful drain deadline. The 600-second default permits heartbeat proof beyond the fixed 300-second lifecycle-hook timeout before fail-safe retention."
   type        = number
-  default     = 300
+  default     = 600
 
   validation {
     condition     = var.drain_deadline_seconds >= 60 && var.drain_deadline_seconds <= 3600

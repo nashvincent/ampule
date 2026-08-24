@@ -118,9 +118,10 @@ run "production_guards" {
   assert {
     condition = (
       local.fleet_policy.termination_hook_name == local.termination_hook_name &&
-      local.execution_pool.spec.aws.terminationHookName == local.termination_hook_name
+      local.execution_pool.spec.aws.terminationHookName == local.termination_hook_name &&
+      local.execution_pool.spec.aws.drainDeadlineSeconds == 600
     )
-    error_message = "fleet catalog and ExecutionPool must share the exact termination-hook identity"
+    error_message = "fleet catalog and ExecutionPool must share the exact termination-hook identity and a drain deadline beyond one heartbeat timeout"
   }
 }
 
