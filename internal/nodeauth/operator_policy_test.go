@@ -16,7 +16,8 @@ func TestAWSFleetPolicyIdentityProjectsOnlyImmutableOperatorIdentity(t *testing.
 	if identity.CatalogRevision != "catalog-r7" || identity.Pool != policy.Pool ||
 		identity.Partition != policy.Partition || identity.AccountID != policy.AccountID ||
 		identity.Region != policy.Region || identity.AutoScalingGroup != policy.AutoScalingGroup ||
-		identity.LaunchTemplateID != policy.LaunchTemplateID || identity.LaunchTemplateVersion != policy.LaunchTemplateVersion {
+		identity.LaunchTemplateID != policy.LaunchTemplateID || identity.LaunchTemplateVersion != policy.LaunchTemplateVersion ||
+		identity.TerminationHookName != policy.TerminationHookName {
 		t.Fatalf("identity = %+v", identity)
 	}
 	if _, ok := service.AWSFleetPolicyIdentity("unknown"); ok {

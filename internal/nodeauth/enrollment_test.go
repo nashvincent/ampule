@@ -2,6 +2,7 @@ package nodeauth
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -34,6 +35,26 @@ func TestLocalEnrollmentIssuesBoundShortLivedCredential(t *testing.T) {
 	}
 	if _, err := service.Enroll(context.Background(), request, "wrong"); err == nil {
 		t.Fatal("wrong bootstrap credential was accepted")
+	}
+}
+
+func TestEnrollmentAuthorizerRunsBeforeCredentialIssuance(t *testing.T) {
+	tokens := testTokens(t, "current", map[string][]byte{"current": []byte(strings.Repeat("k", 32))})
+	service := &Service{tokens: tokens, localSecret: []byte(strings.Repeat("s", 32))}
+	request := nodev1.EnrollRequest{
+		NodeID: "node-a", Pool: "pool-a", IncarnationID: "ninc-a",
+		Attestation: nodev1.EnrollmentAttestation{Type: nodev1.AttestationLocalPSK},
+	}
+	called := false
+	_, err := service.EnrollAuthorized(context.Background(), request, strings.Repeat("s", 32), func(_ context.Context, nodeID, incarnation, pool, lifecycle string) error {
+		called = true
+		if nodeID != request.NodeID || incarnation != request.IncarnationID || pool != request.Pool || lifecycle != "InService" {
+			t.Fatalf("authorization input = %q/%q/%q/%q", nodeID, incarnation, pool, lifecycle)
+		}
+		return errors.New("fenced")
+	})
+	if !called || !errors.Is(err, ErrEnrollmentRejected) {
+		t.Fatalf("called/error = %v/%v", called, err)
 	}
 }
 

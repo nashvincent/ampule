@@ -75,7 +75,7 @@ func (s *Server) enrollNode(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	response, err := s.nodeAuth.Enroll(r.Context(), request, bootstrap)
+	response, err := s.nodeAuth.EnrollAuthorized(r.Context(), request, bootstrap, s.nodeEnrollmentAuthorizer)
 	if err != nil {
 		if errors.Is(err, nodeauth.ErrEnrollmentUnavailable) {
 			writeProblem(w, http.StatusServiceUnavailable, "Node enrollment unavailable", "node identity could not be verified")

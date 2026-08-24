@@ -57,7 +57,10 @@ func (s *Server) operatorNodeAction(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &request) {
 		return
 	}
-	if !validOperatorIdentity(request.NodeID) || !validOperatorIdentity(request.IncarnationID) || !request.Action.Valid() {
+	if !validOperatorIdentity(request.NodeID) || !request.Action.Valid() ||
+		(request.Action != capacity.NodeActionFenceTermination && !validOperatorIdentity(request.IncarnationID)) ||
+		(request.Action == capacity.NodeActionFenceTermination && (!validOperatorIdentity(request.Pool) || !validOperatorIdentity(request.ProviderInstanceID) ||
+			(request.IncarnationID != "" && !validOperatorIdentity(request.IncarnationID)))) {
 		writeProblem(w, http.StatusBadRequest, "Invalid node action", "node_id, incarnation_id, and a supported action are required")
 		return
 	}
@@ -74,6 +77,12 @@ func (s *Server) operatorNodeAction(w http.ResponseWriter, r *http.Request) {
 			err = errors.New("node offline transition is not configured")
 		} else {
 			err = s.operatorNodeOffline(r.Context(), request.NodeID, request.IncarnationID)
+		}
+	case capacity.NodeActionFenceTermination:
+		if s.operatorNodeFence == nil {
+			err = errors.New("node termination fencing is not configured")
+		} else {
+			err = s.operatorNodeFence(r.Context(), request.NodeID, request.IncarnationID, request.Pool, request.ProviderInstanceID)
 		}
 	}
 	if err != nil {

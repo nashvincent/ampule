@@ -92,6 +92,7 @@ spec:
                     - launchTemplateID
                     - launchTemplateVersion
                     - admissionPolicyRevision
+                    - terminationHookName
                   properties:
                     accountID:
                       type: string
@@ -113,6 +114,10 @@ spec:
                       type: string
                       minLength: 1
                       maxLength: 128
+                    terminationHookName:
+                      type: string
+                      minLength: 1
+                      maxLength: 255
                     scaleDownDelaySeconds:
                       type: integer
                       minimum: 30
@@ -200,6 +205,34 @@ spec:
                       enum: [terminate_pending, terminate_issued]
                     startedAt: { type: string, format: date-time }
                     deadlineAt: { type: string, format: date-time }
+                terminationLifecycleOperations:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [instanceID]
+                  items:
+                    type: object
+                    required: [instanceID, nodeID, phase, startedAt, deadlineAt]
+                    properties:
+                      instanceID:
+                        type: string
+                        pattern: '^i-[0-9a-f]{8,17}$'
+                      nodeID: { type: string, maxLength: 128 }
+                      incarnationID: { type: string, maxLength: 128 }
+                      phase:
+                        type: string
+                        enum:
+                          - fence_pending
+                          - draining
+                          - offline_pending
+                          - continue_pending
+                          - continue_issued
+                          - abandon_pending
+                          - abandon_issued
+                          - terminate_retained_pending
+                          - terminate_retained_issued
+                      startedAt: { type: string, format: date-time }
+                      deadlineAt: { type: string, format: date-time }
+                      lastHeartbeatAttemptAt: { type: string, format: date-time }
                 conditions:
                   type: array
                   x-kubernetes-list-type: map

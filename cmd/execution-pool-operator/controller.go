@@ -28,6 +28,9 @@ type asgAPI interface {
 	Describe(context.Context, awsasg.Config) (awsasg.Group, error)
 	SetDesired(context.Context, awsasg.Config, int32) error
 	Terminate(context.Context, awsasg.Config, string, bool) error
+	RecordTerminationHeartbeat(context.Context, awsasg.Config, string) error
+	CompleteTermination(context.Context, awsasg.Config, string, awsasg.LifecycleResult) error
+	TerminateRetained(context.Context, awsasg.Config, string) error
 }
 
 func (o *operator) run(ctx context.Context, interval time.Duration) {
@@ -95,7 +98,7 @@ func (o *operator) reconcileAWS(ctx context.Context, pool executionPool, snapsho
 	if pool.Spec.AWS == nil {
 		return o.patchFailure(ctx, pool, "InvalidConfiguration", "AWS configuration is required")
 	}
-	if (pool.Status.ScaleInOperation != nil || pool.Status.UnregisteredReplacementOperation != nil) && pool.Status.ObservedGeneration != pool.Metadata.Generation {
+	if (pool.Status.ScaleInOperation != nil || pool.Status.UnregisteredReplacementOperation != nil || len(pool.Status.TerminationLifecycleOperations) != 0) && pool.Status.ObservedGeneration != pool.Metadata.Generation {
 		return o.patchOperationSpecChanged(ctx, pool)
 	}
 	if snapshotErr != nil {
@@ -115,9 +118,23 @@ func (o *operator) reconcileAWS(ctx context.Context, pool executionPool, snapsho
 		return o.patchFailure(ctx, pool, "FleetPolicyMismatch", "the ExecutionPool does not match the server-owned AWS enrollment policy")
 	}
 
+	config := awsConfig(policy)
+	group, err := o.asg.Describe(ctx, config)
+	if err != nil {
+		if patchErr := o.patchFailure(ctx, pool, "FleetEvidenceRejected", "the configured Auto Scaling group could not be verified; capacity is held"); patchErr != nil {
+			return errors.Join(err, patchErr)
+		}
+		return err
+	}
+
 	var inventoryTarget *capacity.NodeInventoryTarget
 	if operation := pool.Status.ScaleInOperation; operation != nil {
 		inventoryTarget = &capacity.NodeInventoryTarget{NodeID: operation.NodeID, IncarnationID: operation.IncarnationID}
+	} else if len(pool.Status.TerminationLifecycleOperations) != 0 {
+		operation := pool.Status.TerminationLifecycleOperations[0]
+		if operation.IncarnationID != "" {
+			inventoryTarget = &capacity.NodeInventoryTarget{NodeID: operation.NodeID, IncarnationID: operation.IncarnationID}
+		}
 	}
 	inventory, err := o.capacity.nodes(ctx, pool.Metadata.Name, inventoryTarget)
 	if err != nil {
@@ -129,24 +146,30 @@ func (o *operator) reconcileAWS(ctx context.Context, pool executionPool, snapsho
 	if inventory.Truncated {
 		return o.patchFailure(ctx, pool, "NodeInventoryTruncated", "node inventory is incomplete; capacity is held")
 	}
-	config := awsConfig(policy)
-	group, err := o.asg.Describe(ctx, config)
-	if err != nil {
-		if patchErr := o.patchFailure(ctx, pool, "FleetEvidenceRejected", "the configured Auto Scaling group could not be verified; capacity is held"); patchErr != nil {
-			return errors.Join(err, patchErr)
-		}
-		return err
-	}
-
 	now := time.Now().UTC()
 	input := plannerInput(now, pool, policy, snapshot, inventory, group)
+	terminationPlan := executionpool.BuildTerminationPlan(now, input.Spec, input.Nodes, input.ASG.Instances, plannerTerminationOperations(pool.Status))
+	input.SuppressScaleIn = terminationPlan.Active
 	plan := executionpool.BuildPlan(input)
 	status := statusFromPlan(now, pool, snapshot, inventory, group, plan)
+	status.TerminationLifecycleOperations = statusTerminationOperations(terminationPlan.Operations)
 	// This write is the scale-in write-ahead log. No external mutation is
 	// allowed until the exact node/incarnation/instance operation is durable.
 	persistedPool, err := o.kube.patchStatus(ctx, pool.Metadata, status)
 	if err != nil {
 		return fmt.Errorf("persist plan before action: %w", err)
+	}
+	if terminationPlan.Action != nil {
+		if err := o.executeTerminationAction(ctx, config, terminationPlan.Action); err != nil {
+			return fmt.Errorf("apply %T: %w", terminationPlan.Action, err)
+		}
+		status.TerminationLifecycleOperations = statusTerminationOperations(executionpool.TerminationActionSucceeded(terminationPlan.Operations, terminationPlan.Action))
+		status.LastReconciledAt = ptrTimeUTC(time.Now())
+		if _, err := o.kube.patchStatus(ctx, persistedPool.Metadata, status); err != nil {
+			return fmt.Errorf("persist successful termination lifecycle action: %w", err)
+		}
+		o.logger.Info("applied termination lifecycle action", "pool", pool.Metadata.Name, "action", fmt.Sprintf("%T", terminationPlan.Action))
+		return nil
 	}
 	if plan.Action == nil {
 		return nil
@@ -167,6 +190,54 @@ func (o *operator) reconcileAWS(ctx context.Context, pool executionPool, snapsho
 	return nil
 }
 
+func (o *operator) executeTerminationAction(ctx context.Context, config awsasg.Config, action executionpool.TerminationAction) error {
+	switch value := action.(type) {
+	case executionpool.FenceTermination:
+		return o.capacity.nodeAction(ctx, capacity.NodeActionRequest{NodeID: value.NodeID, IncarnationID: value.Incarnation, Pool: value.Pool, ProviderInstanceID: value.InstanceID, Action: capacity.NodeActionFenceTermination})
+	case executionpool.OfflineTerminatingNode:
+		return o.capacity.nodeAction(ctx, capacity.NodeActionRequest{NodeID: value.NodeID, IncarnationID: value.Incarnation, Action: capacity.NodeActionOffline})
+	case executionpool.HeartbeatTermination:
+		return o.asg.RecordTerminationHeartbeat(ctx, config, value.InstanceID)
+	case executionpool.CompleteTermination:
+		result := awsasg.LifecycleContinue
+		if value.Abandon {
+			result = awsasg.LifecycleAbandon
+		}
+		return o.asg.CompleteTermination(ctx, config, value.InstanceID, result)
+	case executionpool.TerminateRetained:
+		return o.asg.TerminateRetained(ctx, config, value.InstanceID)
+	default:
+		return fmt.Errorf("unsupported termination lifecycle action %T", action)
+	}
+}
+
+func plannerTerminationOperations(status executionPoolStatus) []executionpool.TerminationLifecycleOperation {
+	result := make([]executionpool.TerminationLifecycleOperation, 0, len(status.TerminationLifecycleOperations))
+	for _, op := range status.TerminationLifecycleOperations {
+		value := executionpool.TerminationLifecycleOperation{InstanceID: op.InstanceID, NodeID: op.NodeID, Incarnation: op.IncarnationID, Phase: executionpool.TerminationPhase(op.Phase), StartedAt: op.StartedAt, Deadline: op.DeadlineAt}
+		if op.LastHeartbeatAttemptAt != nil {
+			value.LastHeartbeatAttemptAt = *op.LastHeartbeatAttemptAt
+		}
+		result = append(result, value)
+	}
+	return result
+}
+
+func statusTerminationOperations(operations []executionpool.TerminationLifecycleOperation) []terminationLifecycleOperationStatus {
+	result := make([]terminationLifecycleOperationStatus, 0, len(operations))
+	for _, op := range operations {
+		value := terminationLifecycleOperationStatus{InstanceID: op.InstanceID, NodeID: op.NodeID, IncarnationID: op.Incarnation, Phase: string(op.Phase), StartedAt: op.StartedAt, DeadlineAt: op.Deadline}
+		if !op.LastHeartbeatAttemptAt.IsZero() {
+			attempt := op.LastHeartbeatAttemptAt
+			value.LastHeartbeatAttemptAt = &attempt
+		}
+		result = append(result, value)
+	}
+	return result
+}
+
+func ptrTimeUTC(value time.Time) *time.Time { value = value.UTC(); return &value }
+
 func (o *operator) executeAction(ctx context.Context, config awsasg.Config, action executionpool.Action) error {
 	switch value := action.(type) {
 	case executionpool.SetDesired:
@@ -186,7 +257,7 @@ func awsConfig(policy capacity.AWSFleetPolicyIdentity) awsasg.Config {
 	return awsasg.Config{
 		AccountID: policy.AccountID, Region: policy.Region, GroupName: policy.AutoScalingGroup,
 		OwnershipPool: policy.Pool, LaunchTemplateID: policy.LaunchTemplateID,
-		LaunchTemplateVersion: policy.LaunchTemplateVersion,
+		LaunchTemplateVersion: policy.LaunchTemplateVersion, TerminationHookName: policy.TerminationHookName,
 	}
 }
 
@@ -195,7 +266,8 @@ func fleetPolicyMatches(pool executionPool, policy capacity.AWSFleetPolicyIdenti
 	return aws != nil && policy.Pool == pool.Metadata.Name && policy.Partition == "aws" &&
 		policy.CatalogRevision == aws.AdmissionPolicyRevision && policy.AccountID == aws.AccountID &&
 		policy.Region == aws.Region && policy.AutoScalingGroup == aws.AutoScalingGroupName &&
-		policy.LaunchTemplateID == aws.LaunchTemplateID && policy.LaunchTemplateVersion == aws.LaunchTemplateVersion
+		policy.LaunchTemplateID == aws.LaunchTemplateID && policy.LaunchTemplateVersion == aws.LaunchTemplateVersion &&
+		policy.TerminationHookName == aws.TerminationHookName
 }
 
 func plannerInput(now time.Time, pool executionPool, policy capacity.AWSFleetPolicyIdentity, snapshot capacity.Snapshot, inventory capacity.NodeInventory, group awsasg.Group) executionpool.Input {
@@ -386,16 +458,17 @@ func plannerConditions(previous []condition, planned []executionpool.Condition, 
 
 func conditionMessage(reason string) string {
 	messages := map[string]string{
-		"StaleDemand":               "aggregate demand is stale; capacity is held",
-		"IncreasingDesiredCapacity": "the Auto Scaling group is scaling out",
-		"RetiringIdleNode":          "an exact idle node is being retired",
-		"WaitingForNodeToDrain":     "the retired node still has active work",
-		"TakingRetiredNodeOffline":  "the drained node is being fenced offline",
-		"TerminatingIdleInstance":   "the exact idle instance is being terminated",
-		"ReplacingRetiredInstance":  "demand returned; the retired instance is being replaced",
-		"ScaleInDeadlineExceeded":   "the scale-in deadline expired; no further mutation is allowed",
-		"DemandCovered":             "fresh demand is covered by current or prospective capacity",
-		"MinimumCapacity":           "the pool is idle at its configured minimum",
+		"StaleDemand":                "aggregate demand is stale; capacity is held",
+		"IncreasingDesiredCapacity":  "the Auto Scaling group is scaling out",
+		"RetiringIdleNode":           "an exact idle node is being retired",
+		"WaitingForNodeToDrain":      "the retired node still has active work",
+		"TakingRetiredNodeOffline":   "the drained node is being fenced offline",
+		"TerminatingIdleInstance":    "the exact idle instance is being terminated",
+		"ReplacingRetiredInstance":   "demand returned; the retired instance is being replaced",
+		"ScaleInDeadlineExceeded":    "the scale-in deadline expired; no further mutation is allowed",
+		"TerminationLifecycleActive": "an AWS termination lifecycle action is being drained or retained",
+		"DemandCovered":              "fresh demand is covered by current or prospective capacity",
+		"MinimumCapacity":            "the pool is idle at its configured minimum",
 	}
 	if message := messages[reason]; message != "" {
 		return message

@@ -218,6 +218,81 @@ func TestDescribeRejectsOwnershipLaunchTemplateAndProtectionMismatch(t *testing.
 	}
 }
 
+func TestDescribeValidatesExactTerminationHookAndRetentionPolicy(t *testing.T) {
+	baseHook := autotypes.LifecycleHook{
+		AutoScalingGroupName: aws.String("ampule-a"), LifecycleHookName: aws.String("ampule-terminate"),
+		LifecycleTransition: aws.String("autoscaling:EC2_INSTANCE_TERMINATING"), DefaultResult: aws.String("ABANDON"), HeartbeatTimeout: aws.Int32(300),
+	}
+	cases := []struct {
+		name   string
+		hooks  []autotypes.LifecycleHook
+		mutate func(*autotypes.AutoScalingGroup)
+	}{
+		{name: "missing hook"},
+		{name: "duplicate termination hooks", hooks: []autotypes.LifecycleHook{baseHook, baseHook}},
+		{name: "wrong default", hooks: []autotypes.LifecycleHook{func() autotypes.LifecycleHook { h := baseHook; h.DefaultResult = aws.String("CONTINUE"); return h }()}},
+		{name: "wrong timeout", hooks: []autotypes.LifecycleHook{func() autotypes.LifecycleHook { h := baseHook; h.HeartbeatTimeout = aws.Int32(60); return h }()}},
+		{name: "missing retention", hooks: []autotypes.LifecycleHook{baseHook}, mutate: func(g *autotypes.AutoScalingGroup) { g.InstanceLifecyclePolicy = nil }},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			output := validOutput()
+			if test.mutate != nil {
+				test.mutate(&output.AutoScalingGroups[0])
+			}
+			api := &fakeAutoScaling{describeOutput: output, hookOutput: &autoscaling.DescribeLifecycleHooksOutput{LifecycleHooks: test.hooks}}
+			if _, err := testClient(t, api).Describe(context.Background(), validConfig()); !errors.Is(err, ErrUnexpectedGroup) {
+				t.Fatalf("error = %v", err)
+			}
+		})
+	}
+}
+
+func TestDescribeAllowsOneTerminationHookAlongsideLaunchHooks(t *testing.T) {
+	termination := autotypes.LifecycleHook{
+		AutoScalingGroupName: aws.String("ampule-a"), LifecycleHookName: aws.String("ampule-terminate"),
+		LifecycleTransition: aws.String("autoscaling:EC2_INSTANCE_TERMINATING"), DefaultResult: aws.String("ABANDON"), HeartbeatTimeout: aws.Int32(300),
+	}
+	launch := autotypes.LifecycleHook{
+		AutoScalingGroupName: aws.String("ampule-a"), LifecycleHookName: aws.String("bootstrap"),
+		LifecycleTransition: aws.String("autoscaling:EC2_INSTANCE_LAUNCHING"), DefaultResult: aws.String("ABANDON"), HeartbeatTimeout: aws.Int32(300),
+	}
+	api := &fakeAutoScaling{describeOutput: validOutput(), hookOutput: &autoscaling.DescribeLifecycleHooksOutput{LifecycleHooks: []autotypes.LifecycleHook{launch, termination}}}
+	if _, err := testClient(t, api).Describe(context.Background(), validConfig()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTerminationLifecycleOperationsUseExactInstanceAndResult(t *testing.T) {
+	for _, lifecycle := range []autotypes.LifecycleState{autotypes.LifecycleStateTerminatingWait, autotypes.LifecycleStateTerminatingRetained} {
+		output := validOutput()
+		output.AutoScalingGroups[0].Instances[0].LifecycleState = lifecycle
+		output.AutoScalingGroups[0].Instances[0].ProtectedFromScaleIn = aws.Bool(false)
+		api := &fakeAutoScaling{describeOutput: output}
+		client := testClient(t, api)
+		switch lifecycle {
+		case autotypes.LifecycleStateTerminatingWait:
+			if err := client.RecordTerminationHeartbeat(context.Background(), validConfig(), "i-0123456789abcdef0"); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.CompleteTermination(context.Background(), validConfig(), "i-0123456789abcdef0", LifecycleAbandon); err != nil {
+				t.Fatal(err)
+			}
+			if len(api.heartbeatInputs) != 1 || len(api.completeInputs) != 1 || aws.ToString(api.completeInputs[0].LifecycleActionResult) != "ABANDON" ||
+				aws.ToString(api.completeInputs[0].LifecycleHookName) != "ampule-terminate" || aws.ToString(api.completeInputs[0].InstanceId) != "i-0123456789abcdef0" {
+				t.Fatalf("heartbeat/complete = %#v %#v", api.heartbeatInputs, api.completeInputs)
+			}
+		case autotypes.LifecycleStateTerminatingRetained:
+			if err := client.TerminateRetained(context.Background(), validConfig(), "i-0123456789abcdef0"); err != nil {
+				t.Fatal(err)
+			}
+			if len(api.terminateInputs) != 1 || api.terminateInputs[0].ShouldDecrementDesiredCapacity == nil || *api.terminateInputs[0].ShouldDecrementDesiredCapacity {
+				t.Fatalf("retained termination = %#v", api.terminateInputs)
+			}
+		}
+	}
+}
+
 func TestDescribeRejectsInvalidCapacity(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -415,7 +490,7 @@ func testClientWithEC2(t *testing.T, api autoScalingAPI, ec2Client ec2API) *Clie
 func validConfig() Config {
 	return Config{
 		AccountID: "123456789012", Region: "us-east-1", GroupName: "ampule-a", OwnershipPool: "pool-a",
-		LaunchTemplateID: "lt-0123456789abcdef0", LaunchTemplateVersion: "7",
+		LaunchTemplateID: "lt-0123456789abcdef0", LaunchTemplateVersion: "7", TerminationHookName: "ampule-terminate",
 	}
 }
 
@@ -437,6 +512,7 @@ func validOutput() *autoscaling.DescribeAutoScalingGroupsOutput {
 			{Key: aws.String("environment"), Value: aws.String("test")},
 		},
 		LaunchTemplate: launchTemplate(), NewInstancesProtectedFromScaleIn: aws.Bool(true),
+		InstanceLifecyclePolicy: &autotypes.InstanceLifecyclePolicy{RetentionTriggers: &autotypes.RetentionTriggers{TerminateHookAbandon: autotypes.RetentionActionRetain}},
 		Instances: []autotypes.Instance{{
 			InstanceId: aws.String("i-0123456789abcdef0"), LifecycleState: autotypes.LifecycleStateInService,
 			HealthStatus: aws.String("Healthy"), ProtectedFromScaleIn: aws.Bool(true), LaunchTemplate: launchTemplate(),
@@ -467,10 +543,33 @@ type fakeAutoScaling struct {
 	setErr          error
 	terminateOutput *autoscaling.TerminateInstanceInAutoScalingGroupOutput
 	terminateErr    error
+	hookOutput      *autoscaling.DescribeLifecycleHooksOutput
+	heartbeatInputs []*autoscaling.RecordLifecycleActionHeartbeatInput
+	completeInputs  []*autoscaling.CompleteLifecycleActionInput
 
 	describeInputs  []*autoscaling.DescribeAutoScalingGroupsInput
 	setInputs       []*autoscaling.SetDesiredCapacityInput
 	terminateInputs []*autoscaling.TerminateInstanceInAutoScalingGroupInput
+}
+
+func (f *fakeAutoScaling) DescribeLifecycleHooks(_ context.Context, _ *autoscaling.DescribeLifecycleHooksInput, _ ...func(*autoscaling.Options)) (*autoscaling.DescribeLifecycleHooksOutput, error) {
+	if f.hookOutput != nil {
+		return f.hookOutput, nil
+	}
+	return &autoscaling.DescribeLifecycleHooksOutput{LifecycleHooks: []autotypes.LifecycleHook{{
+		AutoScalingGroupName: aws.String("ampule-a"), LifecycleHookName: aws.String("ampule-terminate"),
+		LifecycleTransition: aws.String("autoscaling:EC2_INSTANCE_TERMINATING"), DefaultResult: aws.String("ABANDON"), HeartbeatTimeout: aws.Int32(300),
+	}}}, nil
+}
+
+func (f *fakeAutoScaling) RecordLifecycleActionHeartbeat(_ context.Context, input *autoscaling.RecordLifecycleActionHeartbeatInput, _ ...func(*autoscaling.Options)) (*autoscaling.RecordLifecycleActionHeartbeatOutput, error) {
+	f.heartbeatInputs = append(f.heartbeatInputs, input)
+	return &autoscaling.RecordLifecycleActionHeartbeatOutput{}, nil
+}
+
+func (f *fakeAutoScaling) CompleteLifecycleAction(_ context.Context, input *autoscaling.CompleteLifecycleActionInput, _ ...func(*autoscaling.Options)) (*autoscaling.CompleteLifecycleActionOutput, error) {
+	f.completeInputs = append(f.completeInputs, input)
+	return &autoscaling.CompleteLifecycleActionOutput{}, nil
 }
 
 type fakeEC2 struct {

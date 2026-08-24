@@ -21,10 +21,19 @@ type Service struct {
 }
 
 func (s *Service) Enroll(ctx context.Context, request nodev1.EnrollRequest, bootstrapCredential string) (nodev1.EnrollResponse, error) {
+	return s.EnrollAuthorized(ctx, request, bootstrapCredential, nil)
+}
+
+// EnrollAuthorized verifies provider evidence, invokes the control plane's
+// durable lifecycle authorizer, and only then issues a bearer credential.
+// This ordering prevents a terminating, not-yet-registered instance from
+// obtaining a credential in the fence-before-registration race.
+func (s *Service) EnrollAuthorized(ctx context.Context, request nodev1.EnrollRequest, bootstrapCredential string, authorize func(context.Context, string, string, string, string) error) (nodev1.EnrollResponse, error) {
 	if s == nil || s.tokens == nil || request.Validate() != nil {
 		return nodev1.EnrollResponse{}, ErrEnrollmentRejected
 	}
 	identity := Identity{NodeID: request.NodeID, Pool: request.Pool, IncarnationID: request.IncarnationID}
+	providerLifecycle := "InService"
 	switch request.Attestation.Type {
 	case nodev1.AttestationLocalPSK:
 		if len(s.localSecret) == 0 || !sameSecret([]byte(bootstrapCredential), s.localSecret) {
@@ -32,12 +41,20 @@ func (s *Service) Enroll(ctx context.Context, request nodev1.EnrollRequest, boot
 		}
 	case nodev1.AttestationAWSSigV4:
 		var err error
-		identity, err = s.aws.Verify(ctx, request)
+		identity, providerLifecycle, err = s.aws.Verify(ctx, request)
 		if err != nil {
 			return nodev1.EnrollResponse{}, err
 		}
 	default:
 		return nodev1.EnrollResponse{}, ErrEnrollmentRejected
+	}
+	if providerLifecycle != "InService" && authorize == nil {
+		return nodev1.EnrollResponse{}, ErrEnrollmentRejected
+	}
+	if authorize != nil {
+		if err := authorize(ctx, identity.NodeID, identity.IncarnationID, identity.Pool, providerLifecycle); err != nil {
+			return nodev1.EnrollResponse{}, ErrEnrollmentRejected
+		}
 	}
 	token, expires, err := s.tokens.Issue(identity)
 	if err != nil {
@@ -96,7 +113,7 @@ func (s *Service) AWSFleetPolicyIdentity(pool string) (capacity.AWSFleetPolicyId
 		return capacity.AWSFleetPolicyIdentity{}, false
 	}
 	policy, ok := s.aws.catalog.Policy(pool)
-	if !ok || policy.LaunchTemplateID == "" || policy.LaunchTemplateVersion == "" {
+	if !ok || policy.LaunchTemplateID == "" || policy.LaunchTemplateVersion == "" || policy.TerminationHookName == "" {
 		return capacity.AWSFleetPolicyIdentity{}, false
 	}
 	return capacity.AWSFleetPolicyIdentity{
@@ -108,5 +125,6 @@ func (s *Service) AWSFleetPolicyIdentity(pool string) (capacity.AWSFleetPolicyId
 		AutoScalingGroup:      policy.AutoScalingGroup,
 		LaunchTemplateID:      policy.LaunchTemplateID,
 		LaunchTemplateVersion: policy.LaunchTemplateVersion,
+		TerminationHookName:   policy.TerminationHookName,
 	}, true
 }

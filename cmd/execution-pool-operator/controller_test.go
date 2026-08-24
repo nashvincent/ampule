@@ -91,11 +91,14 @@ func (f *fakeCapacityAPI) nodeAction(_ context.Context, action capacity.NodeActi
 }
 
 type fakeASGAPI struct {
-	group        awsasg.Group
-	describeErr  error
-	desired      []int32
-	terminations []string
-	events       *[]string
+	group                awsasg.Group
+	describeErr          error
+	desired              []int32
+	terminations         []string
+	events               *[]string
+	heartbeats           []string
+	completions          []string
+	retainedTerminations []string
 }
 
 func (f *fakeASGAPI) Describe(context.Context, awsasg.Config) (awsasg.Group, error) {
@@ -114,6 +117,72 @@ func (f *fakeASGAPI) Terminate(_ context.Context, _ awsasg.Config, instance stri
 		*f.events = append(*f.events, "terminate")
 	}
 	return nil
+}
+
+func (f *fakeASGAPI) RecordTerminationHeartbeat(_ context.Context, _ awsasg.Config, instance string) error {
+	f.heartbeats = append(f.heartbeats, instance)
+	return nil
+}
+func (f *fakeASGAPI) CompleteTermination(_ context.Context, _ awsasg.Config, instance string, result awsasg.LifecycleResult) error {
+	f.completions = append(f.completions, instance+":"+string(result))
+	return nil
+}
+func (f *fakeASGAPI) TerminateRetained(_ context.Context, _ awsasg.Config, instance string) error {
+	f.retainedTerminations = append(f.retainedTerminations, instance)
+	return nil
+}
+
+func TestExternalTerminationPersistsFenceBeforeExactNodeMutation(t *testing.T) {
+	now := time.Now().UTC()
+	pool := awsPool("pool-a")
+	events := []string{}
+	kube := &fakePoolStore{pools: []executionPool{pool}, events: &events}
+	nodeID := "aws/aws/123456789012/us-east-1/i-0123456789abcdef0"
+	cap := &fakeCapacityAPI{
+		snapshotValue: capacity.Snapshot{GeneratedAt: now},
+		inventory: capacity.NodeInventory{Items: []capacity.NodeInventoryItem{{
+			NodeID: nodeID, IncarnationID: "ninc-a", Pool: "pool-a", State: "busy", Active: true,
+			ProfileRevision: testProfile, RegisteredAt: now.Add(-time.Hour), LastHeartbeatAt: now,
+		}}},
+		events: &events,
+	}
+	asg := &fakeASGAPI{group: awsGroup(1)}
+	asg.group.Instances[0].Lifecycle = "Terminating:Wait"
+	op := testOperator(kube, cap, asg)
+	if err := op.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(kube.patches) != 2 || len(kube.patches[0].TerminationLifecycleOperations) != 1 ||
+		kube.patches[0].TerminationLifecycleOperations[0].Phase != "fence_pending" ||
+		kube.patches[1].TerminationLifecycleOperations[0].Phase != "draining" {
+		t.Fatalf("status write-ahead sequence = %+v", kube.patches)
+	}
+	if len(cap.actions) != 1 || cap.actions[0] != (capacity.NodeActionRequest{
+		NodeID: nodeID, IncarnationID: "ninc-a", Pool: "pool-a", ProviderInstanceID: "i-0123456789abcdef0", Action: capacity.NodeActionFenceTermination,
+	}) {
+		t.Fatalf("fence action = %+v", cap.actions)
+	}
+	if len(asg.completions) != 0 || len(asg.retainedTerminations) != 0 {
+		t.Fatal("termination completed before drain")
+	}
+	if !reflect.DeepEqual(events, []string{"status:fence_pending", "node:fence-termination", "status:draining"}) {
+		t.Fatalf("write-ahead order = %v", events)
+	}
+}
+
+func TestTerminationStatusConflictPreventsFenceMutation(t *testing.T) {
+	now := time.Now().UTC()
+	pool := awsPool("pool-a")
+	kube := &fakePoolStore{pools: []executionPool{pool}, patchErr: errors.New("conflict")}
+	cap := &fakeCapacityAPI{snapshotValue: capacity.Snapshot{GeneratedAt: now}}
+	asg := &fakeASGAPI{group: awsGroup(1)}
+	asg.group.Instances[0].Lifecycle = "Terminating:Wait"
+	if err := testOperator(kube, cap, asg).reconcile(context.Background()); err == nil {
+		t.Fatal("expected conflict")
+	}
+	if len(cap.actions) != 0 || len(asg.heartbeats) != 0 || len(asg.completions) != 0 || len(asg.retainedTerminations) != 0 {
+		t.Fatal("external mutation occurred before lifecycle status was durable")
+	}
 }
 
 func TestScaleOutPersistsStatusBeforeAWSMutation(t *testing.T) {
@@ -326,7 +395,7 @@ func awsPool(name string) executionPool {
 		Spec: executionPoolSpec{
 			Provider: "aws-asg", Architecture: "amd64", ExecutionProfileRevision: testProfile,
 			Limits: executionPoolLimits{MaxNodes: 3, MaxMicroVMsPerNode: 1},
-			AWS:    &executionPoolAWS{AccountID: "123456789012", Region: "us-east-1", AutoScalingGroupName: "ampule-pool-a", LaunchTemplateID: "lt-0123456789abcdef0", LaunchTemplateVersion: "1", AdmissionPolicyRevision: "policy-v1", ScaleDownDelaySeconds: 300, RegistrationGraceSeconds: 600, DrainDeadlineSeconds: 300},
+			AWS:    &executionPoolAWS{AccountID: "123456789012", Region: "us-east-1", AutoScalingGroupName: "ampule-pool-a", LaunchTemplateID: "lt-0123456789abcdef0", LaunchTemplateVersion: "1", AdmissionPolicyRevision: "policy-v1", ScaleDownDelaySeconds: 300, RegistrationGraceSeconds: 600, DrainDeadlineSeconds: 300, TerminationHookName: "ampule-terminate"},
 		},
 	}
 }
@@ -344,6 +413,7 @@ func testFleetPolicy(pool string) capacity.AWSFleetPolicyIdentity {
 		CatalogRevision: "policy-v1", Pool: pool, Partition: "aws", AccountID: "123456789012",
 		Region: "us-east-1", AutoScalingGroup: "ampule-pool-a",
 		LaunchTemplateID: "lt-0123456789abcdef0", LaunchTemplateVersion: "1",
+		TerminationHookName: "ampule-terminate",
 	}
 }
 
@@ -352,6 +422,9 @@ func testOperator(kube poolStore, capacity capacityAPI, asg asgAPI) *operator {
 }
 
 func operationPhase(status executionPoolStatus) string {
+	if len(status.TerminationLifecycleOperations) != 0 {
+		return status.TerminationLifecycleOperations[0].Phase
+	}
 	if status.ScaleInOperation != nil {
 		return status.ScaleInOperation.Phase
 	}

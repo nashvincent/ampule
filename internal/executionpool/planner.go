@@ -197,12 +197,13 @@ type Plan struct {
 }
 
 type Input struct {
-	Now    time.Time
-	Spec   PoolSpec
-	Demand Demand
-	Nodes  []Node
-	ASG    ASGState
-	Status Status
+	Now             time.Time
+	Spec            PoolSpec
+	Demand          Demand
+	Nodes           []Node
+	ASG             ASGState
+	Status          Status
+	SuppressScaleIn bool
 }
 
 // BuildPlan returns the next durable status and, at most, one external action.
@@ -221,6 +222,10 @@ func BuildPlan(in Input) Plan {
 	}
 	if in.Status.ScaleInOperation != nil && in.Status.UnregisteredReplacementOperation != nil {
 		plan.Status.Conditions = []Condition{{Type: ConditionDemandUnknown, Reason: "ConflictingOperations"}}
+		return plan
+	}
+	if in.SuppressScaleIn && in.Status.ScaleInOperation != nil {
+		plan.Status.Conditions = []Condition{{Type: ConditionScaling, Reason: "TerminationLifecycleActive"}}
 		return plan
 	}
 	freshness := demandFreshness(in.Spec)
@@ -271,7 +276,11 @@ func BuildPlan(in Input) Plan {
 		if !continuousDemand {
 			plan.Status.IdleSince = nil
 		}
-		plan = planScaleIn(plan, in)
+		if in.SuppressScaleIn {
+			plan.Status.Conditions = []Condition{{Type: ConditionScaling, Reason: "TerminationLifecycleActive"}}
+		} else {
+			plan = planScaleIn(plan, in)
+		}
 	}
 	if profileMismatch {
 		plan.Status.Conditions = prependCondition(plan.Status.Conditions, Condition{Type: ConditionProfileMismatch, Reason: "IncompatibleNodesExcluded"})
@@ -478,11 +487,7 @@ func planScaleOut(plan Plan, in Input) Plan {
 	if in.ASG.MaxSize < maxNodes {
 		maxNodes = in.ASG.MaxSize
 	}
-	registered := registeredASGInstances(in)
-	prospective := in.ASG.DesiredCapacity - registered
-	if prospective < 0 {
-		prospective = 0
-	}
+	prospective := prospectiveASGInstances(in)
 	eligible := in.Demand.EligibleSlots
 	compatibleEligible := int64(compatibleEligibleNodes(in) * in.Spec.MaxMicroVMsPerNode)
 	if eligible > compatibleEligible {
@@ -531,6 +536,29 @@ func planScaleOut(plan Plan, in Input) Plan {
 		plan.Status.Conditions = prependCondition(plan.Status.Conditions, Condition{Type: ConditionCapacityCapped, Reason: "MaximumNodesReached"})
 	}
 	return plan
+}
+
+func prospectiveASGInstances(in Input) int {
+	registered := make(map[string]struct{})
+	for _, node := range in.Nodes {
+		if node.State != NodeOffline && heartbeatFresh(in, node) {
+			registered[node.InstanceID] = struct{}{}
+		}
+	}
+	prospective := 0
+	for _, instance := range in.ASG.Instances {
+		if _, ready := registered[instance.InstanceID]; ready {
+			continue
+		}
+		if instance.LifecycleState == "InService" || instance.LifecycleState == "Pending" ||
+			instance.LifecycleState == "Pending:Wait" || instance.LifecycleState == "Pending:Proceed" {
+			prospective++
+		}
+	}
+	if missing := in.ASG.DesiredCapacity - len(in.ASG.Instances); missing > 0 {
+		prospective += missing
+	}
+	return prospective
 }
 
 func planScaleIn(plan Plan, in Input) Plan {
@@ -664,7 +692,9 @@ func resumeScaleIn(plan Plan, in Input, demandReturned bool) Plan {
 func registeredASGInstances(in Input) int {
 	instances := make(map[string]struct{}, len(in.ASG.Instances))
 	for _, instance := range in.ASG.Instances {
-		instances[instance.InstanceID] = struct{}{}
+		if instance.LifecycleState == "InService" {
+			instances[instance.InstanceID] = struct{}{}
+		}
 	}
 	registered := make(map[string]struct{})
 	for _, node := range in.Nodes {
@@ -682,7 +712,9 @@ func registeredASGInstances(in Input) int {
 func compatibleEligibleNodes(in Input) int {
 	instances := make(map[string]struct{}, len(in.ASG.Instances))
 	for _, instance := range in.ASG.Instances {
-		instances[instance.InstanceID] = struct{}{}
+		if instance.LifecycleState == "InService" {
+			instances[instance.InstanceID] = struct{}{}
+		}
 	}
 	eligible := make(map[string]struct{})
 	for _, node := range in.Nodes {
@@ -738,7 +770,9 @@ func scaleInCandidate(in Input) (Node, bool) {
 func hasMismatchedOperationalNodes(in Input) bool {
 	instances := make(map[string]struct{}, len(in.ASG.Instances))
 	for _, instance := range in.ASG.Instances {
-		instances[instance.InstanceID] = struct{}{}
+		if instance.LifecycleState == "InService" {
+			instances[instance.InstanceID] = struct{}{}
+		}
 	}
 	for _, node := range in.Nodes {
 		if _, currentFleetMember := instances[node.InstanceID]; !currentFleetMember {

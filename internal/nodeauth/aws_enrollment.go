@@ -49,18 +49,18 @@ func (e *AWSEnrollment) IssueChallenge(ctx context.Context, request nodev1.Chall
 	return response, nil
 }
 
-func (e *AWSEnrollment) Verify(ctx context.Context, request nodev1.EnrollRequest) (Identity, error) {
+func (e *AWSEnrollment) Verify(ctx context.Context, request nodev1.EnrollRequest) (Identity, string, error) {
 	if e == nil || request.Validate() != nil || request.Attestation.Type != nodev1.AttestationAWSSigV4 || request.Attestation.AWSSigV4 == nil {
-		return Identity{}, ErrEnrollmentRejected
+		return Identity{}, "", ErrEnrollmentRejected
 	}
 	policy, ok := e.catalog.Policy(request.Pool)
 	if !ok {
-		return Identity{}, ErrEnrollmentRejected
+		return Identity{}, "", ErrEnrollmentRejected
 	}
 	proof := *request.Attestation.AWSSigV4
 	challenge, err := challengeFromSignedHeaders(proof.SignedHeaders)
 	if err != nil {
-		return Identity{}, ErrEnrollmentRejected
+		return Identity{}, "", ErrEnrollmentRejected
 	}
 	challengeRequest := nodev1.ChallengeRequest{
 		NodeID: request.NodeID, IncarnationID: request.IncarnationID, Pool: request.Pool,
@@ -69,28 +69,28 @@ func (e *AWSEnrollment) Verify(ctx context.Context, request nodev1.EnrollRequest
 	record, err := e.challenges.ConsumeEnrollmentChallenge(ctx, challengeRequest, e.catalog.Revision(), proof.ChallengeID, challenge)
 	if err != nil {
 		if errors.Is(err, postgres.ErrEnrollmentChallengeRejected) {
-			return Identity{}, ErrEnrollmentRejected
+			return Identity{}, "", ErrEnrollmentRejected
 		}
-		return Identity{}, ErrEnrollmentUnavailable
+		return Identity{}, "", ErrEnrollmentUnavailable
 	}
 	caller, err := e.proofs.Verify(ctx, policy, proof, challenge, record.CreatedAt, record.ExpiresAt)
 	if err != nil {
-		return Identity{}, err
+		return Identity{}, "", err
 	}
 	evidence, err := e.inspector.Inspect(ctx, policy, caller.InstanceID)
 	if err != nil {
 		if errors.Is(err, ErrEnrollmentRejected) {
-			return Identity{}, ErrEnrollmentRejected
+			return Identity{}, "", ErrEnrollmentRejected
 		}
-		return Identity{}, ErrEnrollmentUnavailable
+		return Identity{}, "", ErrEnrollmentUnavailable
 	}
-	identity, err := authorizeAWSInstance(policy, caller, evidence)
+	identity, lifecycle, err := authorizeAWSInstance(policy, caller, evidence)
 	if err != nil {
-		return Identity{}, ErrEnrollmentRejected
+		return Identity{}, "", ErrEnrollmentRejected
 	}
 	identity.IncarnationID = request.IncarnationID
 	if identity.NodeID != request.NodeID || identity.Pool != request.Pool {
-		return Identity{}, ErrEnrollmentRejected
+		return Identity{}, "", ErrEnrollmentRejected
 	}
-	return identity, nil
+	return identity, lifecycle, nil
 }

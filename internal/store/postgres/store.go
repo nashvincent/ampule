@@ -367,6 +367,16 @@ func (s *Store) RegisterNode(ctx context.Context, registration NodeRegistration)
 		return err
 	}
 	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, registration.ID); err != nil {
+		return err
+	}
+	var fencedIncarnation sql.NullString
+	var fencedPool string
+	fenceErr := tx.QueryRowContext(ctx, `SELECT pool, incarnation_id FROM node_retirement_fences WHERE node_id = $1`, registration.ID).
+		Scan(&fencedPool, &fencedIncarnation)
+	if fenceErr != nil && !errors.Is(fenceErr, sql.ErrNoRows) {
+		return fenceErr
+	}
 	var activeAttemptID, currentIncarnation, currentState, currentPool, currentArchitecture, currentProfileRevision string
 	var drainRequestedAt, terminationRequestedAt sql.NullTime
 	var lastHeartbeat time.Time
@@ -377,6 +387,9 @@ func (s *Store) RegisterNode(ctx context.Context, registration NodeRegistration)
 		return err
 	}
 	if errors.Is(err, sql.ErrNoRows) {
+		if fenceErr == nil {
+			return fmt.Errorf("%w: execution node %s is fenced before registration", ErrConflict, registration.ID)
+		}
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO execution_nodes(id, incarnation_id, pool, architecture, execution_profile, state, capacity, last_heartbeat_at)
 			VALUES ($1, $2, $3, $4, $5, 'ready', $6, now())`, registration.ID,
@@ -385,6 +398,9 @@ func (s *Store) RegisterNode(ctx context.Context, registration NodeRegistration)
 			return err
 		}
 		return tx.Commit()
+	}
+	if fenceErr == nil && (fencedPool != registration.Pool || !fencedIncarnation.Valid || fencedIncarnation.String != registration.IncarnationID || currentState != "draining") {
+		return fmt.Errorf("%w: execution node %s registration is blocked by a retirement fence", ErrConflict, registration.ID)
 	}
 	incarnationChanged := currentIncarnation != registration.IncarnationID
 	if incarnationChanged && terminationRequestedAt.Valid {

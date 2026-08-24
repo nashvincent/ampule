@@ -68,18 +68,21 @@ type NodeInventoryItem struct {
 type NodeAction string
 
 const (
-	NodeActionRetire  NodeAction = "retire"
-	NodeActionOffline NodeAction = "offline"
+	NodeActionRetire           NodeAction = "retire"
+	NodeActionOffline          NodeAction = "offline"
+	NodeActionFenceTermination NodeAction = "fence-termination"
 )
 
 func (a NodeAction) Valid() bool {
-	return a == NodeActionRetire || a == NodeActionOffline
+	return a == NodeActionRetire || a == NodeActionOffline || a == NodeActionFenceTermination
 }
 
 type NodeActionRequest struct {
-	NodeID        string     `json:"node_id"`
-	IncarnationID string     `json:"incarnation_id"`
-	Action        NodeAction `json:"action"`
+	NodeID             string     `json:"node_id"`
+	IncarnationID      string     `json:"incarnation_id,omitempty"`
+	Pool               string     `json:"pool,omitempty"`
+	ProviderInstanceID string     `json:"provider_instance_id,omitempty"`
+	Action             NodeAction `json:"action"`
 }
 
 // AWSFleetPolicyIdentity is the non-secret, immutable fleet identity the
@@ -93,6 +96,7 @@ type AWSFleetPolicyIdentity struct {
 	AutoScalingGroup      string `json:"auto_scaling_group"`
 	LaunchTemplateID      string `json:"launch_template_id"`
 	LaunchTemplateVersion string `json:"launch_template_version"`
+	TerminationHookName   string `json:"termination_hook_name"`
 }
 
 type PhaseDuration struct {

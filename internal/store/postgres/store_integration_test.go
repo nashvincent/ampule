@@ -259,6 +259,86 @@ func TestOperatorNodeRetirementFencePostgres(t *testing.T) {
 	}
 }
 
+func TestProviderTerminationFenceSerializesWithRegistrationPostgres(t *testing.T) {
+	store := openIntegrationStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	before := integrationRegistration(t, "node_provider_fence_before")
+	before.Pool = "pool-provider-fence"
+	if err := store.FenceExecutionNodeTermination(ctx, before.ID, "", before.Pool, "i-11111111111111111"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RegisterNode(ctx, before); !errors.Is(err, ErrConflict) {
+		t.Fatalf("registration after fence error = %v", err)
+	}
+	if err := store.AuthorizeNodeEnrollment(ctx, before.ID, before.IncarnationID, before.Pool, "Terminating:Wait"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("unregistered terminating instance received renewal authorization: %v", err)
+	}
+
+	live := integrationRegistration(t, "node_provider_fence_live")
+	live.Pool = before.Pool
+	if err := store.RegisterNode(ctx, live); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FenceExecutionNodeTermination(ctx, live.ID, "", live.Pool, "i-22222222222222222"); err != nil {
+		t.Fatal(err)
+	}
+	var state, fencedIncarnation string
+	if err := store.db.QueryRowContext(ctx, `
+		SELECT n.state, f.incarnation_id
+		FROM execution_nodes n JOIN node_retirement_fences f ON f.node_id = n.id
+		WHERE n.id = $1`, live.ID).Scan(&state, &fencedIncarnation); err != nil {
+		t.Fatal(err)
+	}
+	if state != "draining" || fencedIncarnation != live.IncarnationID {
+		t.Fatalf("state/fence = %q/%q", state, fencedIncarnation)
+	}
+	if err := store.AuthorizeNodeEnrollment(ctx, live.ID, live.IncarnationID, live.Pool, "Terminating:Wait"); err != nil {
+		t.Fatalf("exact draining incarnation renewal rejected: %v", err)
+	}
+	if err := store.AuthorizeNodeEnrollment(ctx, live.ID, live.IncarnationID, live.Pool, "InService"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("fenced InService enrollment authorization = %v", err)
+	}
+
+	for index := 0; index < 16; index++ {
+		registration := integrationRegistration(t, fmt.Sprintf("node_provider_race_%d", index))
+		registration.Pool = before.Pool
+		instanceID := fmt.Sprintf("i-%017x", index+100)
+		start := make(chan struct{})
+		results := make(chan error, 2)
+		go func() { <-start; results <- store.RegisterNode(ctx, registration) }()
+		go func() {
+			<-start
+			results <- store.FenceExecutionNodeTermination(ctx, registration.ID, "", registration.Pool, instanceID)
+		}()
+		close(start)
+		first, second := <-results, <-results
+		if first != nil && !errors.Is(first, ErrConflict) {
+			t.Fatalf("race result one: %v", first)
+		}
+		if second != nil && !errors.Is(second, ErrConflict) {
+			t.Fatalf("race result two: %v", second)
+		}
+
+		var gotState sql.NullString
+		var gotIncarnation sql.NullString
+		err := store.db.QueryRowContext(ctx, `
+			SELECT n.state, f.incarnation_id
+			FROM node_retirement_fences f LEFT JOIN execution_nodes n ON n.id = f.node_id
+			WHERE f.node_id = $1`, registration.ID).Scan(&gotState, &gotIncarnation)
+		if errors.Is(err, sql.ErrNoRows) {
+			t.Fatal("race lost durable fence")
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotState.Valid && (gotState.String != "draining" || !gotIncarnation.Valid || gotIncarnation.String != registration.IncarnationID) {
+			t.Fatalf("unsafe race outcome state=%v incarnation=%v", gotState, gotIncarnation)
+		}
+	}
+}
+
 func TestOperationalNodeInventoryPinsOnlyExactOfflineRecoveryTargetPostgres(t *testing.T) {
 	store := openIntegrationStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

@@ -34,6 +34,7 @@ type AWSFleetPolicy struct {
 	AllowedAMIIDs         []string `json:"allowed_ami_ids"`
 	LaunchTemplateID      string   `json:"launch_template_id,omitempty"`
 	LaunchTemplateVersion string   `json:"launch_template_version,omitempty"`
+	TerminationHookName   string   `json:"termination_hook_name,omitempty"`
 }
 
 type awsFleetCatalogDocument struct {
@@ -131,6 +132,9 @@ func validateAWSFleetPolicy(policy AWSFleetPolicy) error {
 		!awsLTVersionPattern.MatchString(policy.LaunchTemplateVersion)) {
 		return fmt.Errorf("AWS fleet pool %q must pin an immutable launch template ID and numeric version", policy.Pool)
 	}
+	if strings.TrimSpace(policy.TerminationHookName) == "" || len(policy.TerminationHookName) > 255 || strings.ContainsAny(policy.TerminationHookName, "\r\n\x00") {
+		return fmt.Errorf("AWS fleet pool %q requires a termination lifecycle hook name", policy.Pool)
+	}
 	return nil
 }
 
@@ -165,21 +169,27 @@ type AWSFleetInspector interface {
 	Inspect(context.Context, AWSFleetPolicy, string) (AWSInstanceEvidence, error)
 }
 
-func authorizeAWSInstance(policy AWSFleetPolicy, caller AWSCallerIdentity, evidence AWSInstanceEvidence) (Identity, error) {
+func authorizeAWSInstance(policy AWSFleetPolicy, caller AWSCallerIdentity, evidence AWSInstanceEvidence) (Identity, string, error) {
 	if caller.Partition != policy.Partition || caller.AccountID != policy.AccountID || caller.InstanceID != evidence.InstanceID {
-		return Identity{}, ErrEnrollmentRejected
+		return Identity{}, "", ErrEnrollmentRejected
 	}
 	if evidence.State != "running" || evidence.AutoScalingGroup != policy.AutoScalingGroup ||
-		evidence.AutoScalingLifecycle != "InService" || !strings.EqualFold(evidence.AutoScalingHealth, "HEALTHY") {
-		return Identity{}, ErrEnrollmentRejected
+		!acceptedEnrollmentLifecycle(evidence.AutoScalingLifecycle) ||
+		(evidence.AutoScalingLifecycle == "InService" && !strings.EqualFold(evidence.AutoScalingHealth, "HEALTHY")) ||
+		strings.TrimSpace(evidence.AutoScalingHealth) == "" {
+		return Identity{}, "", ErrEnrollmentRejected
 	}
 	if _, ok := sort.Find(len(policy.AllowedAMIIDs), func(i int) int { return strings.Compare(policy.AllowedAMIIDs[i], evidence.AMI) }); !ok {
-		return Identity{}, ErrEnrollmentRejected
+		return Identity{}, "", ErrEnrollmentRejected
 	}
 	if policy.LaunchTemplateID != "" && (evidence.LaunchTemplateID != policy.LaunchTemplateID ||
 		evidence.LaunchTemplateVersion != policy.LaunchTemplateVersion) {
-		return Identity{}, ErrEnrollmentRejected
+		return Identity{}, "", ErrEnrollmentRejected
 	}
 	nodeID := strings.Join([]string{"aws", caller.Partition, caller.AccountID, policy.Region, caller.InstanceID}, "/")
-	return Identity{NodeID: nodeID, Pool: policy.Pool}, nil
+	return Identity{NodeID: nodeID, Pool: policy.Pool}, evidence.AutoScalingLifecycle, nil
+}
+
+func acceptedEnrollmentLifecycle(value string) bool {
+	return value == "InService" || value == "Terminating:Wait" || value == "Terminating:Retained"
 }

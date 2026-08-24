@@ -30,13 +30,16 @@ func TestAWSEnrollmentChallengeAndOneUseVerification(t *testing.T) {
 	}
 
 	request := validAWSEnrollRequest(challenge.ChallengeID, challenge.Challenge, now)
-	identity, err := enrollment.Verify(context.Background(), request)
+	identity, lifecycle, err := enrollment.Verify(context.Background(), request)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := Identity{NodeID: request.NodeID, Pool: request.Pool, IncarnationID: request.IncarnationID}
 	if identity != want {
 		t.Fatalf("identity = %#v, want %#v", identity, want)
+	}
+	if lifecycle != "InService" {
+		t.Fatalf("lifecycle = %q", lifecycle)
 	}
 	if store.consumes != 1 || proofs.calls != 1 || inspector.calls != 1 {
 		t.Fatalf("calls: consume=%d proof=%d inspect=%d", store.consumes, proofs.calls, inspector.calls)
@@ -45,7 +48,7 @@ func TestAWSEnrollmentChallengeAndOneUseVerification(t *testing.T) {
 		t.Fatal("challenge or derived instance was not passed through verification")
 	}
 
-	if _, err := enrollment.Verify(context.Background(), request); !errors.Is(err, ErrEnrollmentRejected) {
+	if _, _, err := enrollment.Verify(context.Background(), request); !errors.Is(err, ErrEnrollmentRejected) {
 		t.Fatalf("replay error = %v, want ErrEnrollmentRejected", err)
 	}
 	if proofs.calls != 1 || inspector.calls != 1 {
@@ -61,7 +64,7 @@ func TestAWSEnrollmentRejectsDerivedVersusClaimedIdentity(t *testing.T) {
 	enrollment := mustAWSEnrollment(t, store, proofs, inspector)
 	request := validAWSEnrollRequest("ench_test", "challenge-value", now)
 	request.NodeID = "claimed-node"
-	if _, err := enrollment.Verify(context.Background(), request); !errors.Is(err, ErrEnrollmentRejected) {
+	if _, _, err := enrollment.Verify(context.Background(), request); !errors.Is(err, ErrEnrollmentRejected) {
 		t.Fatalf("error = %v, want ErrEnrollmentRejected", err)
 	}
 }
@@ -109,7 +112,7 @@ func TestAWSEnrollmentUnavailableVersusRejectedClassification(t *testing.T) {
 			tt.setup(store, proof, inspector)
 			enrollment := mustAWSEnrollment(t, store, proof, inspector)
 			request := validAWSEnrollRequest("ench_test", "challenge-value", now)
-			if _, err := enrollment.Verify(context.Background(), request); !errors.Is(err, tt.want) {
+			if _, _, err := enrollment.Verify(context.Background(), request); !errors.Is(err, tt.want) {
 				t.Fatalf("error = %v, want %v", err, tt.want)
 			}
 		})

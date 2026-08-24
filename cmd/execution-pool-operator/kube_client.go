@@ -54,6 +54,7 @@ type executionPoolAWS struct {
 	ScaleDownDelaySeconds    int    `json:"scaleDownDelaySeconds"`
 	RegistrationGraceSeconds int    `json:"registrationGraceSeconds"`
 	DrainDeadlineSeconds     int    `json:"drainDeadlineSeconds"`
+	TerminationHookName      string `json:"terminationHookName"`
 }
 
 type executionPoolStatus struct {
@@ -71,7 +72,18 @@ type executionPoolStatus struct {
 	LastReconciledAt                 *time.Time                              `json:"lastReconciledAt"`
 	ScaleInOperation                 *scaleInOperationStatus                 `json:"scaleInOperation"`
 	UnregisteredReplacementOperation *unregisteredReplacementOperationStatus `json:"unregisteredReplacementOperation"`
+	TerminationLifecycleOperations   []terminationLifecycleOperationStatus   `json:"terminationLifecycleOperations,omitempty"`
 	Conditions                       []condition                             `json:"conditions"`
+}
+
+type terminationLifecycleOperationStatus struct {
+	InstanceID             string     `json:"instanceID"`
+	NodeID                 string     `json:"nodeID"`
+	IncarnationID          string     `json:"incarnationID,omitempty"`
+	Phase                  string     `json:"phase"`
+	StartedAt              time.Time  `json:"startedAt"`
+	DeadlineAt             time.Time  `json:"deadlineAt"`
+	LastHeartbeatAttemptAt *time.Time `json:"lastHeartbeatAttemptAt,omitempty"`
 }
 
 type scaleInOperationStatus struct {

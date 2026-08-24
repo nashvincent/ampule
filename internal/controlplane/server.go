@@ -16,17 +16,19 @@ import (
 const maxBodyBytes = 1 << 20
 
 type Server struct {
-	store                  *postgres.Store
-	logger                 *slog.Logger
-	modelRoutes            *modelaccess.Catalog
-	metrics                *telemetry.ControlMetrics
-	nodeAuth               *nodeauth.Service
-	operatorCredential     *operatorauth.Credential
-	nodePoolAuthorizer     func(context.Context, string, string, string) error
-	operatorNodeList       func(context.Context, string, int, capacity.NodeInventoryTarget) (capacity.NodeInventory, error)
-	operatorNodeRetire     func(context.Context, string, string) error
-	operatorNodeOffline    func(context.Context, string, string) error
-	operatorAWSFleetPolicy func(string) (capacity.AWSFleetPolicyIdentity, bool)
+	store                    *postgres.Store
+	logger                   *slog.Logger
+	modelRoutes              *modelaccess.Catalog
+	metrics                  *telemetry.ControlMetrics
+	nodeAuth                 *nodeauth.Service
+	operatorCredential       *operatorauth.Credential
+	nodePoolAuthorizer       func(context.Context, string, string, string) error
+	operatorNodeList         func(context.Context, string, int, capacity.NodeInventoryTarget) (capacity.NodeInventory, error)
+	operatorNodeRetire       func(context.Context, string, string) error
+	operatorNodeOffline      func(context.Context, string, string) error
+	operatorNodeFence        func(context.Context, string, string, string, string) error
+	nodeEnrollmentAuthorizer func(context.Context, string, string, string, string) error
+	operatorAWSFleetPolicy   func(string) (capacity.AWSFleetPolicyIdentity, bool)
 }
 
 func New(store *postgres.Store, logger *slog.Logger, modelRoutes *modelaccess.Catalog) *Server {
@@ -35,6 +37,8 @@ func New(store *postgres.Store, logger *slog.Logger, modelRoutes *modelaccess.Ca
 		server.operatorNodeList = store.ListExecutionNodes
 		server.operatorNodeRetire = store.RetireExecutionNode
 		server.operatorNodeOffline = store.OfflineRetiredExecutionNode
+		server.operatorNodeFence = store.FenceExecutionNodeTermination
+		server.nodeEnrollmentAuthorizer = store.AuthorizeNodeEnrollment
 	}
 	return server
 }

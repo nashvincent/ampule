@@ -30,12 +30,14 @@ var (
 	ErrUnexpectedGroup  = errors.New("unexpected Auto Scaling group evidence")
 	ErrUnsafeScaleDown  = errors.New("SetDesired cannot reduce desired capacity")
 	ErrInstanceNotFound = errors.New("instance is not in the configured Auto Scaling group")
+	ErrInvalidLifecycle = errors.New("instance lifecycle does not permit the requested operation")
 
 	accountPattern        = regexp.MustCompile(`^[0-9]{12}$`)
 	regionPattern         = regexp.MustCompile(`^[a-z]{2}(?:-gov)?-[a-z]+-[0-9]+$`)
 	launchTemplatePattern = regexp.MustCompile(`^lt-[0-9a-f]{8,17}$`)
 	versionPattern        = regexp.MustCompile(`^[1-9][0-9]{0,9}$`)
 	instancePattern       = regexp.MustCompile(`^i-[0-9a-f]{8,17}$`)
+	hookPattern           = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/=+@-]{0,254}$`)
 )
 
 // Config is the immutable, controller-owned identity of one execution fleet.
@@ -47,6 +49,7 @@ type Config struct {
 	OwnershipPool         string `json:"ownership_pool"`
 	LaunchTemplateID      string `json:"launch_template_id"`
 	LaunchTemplateVersion string `json:"launch_template_version"`
+	TerminationHookName   string `json:"termination_hook_name"`
 }
 
 // Group is the validated subset of Auto Scaling state used by the planner.
@@ -71,7 +74,17 @@ type autoScalingAPI interface {
 	DescribeAutoScalingGroups(context.Context, *autoscaling.DescribeAutoScalingGroupsInput, ...func(*autoscaling.Options)) (*autoscaling.DescribeAutoScalingGroupsOutput, error)
 	SetDesiredCapacity(context.Context, *autoscaling.SetDesiredCapacityInput, ...func(*autoscaling.Options)) (*autoscaling.SetDesiredCapacityOutput, error)
 	TerminateInstanceInAutoScalingGroup(context.Context, *autoscaling.TerminateInstanceInAutoScalingGroupInput, ...func(*autoscaling.Options)) (*autoscaling.TerminateInstanceInAutoScalingGroupOutput, error)
+	DescribeLifecycleHooks(context.Context, *autoscaling.DescribeLifecycleHooksInput, ...func(*autoscaling.Options)) (*autoscaling.DescribeLifecycleHooksOutput, error)
+	RecordLifecycleActionHeartbeat(context.Context, *autoscaling.RecordLifecycleActionHeartbeatInput, ...func(*autoscaling.Options)) (*autoscaling.RecordLifecycleActionHeartbeatOutput, error)
+	CompleteLifecycleAction(context.Context, *autoscaling.CompleteLifecycleActionInput, ...func(*autoscaling.Options)) (*autoscaling.CompleteLifecycleActionOutput, error)
 }
+
+type LifecycleResult string
+
+const (
+	LifecycleContinue LifecycleResult = "CONTINUE"
+	LifecycleAbandon  LifecycleResult = "ABANDON"
+)
 
 type ec2API interface {
 	DescribeInstances(context.Context, *ec2.DescribeInstancesInput, ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error)
@@ -123,6 +136,15 @@ func (c *Client) describe(ctx context.Context, autoScalingClient autoScalingAPI,
 	group, err := exactGroup(output, config)
 	if err != nil {
 		return Group{}, err
+	}
+	hooks, err := autoScalingClient.DescribeLifecycleHooks(ctx, &autoscaling.DescribeLifecycleHooksInput{
+		AutoScalingGroupName: aws.String(config.GroupName),
+	})
+	if err != nil {
+		return Group{}, fmt.Errorf("describe termination lifecycle hook %q: %w", config.TerminationHookName, err)
+	}
+	if !exactTerminationHook(hooks, config) {
+		return Group{}, ErrUnexpectedGroup
 	}
 	for start := 0; start < len(group.Instances); start += ec2DescribeBatch {
 		end := min(start+ec2DescribeBatch, len(group.Instances))
@@ -195,6 +217,9 @@ func (c *Client) Terminate(ctx context.Context, config Config, instanceID string
 	found := false
 	for _, instance := range group.Instances {
 		if instance.ID == instanceID {
+			if instance.Lifecycle != "InService" {
+				return fmt.Errorf("%w: %s is %s", ErrInvalidLifecycle, instanceID, instance.Lifecycle)
+			}
 			found = true
 			break
 		}
@@ -213,6 +238,78 @@ func (c *Client) Terminate(ctx context.Context, config Config, instanceID string
 	return nil
 }
 
+func (c *Client) RecordTerminationHeartbeat(ctx context.Context, config Config, instanceID string) error {
+	api, _, err := c.exactLifecycleInstance(ctx, config, instanceID, "Terminating:Wait")
+	if err != nil {
+		return err
+	}
+	_, err = api.RecordLifecycleActionHeartbeat(ctx, &autoscaling.RecordLifecycleActionHeartbeatInput{
+		AutoScalingGroupName: aws.String(config.GroupName), LifecycleHookName: aws.String(config.TerminationHookName), InstanceId: aws.String(instanceID),
+	})
+	if err != nil {
+		return fmt.Errorf("heartbeat termination lifecycle action for %q: %w", instanceID, err)
+	}
+	return nil
+}
+
+func (c *Client) CompleteTermination(ctx context.Context, config Config, instanceID string, result LifecycleResult) error {
+	if result != LifecycleContinue && result != LifecycleAbandon {
+		return fmt.Errorf("%w: invalid lifecycle result", ErrInvalidConfig)
+	}
+	api, _, err := c.exactLifecycleInstance(ctx, config, instanceID, "Terminating:Wait")
+	if err != nil {
+		return err
+	}
+	_, err = api.CompleteLifecycleAction(ctx, &autoscaling.CompleteLifecycleActionInput{
+		AutoScalingGroupName: aws.String(config.GroupName), LifecycleHookName: aws.String(config.TerminationHookName),
+		InstanceId: aws.String(instanceID), LifecycleActionResult: aws.String(string(result)),
+	})
+	if err != nil {
+		return fmt.Errorf("complete termination lifecycle action for %q: %w", instanceID, err)
+	}
+	return nil
+}
+
+// TerminateRetained removes only an exact instance that AWS has already moved
+// to Terminating:Retained. Retained instances no longer count toward desired
+// capacity, so decrementing desired capacity is always forbidden here.
+func (c *Client) TerminateRetained(ctx context.Context, config Config, instanceID string) error {
+	api, _, err := c.exactLifecycleInstance(ctx, config, instanceID, "Terminating:Retained")
+	if err != nil {
+		return err
+	}
+	_, err = api.TerminateInstanceInAutoScalingGroup(ctx, &autoscaling.TerminateInstanceInAutoScalingGroupInput{
+		AutoScalingGroupName: aws.String(config.GroupName), InstanceId: aws.String(instanceID), ShouldDecrementDesiredCapacity: aws.Bool(false),
+	})
+	if err != nil {
+		return fmt.Errorf("terminate retained instance %q: %w", instanceID, err)
+	}
+	return nil
+}
+
+func (c *Client) exactLifecycleInstance(ctx context.Context, config Config, instanceID, lifecycle string) (autoScalingAPI, Instance, error) {
+	if err := validateConfig(config); err != nil {
+		return nil, Instance{}, err
+	}
+	if !instancePattern.MatchString(instanceID) || c == nil || c.autoScalingForRegion == nil || c.ec2ForRegion == nil {
+		return nil, Instance{}, fmt.Errorf("%w: invalid client or instance", ErrInvalidConfig)
+	}
+	api := c.autoScalingForRegion(config.Region)
+	group, err := c.describe(ctx, api, c.ec2ForRegion(config.Region), config)
+	if err != nil {
+		return nil, Instance{}, err
+	}
+	for _, instance := range group.Instances {
+		if instance.ID == instanceID {
+			if instance.Lifecycle != lifecycle {
+				return nil, Instance{}, fmt.Errorf("%w: %s is %s", ErrInvalidLifecycle, instanceID, instance.Lifecycle)
+			}
+			return api, instance, nil
+		}
+	}
+	return nil, Instance{}, fmt.Errorf("%w: %s", ErrInstanceNotFound, instanceID)
+}
+
 func validateConfig(config Config) error {
 	if !accountPattern.MatchString(config.AccountID) || !regionPattern.MatchString(config.Region) {
 		return fmt.Errorf("%w: invalid account or region", ErrInvalidConfig)
@@ -222,6 +319,9 @@ func validateConfig(config Config) error {
 	}
 	if !launchTemplatePattern.MatchString(config.LaunchTemplateID) || !versionPattern.MatchString(config.LaunchTemplateVersion) {
 		return fmt.Errorf("%w: launch template must use an immutable ID and numeric version", ErrInvalidConfig)
+	}
+	if !hookPattern.MatchString(config.TerminationHookName) {
+		return fmt.Errorf("%w: invalid termination hook name", ErrInvalidConfig)
 	}
 	return nil
 }
@@ -239,6 +339,10 @@ func exactGroup(output *autoscaling.DescribeAutoScalingGroupsOutput, config Conf
 		aws.ToString(evidence.LaunchTemplate.LaunchTemplateId) != config.LaunchTemplateID ||
 		aws.ToString(evidence.LaunchTemplate.Version) != config.LaunchTemplateVersion ||
 		evidence.NewInstancesProtectedFromScaleIn == nil || !*evidence.NewInstancesProtectedFromScaleIn {
+		return Group{}, ErrUnexpectedGroup
+	}
+	if evidence.InstanceLifecyclePolicy == nil || evidence.InstanceLifecyclePolicy.RetentionTriggers == nil ||
+		string(evidence.InstanceLifecyclePolicy.RetentionTriggers.TerminateHookAbandon) != "retain" {
 		return Group{}, ErrUnexpectedGroup
 	}
 	if evidence.DesiredCapacity == nil || evidence.MinSize == nil || evidence.MaxSize == nil ||
@@ -261,7 +365,8 @@ func exactGroup(output *autoscaling.DescribeAutoScalingGroupsOutput, config Conf
 		lifecycle := string(candidate.LifecycleState)
 		health := aws.ToString(candidate.HealthStatus)
 		if !instancePattern.MatchString(instanceID) || !validText(lifecycle, 64) || !validText(health, 64) ||
-			candidate.ProtectedFromScaleIn == nil || !*candidate.ProtectedFromScaleIn || candidate.LaunchConfigurationName != nil ||
+			candidate.ProtectedFromScaleIn == nil ||
+			(!*candidate.ProtectedFromScaleIn && lifecycle != "Terminating:Wait" && lifecycle != "Terminating:Retained") || candidate.LaunchConfigurationName != nil ||
 			candidate.LaunchTemplate == nil ||
 			aws.ToString(candidate.LaunchTemplate.LaunchTemplateId) != config.LaunchTemplateID ||
 			aws.ToString(candidate.LaunchTemplate.Version) != config.LaunchTemplateVersion {
@@ -279,6 +384,24 @@ func exactGroup(output *autoscaling.DescribeAutoScalingGroupsOutput, config Conf
 		})
 	}
 	return group, nil
+}
+
+func exactTerminationHook(output *autoscaling.DescribeLifecycleHooksOutput, config Config) bool {
+	if output == nil {
+		return false
+	}
+	terminationHooks := 0
+	valid := false
+	for _, hook := range output.LifecycleHooks {
+		if aws.ToString(hook.LifecycleTransition) != "autoscaling:EC2_INSTANCE_TERMINATING" {
+			continue
+		}
+		terminationHooks++
+		valid = aws.ToString(hook.AutoScalingGroupName) == config.GroupName &&
+			aws.ToString(hook.LifecycleHookName) == config.TerminationHookName &&
+			aws.ToString(hook.DefaultResult) == "ABANDON" && hook.HeartbeatTimeout != nil && *hook.HeartbeatTimeout == 300
+	}
+	return terminationHooks == 1 && valid
 }
 
 func applyLaunchTimes(instances []Instance, output *ec2.DescribeInstancesOutput) error {

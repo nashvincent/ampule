@@ -1,0 +1,160 @@
+package executionpool
+
+import (
+	"testing"
+	"time"
+)
+
+func TestTerminationLifecycleStateMachine(t *testing.T) {
+	now := time.Date(2026, 8, 23, 12, 0, 0, 0, time.UTC)
+	spec := baseInput().Spec
+	spec.ScaleInOperationLimit = 5 * time.Minute
+	instance := ASGInstance{InstanceID: "i-0123456789abcdef0", LifecycleState: "Terminating:Wait"}
+	node := Node{ID: "aws/aws/123456789012/us-east-1/i-0123456789abcdef0", Incarnation: "ninc-a", InstanceID: instance.InstanceID, State: NodeBusy, Active: 1}
+
+	plan := BuildTerminationPlan(now, spec, []Node{node}, []ASGInstance{instance}, nil)
+	assertTerminationAction[FenceTermination](t, plan.Action)
+	if len(plan.Operations) != 1 || plan.Operations[0].Phase != TerminationFencePending || plan.Operations[0].Incarnation != "ninc-a" {
+		t.Fatalf("initial plan = %+v", plan)
+	}
+	operations := TerminationActionSucceeded(plan.Operations, plan.Action)
+	if operations[0].Phase != TerminationDraining {
+		t.Fatalf("phase = %s", operations[0].Phase)
+	}
+
+	node.State = NodeDraining
+	plan = BuildTerminationPlan(now.Add(time.Second), spec, []Node{node}, []ASGInstance{instance}, operations)
+	assertTerminationAction[HeartbeatTermination](t, plan.Action)
+	heartbeatAt := plan.Operations[0].LastHeartbeatAttemptAt
+	if heartbeatAt.IsZero() {
+		t.Fatal("heartbeat attempt was not made durable")
+	}
+	plan = BuildTerminationPlan(now.Add(30*time.Second), spec, []Node{node}, []ASGInstance{instance}, plan.Operations)
+	if plan.Action != nil {
+		t.Fatalf("heartbeat repeated too early: %T", plan.Action)
+	}
+
+	node.Active = 0
+	plan = BuildTerminationPlan(now.Add(31*time.Second), spec, []Node{node}, []ASGInstance{instance}, plan.Operations)
+	offline := assertTerminationAction[OfflineTerminatingNode](t, plan.Action)
+	if offline.NodeID != node.ID || offline.Incarnation != node.Incarnation {
+		t.Fatalf("offline = %+v", offline)
+	}
+	operations = TerminationActionSucceeded(plan.Operations, plan.Action)
+	node.State = NodeOffline
+	plan = BuildTerminationPlan(now.Add(32*time.Second), spec, []Node{node}, []ASGInstance{instance}, operations)
+	complete := assertTerminationAction[CompleteTermination](t, plan.Action)
+	if complete.Abandon {
+		t.Fatal("offline exact incarnation was abandoned")
+	}
+	operations = TerminationActionSucceeded(plan.Operations, plan.Action)
+	if operations[0].Phase != TerminationContinueIssued {
+		t.Fatalf("phase = %s", operations[0].Phase)
+	}
+
+	instance.LifecycleState = "Terminating:Proceed"
+	plan = BuildTerminationPlan(now.Add(33*time.Second), spec, []Node{node}, []ASGInstance{instance}, operations)
+	if plan.Action != nil || !plan.Active {
+		t.Fatalf("proceed plan = %+v", plan)
+	}
+	plan = BuildTerminationPlan(now.Add(34*time.Second), spec, nil, nil, plan.Operations)
+	if plan.Active || len(plan.Operations) != 0 {
+		t.Fatalf("disappeared instance retained operation: %+v", plan)
+	}
+}
+
+func TestTerminationDeadlineAbandonsThenCleansExactRetainedInstance(t *testing.T) {
+	now := time.Date(2026, 8, 23, 12, 0, 0, 0, time.UTC)
+	spec := baseInput().Spec
+	op := TerminationLifecycleOperation{
+		InstanceID: "i-0123456789abcdef0", NodeID: "aws/aws/123456789012/us-east-1/i-0123456789abcdef0",
+		Incarnation: "ninc-a", Phase: TerminationDraining, StartedAt: now.Add(-10 * time.Minute), Deadline: now,
+	}
+	node := Node{ID: op.NodeID, Incarnation: op.Incarnation, InstanceID: op.InstanceID, State: NodeDraining, Active: 1}
+	wait := ASGInstance{InstanceID: op.InstanceID, LifecycleState: "Terminating:Wait"}
+	plan := BuildTerminationPlan(now, spec, []Node{node}, []ASGInstance{wait}, []TerminationLifecycleOperation{op})
+	complete := assertTerminationAction[CompleteTermination](t, plan.Action)
+	if !complete.Abandon || plan.Operations[0].Phase != TerminationAbandonPending {
+		t.Fatalf("abandon plan = %+v", plan)
+	}
+	operations := TerminationActionSucceeded(plan.Operations, plan.Action)
+	retained := wait
+	retained.LifecycleState = "Terminating:Retained"
+	plan = BuildTerminationPlan(now.Add(time.Second), spec, []Node{node}, []ASGInstance{retained}, operations)
+	if plan.Action != nil {
+		t.Fatalf("busy retained node was cleaned up: %T", plan.Action)
+	}
+	plan = BuildTerminationPlan(now.Add(2*time.Second), spec, nil, []ASGInstance{retained}, operations)
+	if plan.Action != nil {
+		t.Fatalf("missing exact retained node was treated as safe: %T", plan.Action)
+	}
+	node.Active = 0
+	plan = BuildTerminationPlan(now.Add(3*time.Second), spec, []Node{node}, []ASGInstance{retained}, operations)
+	assertTerminationAction[OfflineTerminatingNode](t, plan.Action)
+	operations = TerminationActionSucceeded(plan.Operations, plan.Action)
+	node.State = NodeOffline
+	plan = BuildTerminationPlan(now.Add(4*time.Second), spec, []Node{node}, []ASGInstance{retained}, operations)
+	cleanup := assertTerminationAction[TerminateRetained](t, plan.Action)
+	if cleanup.InstanceID != retained.InstanceID {
+		t.Fatalf("cleanup = %+v", cleanup)
+	}
+}
+
+func TestTerminationFenceCanPrecedeRegistration(t *testing.T) {
+	now := time.Now().UTC()
+	spec := baseInput().Spec
+	instance := ASGInstance{InstanceID: "i-0123456789abcdef0", LifecycleState: "Terminating:Wait"}
+	plan := BuildTerminationPlan(now, spec, nil, []ASGInstance{instance}, nil)
+	fence := assertTerminationAction[FenceTermination](t, plan.Action)
+	if fence.Incarnation != "" || fence.NodeID != "aws/aws/123456789012/us-east-1/i-0123456789abcdef0" {
+		t.Fatalf("fence = %+v", fence)
+	}
+}
+
+func TestNonInServiceNodesAreExcludedFromUsableCapacity(t *testing.T) {
+	in := baseInput()
+	in.ASG.DesiredCapacity = 1
+	in.ASG.Instances = []ASGInstance{{InstanceID: "i-a", LifecycleState: "Terminating:Wait", HealthStatus: "Healthy", LaunchTime: in.Now.Add(-time.Hour)}}
+	in.Nodes = []Node{node("node-a", "inc-a", in.ASG.Instances[0].InstanceID, NodeReady, in.Spec.ProfileRevision)}
+	in.Demand.Queued = 1
+	if got := registeredASGInstances(in); got != 0 {
+		t.Fatalf("registered usable instances = %d", got)
+	}
+	if got := compatibleEligibleNodes(in); got != 0 {
+		t.Fatalf("compatible eligible nodes = %d", got)
+	}
+	plan := BuildPlan(in)
+	set, ok := plan.Action.(SetDesired)
+	if !ok || set.Capacity != 2 {
+		t.Fatalf("replacement scale-out target = %d", set.Capacity)
+	}
+}
+
+func TestActiveTerminationSuppressesOrdinaryScaleIn(t *testing.T) {
+	in := scaleInInput()
+	idle := in.Now.Add(-time.Hour)
+	in.Status.IdleSince = &idle
+	in.SuppressScaleIn = true
+	plan := BuildPlan(in)
+	if plan.Action != nil || len(plan.Status.Conditions) != 1 || plan.Status.Conditions[0].Reason != "TerminationLifecycleActive" {
+		t.Fatalf("suppressed scale-in plan = %+v", plan)
+	}
+
+	in.Status.ScaleInOperation = &ScaleInOperation{
+		NodeID: in.Nodes[0].ID, Incarnation: in.Nodes[0].Incarnation, InstanceID: in.Nodes[0].InstanceID,
+		Phase: ScaleInRetirePending, StartedAt: in.Now.Add(-time.Minute), Deadline: in.Now.Add(time.Minute),
+	}
+	plan = BuildPlan(in)
+	if plan.Action != nil || plan.Status.Conditions[0].Reason != "TerminationLifecycleActive" {
+		t.Fatalf("existing scale-in operation was not held: %+v", plan)
+	}
+}
+
+func assertTerminationAction[T any](t *testing.T, action TerminationAction) T {
+	t.Helper()
+	value, ok := action.(T)
+	if !ok {
+		t.Fatalf("action = %T, want %T", action, *new(T))
+	}
+	return value
+}

@@ -12,7 +12,8 @@ func TestLoadAWSFleetCatalogStrictAndUnambiguous(t *testing.T) {
 	validPool := `{
     "pool":"pool-a","partition":"aws","account_id":"123456789012",
     "region":"us-east-1","sts_endpoint":"https://sts.us-east-1.amazonaws.com",
-    "auto_scaling_group":"ampule-a","allowed_ami_ids":["ami-bbbbbbbb","ami-aaaaaaaa"]
+    "auto_scaling_group":"ampule-a","allowed_ami_ids":["ami-bbbbbbbb","ami-aaaaaaaa"],
+    "termination_hook_name":"ampule-terminate"
   }`
 	tests := []struct {
 		name    string
@@ -102,12 +103,15 @@ func TestAuthorizeAWSInstanceDerivesCanonicalIdentityAndRejectsMismatch(t *testi
 		AutoScalingGroup: "ampule-a", AutoScalingLifecycle: "InService", AutoScalingHealth: "healthy",
 		LaunchTemplateID: "lt-123", LaunchTemplateVersion: "7",
 	}
-	identity, err := authorizeAWSInstance(policy, caller, evidence)
+	identity, lifecycle, err := authorizeAWSInstance(policy, caller, evidence)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if identity != (Identity{NodeID: "aws/aws/123456789012/us-east-1/i-0123456789abcdef0", Pool: "pool-a"}) {
 		t.Fatalf("identity = %#v", identity)
+	}
+	if lifecycle != "InService" {
+		t.Fatalf("lifecycle = %q", lifecycle)
 	}
 
 	tests := []struct {
@@ -135,10 +139,25 @@ func TestAuthorizeAWSInstanceDerivesCanonicalIdentityAndRejectsMismatch(t *testi
 		t.Run(tt.name, func(t *testing.T) {
 			p, c, e := policy, caller, evidence
 			tt.mutate(&p, &c, &e)
-			if _, err := authorizeAWSInstance(p, c, e); !errors.Is(err, ErrEnrollmentRejected) {
+			if _, _, err := authorizeAWSInstance(p, c, e); !errors.Is(err, ErrEnrollmentRejected) {
 				t.Fatalf("error = %v, want ErrEnrollmentRejected", err)
 			}
 		})
+	}
+}
+
+func TestAuthorizeAWSInstanceAllowsUnhealthyTerminatingEvidenceForStoreFencing(t *testing.T) {
+	policy := testAWSFleetPolicy()
+	caller := AWSCallerIdentity{Partition: "aws", AccountID: policy.AccountID, InstanceID: "i-0123456789abcdef0"}
+	for _, lifecycle := range []string{"Terminating:Wait", "Terminating:Retained"} {
+		evidence := AWSInstanceEvidence{
+			InstanceID: caller.InstanceID, AMI: policy.AllowedAMIIDs[0], State: "running",
+			AutoScalingGroup: policy.AutoScalingGroup, AutoScalingLifecycle: lifecycle, AutoScalingHealth: "UNHEALTHY",
+		}
+		_, gotLifecycle, err := authorizeAWSInstance(policy, caller, evidence)
+		if err != nil || gotLifecycle != lifecycle {
+			t.Fatalf("%s evidence rejected: lifecycle=%q err=%v", lifecycle, gotLifecycle, err)
+		}
 	}
 }
 
@@ -146,6 +165,7 @@ func testAWSFleetPolicy() AWSFleetPolicy {
 	return AWSFleetPolicy{
 		Pool: "pool-a", Partition: "aws", AccountID: "123456789012", Region: "us-east-1",
 		STSEndpoint: "https://sts.us-east-1.amazonaws.com", AutoScalingGroup: "ampule-a",
-		AllowedAMIIDs: []string{"ami-0123456789abcdef0"},
+		AllowedAMIIDs:       []string{"ami-0123456789abcdef0"},
+		TerminationHookName: "ampule-terminate",
 	}
 }

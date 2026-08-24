@@ -155,11 +155,42 @@ func TestOperatorNodeActionsAreIncarnationFenced(t *testing.T) {
 	}
 }
 
+func TestOperatorTerminationFenceAllowsAbsentIncarnationButRequiresProviderIdentity(t *testing.T) {
+	var got capacity.NodeActionRequest
+	server := &Server{
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)), operatorCredential: testOperatorCredential(t),
+		operatorNodeFence: func(_ context.Context, nodeID, incarnationID, pool, instanceID string) error {
+			got = capacity.NodeActionRequest{NodeID: nodeID, IncarnationID: incarnationID, Pool: pool, ProviderInstanceID: instanceID, Action: capacity.NodeActionFenceTermination}
+			return nil
+		},
+	}
+	body := `{"node_id":"aws/aws/123456789012/us-east-1/i-0123456789abcdef0","pool":"pool-a","provider_instance_id":"i-0123456789abcdef0","action":"fence-termination"}`
+	request := httptest.NewRequest(http.MethodPost, "/internal/v1/capacity/node-actions", bytes.NewBufferString(body))
+	request.Header.Set("Authorization", "Ampule-Operator "+testOperatorSecret)
+	response := httptest.NewRecorder()
+	server.OpsHandler().ServeHTTP(response, request)
+	if response.Code != http.StatusNoContent || got.IncarnationID != "" || got.Pool != "pool-a" || got.ProviderInstanceID != "i-0123456789abcdef0" {
+		t.Fatalf("status/action = %d/%+v", response.Code, got)
+	}
+	for _, invalid := range []string{
+		`{"node_id":"node-a","provider_instance_id":"i-0123456789abcdef0","action":"fence-termination"}`,
+		`{"node_id":"node-a","pool":"pool-a","action":"fence-termination"}`,
+	} {
+		request := httptest.NewRequest(http.MethodPost, "/internal/v1/capacity/node-actions", bytes.NewBufferString(invalid))
+		request.Header.Set("Authorization", "Ampule-Operator "+testOperatorSecret)
+		response := httptest.NewRecorder()
+		server.OpsHandler().ServeHTTP(response, request)
+		if response.Code != http.StatusBadRequest {
+			t.Fatalf("invalid fence status = %d", response.Code)
+		}
+	}
+}
+
 func TestOperatorAWSFleetPolicyIdentityIsAuthenticatedAndServerOwned(t *testing.T) {
 	want := capacity.AWSFleetPolicyIdentity{
 		CatalogRevision: "catalog-r4", Pool: "pool-a", Partition: "aws", AccountID: "123456789012",
 		Region: "us-east-1", AutoScalingGroup: "ampule-prod", LaunchTemplateID: "lt-0123456789abcdef0",
-		LaunchTemplateVersion: "17",
+		LaunchTemplateVersion: "17", TerminationHookName: "ampule-terminate",
 	}
 	calls := 0
 	server := &Server{
