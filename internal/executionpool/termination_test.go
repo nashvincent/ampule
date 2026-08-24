@@ -13,48 +13,48 @@ func TestTerminationLifecycleStateMachine(t *testing.T) {
 	node := Node{ID: "aws/aws/123456789012/us-east-1/i-0123456789abcdef0", Incarnation: "ninc-a", InstanceID: instance.InstanceID, State: NodeBusy, Active: 1}
 
 	plan := BuildTerminationPlan(now, spec, []Node{node}, []ASGInstance{instance}, nil)
-	assertTerminationAction[FenceTermination](t, plan.Action)
+	assertTerminationAction[FenceTermination](t, onlyTerminationAction(t, plan))
 	if len(plan.Operations) != 1 || plan.Operations[0].Phase != TerminationFencePending || plan.Operations[0].Incarnation != "ninc-a" {
 		t.Fatalf("initial plan = %+v", plan)
 	}
-	operations := TerminationActionSucceeded(plan.Operations, plan.Action)
+	operations := TerminationActionSucceeded(plan.Operations, onlyTerminationAction(t, plan))
 	if operations[0].Phase != TerminationDraining {
 		t.Fatalf("phase = %s", operations[0].Phase)
 	}
 
 	node.State = NodeDraining
 	plan = BuildTerminationPlan(now.Add(time.Second), spec, []Node{node}, []ASGInstance{instance}, operations)
-	assertTerminationAction[HeartbeatTermination](t, plan.Action)
+	assertTerminationAction[HeartbeatTermination](t, onlyTerminationAction(t, plan))
 	heartbeatAt := plan.Operations[0].LastHeartbeatAttemptAt
 	if heartbeatAt.IsZero() {
 		t.Fatal("heartbeat attempt was not made durable")
 	}
 	plan = BuildTerminationPlan(now.Add(30*time.Second), spec, []Node{node}, []ASGInstance{instance}, plan.Operations)
-	if plan.Action != nil {
-		t.Fatalf("heartbeat repeated too early: %T", plan.Action)
+	if len(plan.Actions) != 0 {
+		t.Fatalf("heartbeat repeated too early: %T", plan.Actions[0])
 	}
 
 	node.Active = 0
 	plan = BuildTerminationPlan(now.Add(31*time.Second), spec, []Node{node}, []ASGInstance{instance}, plan.Operations)
-	offline := assertTerminationAction[OfflineTerminatingNode](t, plan.Action)
+	offline := assertTerminationAction[OfflineTerminatingNode](t, onlyTerminationAction(t, plan))
 	if offline.NodeID != node.ID || offline.Incarnation != node.Incarnation {
 		t.Fatalf("offline = %+v", offline)
 	}
-	operations = TerminationActionSucceeded(plan.Operations, plan.Action)
+	operations = TerminationActionSucceeded(plan.Operations, onlyTerminationAction(t, plan))
 	node.State = NodeOffline
 	plan = BuildTerminationPlan(now.Add(32*time.Second), spec, []Node{node}, []ASGInstance{instance}, operations)
-	complete := assertTerminationAction[CompleteTermination](t, plan.Action)
+	complete := assertTerminationAction[CompleteTermination](t, onlyTerminationAction(t, plan))
 	if complete.Abandon {
 		t.Fatal("offline exact incarnation was abandoned")
 	}
-	operations = TerminationActionSucceeded(plan.Operations, plan.Action)
+	operations = TerminationActionSucceeded(plan.Operations, onlyTerminationAction(t, plan))
 	if operations[0].Phase != TerminationContinueIssued {
 		t.Fatalf("phase = %s", operations[0].Phase)
 	}
 
 	instance.LifecycleState = "Terminating:Proceed"
 	plan = BuildTerminationPlan(now.Add(33*time.Second), spec, []Node{node}, []ASGInstance{instance}, operations)
-	if plan.Action != nil || !plan.Active {
+	if len(plan.Actions) != 0 || !plan.Active {
 		t.Fatalf("proceed plan = %+v", plan)
 	}
 	plan = BuildTerminationPlan(now.Add(34*time.Second), spec, nil, nil, plan.Operations)
@@ -73,28 +73,28 @@ func TestTerminationDeadlineAbandonsThenCleansExactRetainedInstance(t *testing.T
 	node := Node{ID: op.NodeID, Incarnation: op.Incarnation, InstanceID: op.InstanceID, State: NodeDraining, Active: 1}
 	wait := ASGInstance{InstanceID: op.InstanceID, LifecycleState: "Terminating:Wait"}
 	plan := BuildTerminationPlan(now, spec, []Node{node}, []ASGInstance{wait}, []TerminationLifecycleOperation{op})
-	complete := assertTerminationAction[CompleteTermination](t, plan.Action)
+	complete := assertTerminationAction[CompleteTermination](t, onlyTerminationAction(t, plan))
 	if !complete.Abandon || plan.Operations[0].Phase != TerminationAbandonPending {
 		t.Fatalf("abandon plan = %+v", plan)
 	}
-	operations := TerminationActionSucceeded(plan.Operations, plan.Action)
+	operations := TerminationActionSucceeded(plan.Operations, onlyTerminationAction(t, plan))
 	retained := wait
 	retained.LifecycleState = "Terminating:Retained"
 	plan = BuildTerminationPlan(now.Add(time.Second), spec, []Node{node}, []ASGInstance{retained}, operations)
-	if plan.Action != nil {
-		t.Fatalf("busy retained node was cleaned up: %T", plan.Action)
+	if len(plan.Actions) != 0 {
+		t.Fatalf("busy retained node was cleaned up: %T", plan.Actions[0])
 	}
 	plan = BuildTerminationPlan(now.Add(2*time.Second), spec, nil, []ASGInstance{retained}, operations)
-	if plan.Action != nil {
-		t.Fatalf("missing exact retained node was treated as safe: %T", plan.Action)
+	if len(plan.Actions) != 0 {
+		t.Fatalf("missing exact retained node was treated as safe: %T", plan.Actions[0])
 	}
 	node.Active = 0
 	plan = BuildTerminationPlan(now.Add(3*time.Second), spec, []Node{node}, []ASGInstance{retained}, operations)
-	assertTerminationAction[OfflineTerminatingNode](t, plan.Action)
-	operations = TerminationActionSucceeded(plan.Operations, plan.Action)
+	assertTerminationAction[OfflineTerminatingNode](t, onlyTerminationAction(t, plan))
+	operations = TerminationActionSucceeded(plan.Operations, onlyTerminationAction(t, plan))
 	node.State = NodeOffline
 	plan = BuildTerminationPlan(now.Add(4*time.Second), spec, []Node{node}, []ASGInstance{retained}, operations)
-	cleanup := assertTerminationAction[TerminateRetained](t, plan.Action)
+	cleanup := assertTerminationAction[TerminateRetained](t, onlyTerminationAction(t, plan))
 	if cleanup.InstanceID != retained.InstanceID {
 		t.Fatalf("cleanup = %+v", cleanup)
 	}
@@ -105,7 +105,7 @@ func TestTerminationFenceCanPrecedeRegistration(t *testing.T) {
 	spec := baseInput().Spec
 	instance := ASGInstance{InstanceID: "i-0123456789abcdef0", LifecycleState: "Terminating:Wait"}
 	plan := BuildTerminationPlan(now, spec, nil, []ASGInstance{instance}, nil)
-	fence := assertTerminationAction[FenceTermination](t, plan.Action)
+	fence := assertTerminationAction[FenceTermination](t, onlyTerminationAction(t, plan))
 	if fence.Incarnation != "" || fence.NodeID != "aws/aws/123456789012/us-east-1/i-0123456789abcdef0" {
 		t.Fatalf("fence = %+v", fence)
 	}
@@ -157,4 +157,38 @@ func assertTerminationAction[T any](t *testing.T, action TerminationAction) T {
 		t.Fatalf("action = %T, want %T", action, *new(T))
 	}
 	return value
+}
+
+func onlyTerminationAction(t *testing.T, plan TerminationPlan) TerminationAction {
+	t.Helper()
+	if len(plan.Actions) != 1 {
+		t.Fatalf("actions = %d, want 1", len(plan.Actions))
+	}
+	return plan.Actions[0]
+}
+
+func TestAllDueTerminationHeartbeatsArePlannedTogether(t *testing.T) {
+	now := time.Now().UTC()
+	spec := baseInput().Spec
+	instances := []ASGInstance{
+		{InstanceID: "i-a", LifecycleState: "Terminating:Wait"},
+		{InstanceID: "i-b", LifecycleState: "Terminating:Wait"},
+	}
+	operations := []TerminationLifecycleOperation{
+		{InstanceID: "i-a", NodeID: "node-a", Incarnation: "inc-a", Phase: TerminationDraining, Deadline: now.Add(time.Minute)},
+		{InstanceID: "i-b", NodeID: "node-b", Incarnation: "inc-b", Phase: TerminationDraining, Deadline: now.Add(time.Minute)},
+	}
+	nodes := []Node{
+		{ID: "node-a", Incarnation: "inc-a", InstanceID: "i-a", State: NodeDraining, Active: 1},
+		{ID: "node-b", Incarnation: "inc-b", InstanceID: "i-b", State: NodeDraining, Active: 1},
+	}
+	plan := BuildTerminationPlan(now, spec, nodes, instances, operations)
+	if len(plan.Actions) != 2 {
+		t.Fatalf("due heartbeat actions = %d", len(plan.Actions))
+	}
+	for index, action := range plan.Actions {
+		if _, ok := action.(HeartbeatTermination); !ok || plan.Operations[index].LastHeartbeatAttemptAt != now {
+			t.Fatalf("action/operation %d = %T/%+v", index, action, plan.Operations[index])
+		}
+	}
 }

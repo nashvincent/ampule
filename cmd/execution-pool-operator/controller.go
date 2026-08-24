@@ -159,17 +159,23 @@ func (o *operator) reconcileAWS(ctx context.Context, pool executionPool, snapsho
 	if err != nil {
 		return fmt.Errorf("persist plan before action: %w", err)
 	}
-	if terminationPlan.Action != nil {
-		if err := o.executeTerminationAction(ctx, config, terminationPlan.Action); err != nil {
-			return fmt.Errorf("apply %T: %w", terminationPlan.Action, err)
+	if len(terminationPlan.Actions) != 0 {
+		operations := terminationPlan.Operations
+		var actionFailures []error
+		for _, action := range terminationPlan.Actions {
+			if err := o.executeTerminationAction(ctx, config, action); err != nil {
+				actionFailures = append(actionFailures, fmt.Errorf("apply %T: %w", action, err))
+				continue
+			}
+			operations = executionpool.TerminationActionSucceeded(operations, action)
+			o.logger.Info("applied termination lifecycle action", "pool", pool.Metadata.Name, "action", fmt.Sprintf("%T", action))
 		}
-		status.TerminationLifecycleOperations = statusTerminationOperations(executionpool.TerminationActionSucceeded(terminationPlan.Operations, terminationPlan.Action))
+		status.TerminationLifecycleOperations = statusTerminationOperations(operations)
 		status.LastReconciledAt = ptrTimeUTC(time.Now())
 		if _, err := o.kube.patchStatus(ctx, persistedPool.Metadata, status); err != nil {
-			return fmt.Errorf("persist successful termination lifecycle action: %w", err)
+			actionFailures = append(actionFailures, fmt.Errorf("persist successful termination lifecycle actions: %w", err))
 		}
-		o.logger.Info("applied termination lifecycle action", "pool", pool.Metadata.Name, "action", fmt.Sprintf("%T", terminationPlan.Action))
-		return nil
+		return errors.Join(actionFailures...)
 	}
 	if plan.Action == nil {
 		return nil

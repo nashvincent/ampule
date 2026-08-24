@@ -61,7 +61,7 @@ func (TerminateRetained) isTerminationAction() {}
 
 type TerminationPlan struct {
 	Operations []TerminationLifecycleOperation
-	Action     TerminationAction
+	Actions    []TerminationAction
 	Active     bool
 }
 
@@ -105,7 +105,10 @@ func BuildTerminationPlan(now time.Time, spec PoolSpec, nodes []Node, instances 
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	plan := TerminationPlan{Active: len(ids) > 0, Operations: make([]TerminationLifecycleOperation, 0, len(ids))}
+	plan := TerminationPlan{
+		Active: len(ids) > 0, Operations: make([]TerminationLifecycleOperation, 0, len(ids)),
+		Actions: make([]TerminationAction, 0, len(ids)),
+	}
 	for _, id := range ids {
 		op := ops[id]
 		if op.Incarnation == "" {
@@ -114,8 +117,9 @@ func BuildTerminationPlan(now time.Time, spec PoolSpec, nodes []Node, instances 
 			}
 		}
 		instance := byInstance[id]
-		if plan.Action == nil {
-			op, plan.Action = planOneTermination(now, spec, nodes, instance, op)
+		op, action := planOneTermination(now, spec, nodes, instance, op)
+		if action != nil {
+			plan.Actions = append(plan.Actions, action)
 		}
 		plan.Operations = append(plan.Operations, op)
 	}
