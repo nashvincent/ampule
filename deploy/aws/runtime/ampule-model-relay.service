@@ -12,7 +12,7 @@ SupplementaryGroups=ampule-relay
 UMask=0007
 Environment=AMPULE_MODEL_ROUTES_PATH=/etc/ampule/model-routes.json
 Environment=AMPULE_MODEL_RELAY_LISTEN=172.16.0.1:18083
-Environment=AMPULE_MODEL_RELAY_CONTROL_SOCKET=/run/ampule/model-relay.sock
+Environment=AMPULE_MODEL_RELAY_CONTROL_SOCKET=/run/ampule/relay-control/model-relay.sock
 Environment=CREDENTIALS_DIRECTORY=/run/ampule/model-credentials
 Environment=AMPULE_MODEL_RELAY_REQUIRE_HTTPS_UPSTREAMS=true
 ExecStart=/usr/local/bin/ampule-model-relay
@@ -25,7 +25,7 @@ ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
-ReadWritePaths=/run/ampule
+ReadWritePaths=/run/ampule/relay-control
 RestrictSUIDSGID=true
 LockPersonality=true
 

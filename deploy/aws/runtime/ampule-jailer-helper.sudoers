@@ -1,2 +1,2 @@
 Defaults!/usr/local/libexec/ampule-jailer-helper env_reset,secure_path=/usr/sbin:/usr/bin:/sbin:/bin
-ampule-node ALL=(root) NOPASSWD: /usr/local/libexec/ampule-jailer-helper run *, /usr/local/libexec/ampule-jailer-helper stop *, /usr/local/libexec/ampule-jailer-helper cleanup *
+ampule-node ALL=(root) NOPASSWD: /usr/local/libexec/ampule-jailer-helper reconcile, /usr/local/libexec/ampule-jailer-helper run *, /usr/local/libexec/ampule-jailer-helper stop *, /usr/local/libexec/ampule-jailer-helper cleanup *

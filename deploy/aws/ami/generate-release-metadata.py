@@ -9,6 +9,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import os
 import pathlib
 import re
 
@@ -44,7 +45,14 @@ def main() -> None:
             parser.error(f"missing regular release artifact: {path}")
         files.append((name, digest(path)))
 
-    generated = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
+    source_date_epoch = os.environ.get("SOURCE_DATE_EPOCH")
+    if source_date_epoch is None:
+        generated_at = datetime.datetime.now(datetime.timezone.utc)
+    elif re.fullmatch(r"[0-9]{1,12}", source_date_epoch):
+        generated_at = datetime.datetime.fromtimestamp(int(source_date_epoch), datetime.timezone.utc)
+    else:
+        parser.error("SOURCE_DATE_EPOCH must be a non-negative Unix timestamp")
+    generated = generated_at.replace(microsecond=0).isoformat()
     namespace_seed = hashlib.sha256((arguments.source_revision + json.dumps(files)).encode()).hexdigest()
     checksums = "".join(f"{value}  {name}\n" for name, value in files)
     (arguments.artifact_dir / "SHA256SUMS").write_text(checksums, encoding="utf-8")

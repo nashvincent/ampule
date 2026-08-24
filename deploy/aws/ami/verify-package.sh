@@ -4,6 +4,31 @@ set -euo pipefail
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 cd "$repo_root"
 
+package_tmp=$(mktemp -d /tmp/ampule-aws-package.XXXXXX)
+export AMPULE_PACKAGE_TMP="$package_tmp"
+trap 'rm -rf "$package_tmp"' EXIT HUP INT TERM
+
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o "$package_tmp/node-agent-linux-amd64" ./cmd/node-agent
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o "$package_tmp/model-relay-linux-amd64" ./cmd/model-relay
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o "$package_tmp/jailer-helper-linux-amd64" ./cmd/jailer-helper
+# Metadata generation cares about the exact guest bytes, not their size or
+# filesystem semantics. Reuse the pinned manifest as a small deterministic
+# fixture so this static gate does not manufacture a 1+ GiB guest image.
+cp guest/v0.7.2/image-manifest-amd64.json "$package_tmp/execution-plane-ubuntu-v0.7.2-amd64.ext4"
+SOURCE_DATE_EPOCH=0 python3 deploy/aws/ami/generate-release-metadata.py \
+	--artifact-dir "$package_tmp" \
+	--source-revision 0000000000000000000000000000000000000000
+(cd "$package_tmp" && sha256sum -c SHA256SUMS >/dev/null)
+metadata_before=$(sha256sum "$package_tmp/SHA256SUMS" "$package_tmp/sbom.spdx.json" "$package_tmp/provenance.intoto.json")
+SOURCE_DATE_EPOCH=0 python3 deploy/aws/ami/generate-release-metadata.py \
+	--artifact-dir "$package_tmp" \
+	--source-revision 0000000000000000000000000000000000000000
+metadata_after=$(sha256sum "$package_tmp/SHA256SUMS" "$package_tmp/sbom.spdx.json" "$package_tmp/provenance.intoto.json")
+[ "$metadata_before" = "$metadata_after" ] || {
+	echo 'release metadata is not reproducible with SOURCE_DATE_EPOCH' >&2
+	exit 1
+}
+
 bash -n scripts/build-guest-image.sh deploy/aws/ami/install-execution-host.sh deploy/aws/ami/verify-package.sh
 sh -n deploy/aws/runtime/ampule-aws-bootstrap deploy/aws/runtime/ampule-preflight deploy/aws/runtime/ampule-network-setup
 
@@ -15,6 +40,17 @@ for path in (
     pathlib.Path("deploy/aws/ami/generate-release-metadata.py"),
 ):
     ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+release = pathlib.Path(__import__("os").environ["AMPULE_PACKAGE_TMP"])
+checksums = release.joinpath("SHA256SUMS").read_text(encoding="utf-8").splitlines()
+if len(checksums) != 4:
+    raise SystemExit("release checksum inventory must contain exactly four inputs")
+sbom = json.loads(release.joinpath("sbom.spdx.json").read_text(encoding="utf-8"))
+provenance = json.loads(release.joinpath("provenance.intoto.json").read_text(encoding="utf-8"))
+if sbom.get("spdxVersion") != "SPDX-2.3" or len(sbom.get("files", [])) != 4:
+    raise SystemExit("release SPDX inventory is incomplete")
+if provenance.get("predicateType") != "https://slsa.dev/provenance/v1" or len(provenance.get("subject", [])) != 4:
+    raise SystemExit("release provenance inventory is incomplete")
 
 lock = json.loads(pathlib.Path("deploy/aws/ami/artifacts.lock.json").read_text(encoding="utf-8"))
 for section in ("firecracker", "guestKernel", "guestBase"):
@@ -47,10 +83,32 @@ if grep -Eq '^SupplementaryGroups=.*ampule-relay([[:space:]]|$)' deploy/aws/runt
 	exit 1
 fi
 grep -Fq 'KVM_GET_API_VERSION did not return 12' deploy/aws/runtime/ampule-preflight
+grep -Fq 'persistent member of the kvm group' deploy/aws/runtime/ampule-preflight
+grep -Fq 'usermod -a -G kvm,ampule-relay-control ampule-node' deploy/aws/ami/install-execution-host.sh
+grep -Fq 'install -d -o root -g ampule-relay -m 0750 /run/ampule/model-credentials' deploy/aws/runtime/ampule-aws-bootstrap
+grep -Fq 'install -d -o ampule-relay -g ampule-relay-control -m 0750 /run/ampule/relay-control' deploy/aws/runtime/ampule-aws-bootstrap
+grep -Fq 'RuntimeDirectory=ampule' deploy/aws/runtime/ampule-aws-bootstrap.service
+grep -Fq 'RuntimeDirectoryPreserve=yes' deploy/aws/runtime/ampule-aws-bootstrap.service
+grep -Fq 'ReadWritePaths=/run/ampule' deploy/aws/runtime/ampule-aws-bootstrap.service
+grep -Fq 'ReadWritePaths=/run/ampule/model-credentials' deploy/aws/runtime/ampule-model-credentials.service
+grep -Fq 'ReadWritePaths=/run/ampule/relay-control' deploy/aws/runtime/ampule-model-relay.service
+grep -Fq 'ReadWritePaths=/sys/fs/cgroup' deploy/aws/runtime/ampule-preflight.service
+if grep -Fq 'ReadWritePaths=/sys/fs/cgroup/ampule' deploy/aws/runtime/ampule-preflight.service; then
+	echo 'preflight requires a cgroup path that it has not created yet' >&2
+	exit 1
+fi
+grep -Fq 'AMPULE_MODEL_RELAY_CONTROL_SOCKET=/run/ampule/relay-control/model-relay.sock' deploy/aws/runtime/ampule-model-relay.service
+grep -Fq 'AMPULE_MODEL_RELAY_CONTROL_SOCKET=/run/ampule/relay-control/model-relay.sock' deploy/aws/runtime/ampule-node-agent.service
+grep -Fq 'ampule-jailer-helper reconcile' deploy/aws/runtime/ampule-jailer-helper.sudoers
+grep -Fq 'reconcileJailerStartup(ctx, a.config, runJailerHelper)' internal/nodeagent/agent.go
 grep -Fq 'cgroup.kill' cmd/jailer-helper/helper_linux.go
 grep -Fq 'RESOLVE_BENEATH' cmd/jailer-helper/helper_linux.go
 
-test_guest=$(mktemp /tmp/ampule-guest-existing.XXXXXX)
+grep -Eq 'ssh_interface[[:space:]]*=[[:space:]]*"session_manager"' deploy/aws/ami/execution-host.pkr.hcl
+grep -Eq 'iam_instance_profile[[:space:]]*=[[:space:]]*var.builder_iam_instance_profile' deploy/aws/ami/execution-host.pkr.hcl
+grep -Eq 'associate_public_ip_address[[:space:]]*=[[:space:]]*false' deploy/aws/ami/execution-host.pkr.hcl
+
+test_guest="$package_tmp/wrong-existing-guest"
 printf 'intentionally wrong guest bytes' >"$test_guest"
 if AMPULE_GUEST_ARCHITECTURE=arm64 \
 	AMPULE_GUEST_SOURCE="$repo_root/guest/v0.7.2" \

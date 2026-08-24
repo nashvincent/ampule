@@ -31,6 +31,11 @@ region=$2
 instance_id=$3
 
 install -d -o root -g ampule-relay-control -m 0750 /run/ampule
+# These volatile directories must exist before systemd constructs the
+# services' read/write mount namespaces. The relay owns only its control
+# directory; model credential bytes stay in a separate relay-readable tree.
+install -d -o root -g ampule-relay -m 0750 /run/ampule/model-credentials
+install -d -o ampule-relay -g ampule-relay-control -m 0750 /run/ampule/relay-control
 temporary=$(mktemp /run/ampule/.node.env.XXXXXX)
 trap 'rm -f "$temporary"' EXIT HUP INT TERM
 {

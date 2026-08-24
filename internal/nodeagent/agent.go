@@ -38,6 +38,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	// attempt reaches its committed checkpoint boundary. Pretending that a
 	// cancelled command loop can complete that protocol strands checkpoints.
 	defer a.manager.Close()
+	if err := reconcileJailerStartup(ctx, a.config, runJailerHelper); err != nil {
+		return err
+	}
 	stopMetrics, err := a.metrics.Start(ctx, a.config.MetricsAddress)
 	if err != nil {
 		return fmt.Errorf("start node metrics: %w", err)

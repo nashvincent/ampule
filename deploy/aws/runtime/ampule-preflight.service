@@ -15,7 +15,9 @@ ProtectSystem=strict
 ProtectHome=true
 ProtectKernelModules=true
 ProtectControlGroups=false
-ReadWritePaths=/sys/fs/cgroup/ampule
+# /sys/fs/cgroup/ampule does not exist until this one-shot establishes the
+# delegated subtree, so the existing parent must be writable in its namespace.
+ReadWritePaths=/sys/fs/cgroup
 RestrictSUIDSGID=true
 LockPersonality=true
 

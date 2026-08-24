@@ -38,6 +38,15 @@ variable "security_group_id" {
   type = string
 }
 
+variable "builder_iam_instance_profile" {
+  type        = string
+  description = "Existing least-privilege instance profile that lets the private builder register with AWS Systems Manager."
+  validation {
+    condition     = can(regex("^[A-Za-z0-9+=,.@_-]{1,128}$", var.builder_iam_instance_profile))
+    error_message = "Builder_iam_instance_profile must be an exact IAM instance-profile name."
+  }
+}
+
 variable "ssh_username" {
   type    = string
   default = "ubuntu"
@@ -70,11 +79,16 @@ variable "ami_name_prefix" {
 }
 
 source "amazon-ebs" "execution_host" {
-  ami_name        = "${var.ami_name_prefix}-{{timestamp}}"
-  ami_description = "Ampule Firecracker execution host v0.7.2"
-  region          = var.region
-  instance_type   = "c8i.large"
-  ssh_username    = var.ssh_username
+  ami_name             = "${var.ami_name_prefix}-{{timestamp}}"
+  ami_description      = "Ampule Firecracker execution host v0.7.2"
+  region               = var.region
+  instance_type        = "c8i.large"
+  ssh_username         = var.ssh_username
+  communicator         = "ssh"
+  ssh_interface        = "session_manager"
+  ssh_timeout          = "10m"
+  pause_before_ssm     = "20s"
+  iam_instance_profile = var.builder_iam_instance_profile
 
   source_ami_filter {
     filters = {

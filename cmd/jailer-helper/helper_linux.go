@@ -14,6 +14,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func reconcileJails() error {
+	ids, err := discoverJailIDs(filepath.Join("/sys/fs/cgroup", "ampule"), filepath.Join(jailBase, "firecracker"))
+	if err != nil {
+		return err
+	}
+	return reconcileDiscoveredJails(ids, stopJail, cleanupJail)
+}
+
 const (
 	jailerBinary    = "/usr/local/bin/jailer"
 	firecrackerPath = "/usr/local/bin/firecracker"
@@ -119,24 +127,30 @@ func safeLink(base, relative, target string) error {
 
 func cleanupJail(jailID string) error {
 	cgroup := filepath.Join("/sys/fs/cgroup/ampule", jailID)
-	if events, err := os.ReadFile(filepath.Join(cgroup, "cgroup.events")); err == nil && strings.Contains(string(events), "populated 1") {
-		return fmt.Errorf("jail cgroup is still populated")
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if info, err := os.Lstat(cgroup); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("jail cgroup is not a real directory")
+		}
+		if events, err := os.ReadFile(filepath.Join(cgroup, "cgroup.events")); err == nil && strings.Contains(string(events), "populated 1") {
+			return fmt.Errorf("jail cgroup is still populated")
+		} else if err != nil {
+			return fmt.Errorf("inspect jail cgroup: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("inspect jail cgroup: %w", err)
 	}
 	jailDirectory := filepath.Join(jailBase, "firecracker", jailID)
 	info, err := os.Lstat(jailDirectory)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
+	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return fmt.Errorf("jail path is not a real directory")
-	}
-	if err := os.RemoveAll(jailDirectory); err != nil {
-		return err
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("jail path is not a real directory")
+		}
+		if err := os.RemoveAll(jailDirectory); err != nil {
+			return err
+		}
 	}
 	if err := os.Remove(cgroup); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove empty jail cgroup: %w", err)
@@ -145,7 +159,11 @@ func cleanupJail(jailID string) error {
 }
 
 func stopJail(jailID string) error {
-	cgroup := filepath.Join("/sys/fs/cgroup/ampule", jailID)
+	return stopJailAt(filepath.Join("/sys/fs/cgroup", "ampule"), jailID)
+}
+
+func stopJailAt(cgroupRoot, jailID string) error {
+	cgroup := filepath.Join(cgroupRoot, jailID)
 	info, err := os.Lstat(cgroup)
 	if os.IsNotExist(err) {
 		return nil

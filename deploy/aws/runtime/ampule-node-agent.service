@@ -23,7 +23,7 @@ Environment=AMPULE_GUEST_IMAGE_MANIFEST_PATH=/opt/ampule/artifacts/execution-pla
 Environment=AMPULE_NETWORK_TAP=ampule-tap0
 Environment=AMPULE_GUEST_SOURCE_IP=172.16.0.2
 Environment=AMPULE_PI_MODELS_PATH=/etc/ampule/pi-models.json
-Environment=AMPULE_MODEL_RELAY_CONTROL_SOCKET=/run/ampule/model-relay.sock
+Environment=AMPULE_MODEL_RELAY_CONTROL_SOCKET=/run/ampule/relay-control/model-relay.sock
 Environment=AMPULE_NODE_METRICS_ADDRESS=127.0.0.1:9091
 Environment=AMPULE_REQUIRE_REMOTE_CHECKPOINTS=true
 Environment=AMPULE_CHECKPOINT_PATH_STYLE=false
@@ -45,7 +45,7 @@ ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=false
-ReadWritePaths=/var/lib/ampule /srv/ampule/jailer /sys/fs/cgroup/ampule /run/ampule
+ReadWritePaths=/var/lib/ampule /srv/ampule/jailer /sys/fs/cgroup/ampule
 # NoNewPrivileges is intentionally omitted: the unprivileged node may elevate
 # only through the ID-validating ampule-jailer-helper sudoers rule.
 RestrictSUIDSGID=true

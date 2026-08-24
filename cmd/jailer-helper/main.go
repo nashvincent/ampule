@@ -19,11 +19,16 @@ func main() {
 	if os.Geteuid() != 0 {
 		fatalf("must run as root through the dedicated sudoers rule")
 	}
-	if len(os.Args) < 3 {
-		fatalf("usage: ampule-jailer-helper run <jail-id> <attempt-id> <session-id> | stop|cleanup <jail-id>")
+	if len(os.Args) < 2 {
+		fatalf("usage: ampule-jailer-helper reconcile | run <jail-id> <attempt-id> <session-id> | stop|cleanup <jail-id>")
 	}
 	var err error
 	switch os.Args[1] {
+	case "reconcile":
+		if len(os.Args) != 2 {
+			fatalf("reconcile accepts no arguments")
+		}
+		err = reconcileJails()
 	case "run":
 		if len(os.Args) != 5 || !validRunIDs(os.Args[2], os.Args[3], os.Args[4]) {
 			fatalf("invalid jailed Firecracker identity")

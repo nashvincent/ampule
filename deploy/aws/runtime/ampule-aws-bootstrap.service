@@ -17,6 +17,11 @@ ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
+# systemd creates the volatile parent before constructing this mount namespace;
+# the bootstrap then assigns the narrower subdirectory ownership contracts.
+RuntimeDirectory=ampule
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 ReadWritePaths=/run/ampule
 RestrictSUIDSGID=true
 LockPersonality=true

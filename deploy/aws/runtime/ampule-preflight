@@ -5,6 +5,7 @@ fail() { echo "Ampule execution-host preflight: $*" >&2; exit 1; }
 
 [ "$(uname -m)" = x86_64 ] || fail "host architecture must be x86_64"
 [ -c /dev/kvm ] || fail "/dev/kvm is unavailable; nested virtualization is not enabled"
+id -nG ampule-node | tr ' ' '\n' | grep -qx kvm || fail "ampule-node is not a persistent member of the kvm group"
 runuser -u ampule-node -- test -r /dev/kvm || fail "ampule-node cannot read /dev/kvm"
 runuser -u ampule-node -- test -w /dev/kvm || fail "ampule-node cannot write /dev/kvm"
 runuser -u ampule-node -- python3 -c 'import fcntl, os; fd=os.open("/dev/kvm", os.O_RDWR | os.O_CLOEXEC); version=fcntl.ioctl(fd, 0xAE00, 0); os.close(fd); raise SystemExit(0 if version == 12 else 1)' || fail "KVM_GET_API_VERSION did not return 12"

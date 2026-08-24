@@ -36,8 +36,22 @@ packer build -var-file=/secure/path/ampule.pkrvars.hcl deploy/aws/ami/execution-
 ```
 
 The source AMI ID and owner are exact inputs. The build uses a private subnet,
-does not assign a public IP, enforces IMDSv2 on the builder and output AMI, and
-verifies every Ampule/Firecracker/kernel/guest input before installation.
+does not assign a public IP or accept inbound SSH, and reaches SSH only through
+an AWS Systems Manager Session Manager tunnel. The Packer workstation needs the
+AWS Session Manager plugin and scoped `ssm:StartSession`/termination authority.
+The exact source AMI must already run SSM Agent. The required
+`builder_iam_instance_profile` is a build-only profile with Systems Manager
+managed-instance permissions; it must not be the Ampule execution-node role and
+must not read model credentials or tenant checkpoints.
+
+The private subnet needs SSM, SSM Messages, and EC2 Messages VPC endpoints (or
+equivalent controlled egress). The package installation and pinned upstream
+artifact downloads also need HTTPS egress through a NAT gateway or organization
+mirror. Use a security group with no ingress. Packer fails instead of falling
+back to a public or directly reachable private-IP SSH path.
+
+The build enforces IMDSv2 on the builder and output AMI and verifies every
+Ampule/Firecracker/kernel/guest input before installation.
 
 The launch template must enable EC2 nested virtualization, use an instance type
 supported by AWS (Ampule's default is C8i), attach the least-privilege S3 and

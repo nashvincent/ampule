@@ -4,6 +4,10 @@ package main
 
 import "fmt"
 
+func reconcileJails() error {
+	return fmt.Errorf("Firecracker jailer is supported only on Linux")
+}
+
 func runJailer(_, _, _ string) error {
 	return fmt.Errorf("Firecracker jailer is supported only on Linux")
 }

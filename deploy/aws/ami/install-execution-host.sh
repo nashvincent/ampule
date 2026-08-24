@@ -22,7 +22,7 @@ required_digest AMPULE_GUEST_IMAGE_SHA256 "${AMPULE_GUEST_IMAGE_SHA256:-}"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends \
-	ca-certificates curl e2fsprogs iptables jq python3 python3-boto3 sudo
+	ca-certificates curl e2fsprogs iproute2 iptables jq python3 python3-boto3 sudo util-linux
 
 artifact_value() {
 	jq -er "$1" "$lock_path"
@@ -68,11 +68,12 @@ install -m 0644 "$lock_path" /opt/ampule/artifacts/artifacts.lock.json
 getent group ampule-vm >/dev/null || groupadd --gid 10003 ampule-vm
 getent group ampule-relay >/dev/null || groupadd --gid 10004 ampule-relay
 getent group ampule-relay-control >/dev/null || groupadd --gid 10005 ampule-relay-control
+getent group kvm >/dev/null || groupadd --system kvm
 id ampule-node >/dev/null 2>&1 || useradd --uid 10002 --gid ampule-vm --no-create-home --home-dir /var/lib/ampule --shell /usr/sbin/nologin ampule-node
 id ampule-vm >/dev/null 2>&1 || useradd --uid 10003 --gid ampule-vm --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin ampule-vm
 id ampule-relay >/dev/null 2>&1 || useradd --uid 10004 --gid ampule-relay-control --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin ampule-relay
 usermod -a -G ampule-relay ampule-relay
-usermod -a -G ampule-relay-control ampule-node
+usermod -a -G kvm,ampule-relay-control ampule-node
 
 chown -R root:ampule-vm /opt/ampule/artifacts
 chmod 0750 /opt/ampule/artifacts
