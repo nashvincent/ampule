@@ -1,0 +1,22 @@
+aws_region            = "us-east-1"
+eks_cluster_name      = "organization-platform"
+private_subnet_ids    = ["subnet-0123456789abcdef0", "subnet-0fedcba9876543210"]
+checkpoint_bucket_name = "example-organization-ampule-checkpoints"
+
+# These two values come from the verified execution-host AMI build output.
+execution_host_ami_id   = "ami-0123456789abcdef0"
+execution_profile_revision = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+# The example renders deploy/aws/runtime/cloud-init.yaml.tftpl itself. These
+# files must contain policy, a CA certificate, and exact secret ARNs only.
+# Never place an API key, private key, or other credential value in them.
+control_plane_url                           = "https://node-api.ampule.internal"
+node_api_ca_pem_path                        = "/absolute/path/to/node-api-ca.pem"
+model_routes_json_path                      = "/absolute/path/to/model-routes.json"
+pi_models_json_path                         = "/absolute/path/to/pi-models.json"
+model_credential_secret_arns_json_path      = "/absolute/path/to/model-credential-secret-arns.json"
+
+tags = {
+  Environment = "production"
+  Owner       = "platform"
+}
