@@ -7,6 +7,8 @@ import (
 	"io"
 	"log/slog"
 	"reflect"
+	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -51,7 +53,25 @@ func TestStatusConflictPreventsExternalMutation(t *testing.T) {
 	}
 }
 
+func TestAWSFleetAboveManagedCapacityIsRejectedBeforeExternalEvidence(t *testing.T) {
+	pool := awsPool("pool-a")
+	pool.Spec.Limits.MaxNodes = awsasg.MaxManagedCapacity + 1
+	kube := &fakePoolStore{pools: []executionPool{pool}}
+	cap := &fakeCapacityAPI{}
+	asg := &fakeASGAPI{group: awsGroup(0)}
+	if err := testOperator(kube, cap, asg).reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(kube.patches) != 1 || kube.patches[0].Conditions[0].Reason != "InvalidConfiguration" {
+		t.Fatalf("status = %+v", kube.patches)
+	}
+	if len(cap.targets) != 0 || len(asg.desired) != 0 || len(asg.terminations) != 0 {
+		t.Fatal("invalid fleet envelope reached an external mutation boundary")
+	}
+}
+
 type fakeCapacityAPI struct {
+	mu            sync.Mutex
 	snapshotValue capacity.Snapshot
 	snapshotErr   error
 	inventory     capacity.NodeInventory
@@ -79,6 +99,8 @@ func (f *fakeCapacityAPI) fleetPolicy(_ context.Context, pool string) (capacity.
 	return testFleetPolicy(pool), nil
 }
 func (f *fakeCapacityAPI) nodeAction(_ context.Context, action capacity.NodeActionRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.actions = append(f.actions, action)
 	if f.events != nil {
 		*f.events = append(*f.events, "node:"+string(action.Action))
@@ -87,6 +109,7 @@ func (f *fakeCapacityAPI) nodeAction(_ context.Context, action capacity.NodeActi
 }
 
 type fakeASGAPI struct {
+	mu                   sync.Mutex
 	group                awsasg.Group
 	describeErr          error
 	desired              []int32
@@ -95,12 +118,17 @@ type fakeASGAPI struct {
 	heartbeats           []string
 	completions          []string
 	retainedTerminations []string
+	mutationDelay        time.Duration
+	activeMutations      int
+	maxActiveMutations   int
 }
 
 func (f *fakeASGAPI) Describe(context.Context, awsasg.Config) (awsasg.Group, error) {
 	return f.group, f.describeErr
 }
 func (f *fakeASGAPI) SetDesired(_ context.Context, _ awsasg.Config, target int32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.desired = append(f.desired, target)
 	if f.events != nil {
 		*f.events = append(*f.events, "desired")
@@ -108,6 +136,8 @@ func (f *fakeASGAPI) SetDesired(_ context.Context, _ awsasg.Config, target int32
 	return nil
 }
 func (f *fakeASGAPI) Terminate(_ context.Context, _ awsasg.Config, instance string, decrement bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.terminations = append(f.terminations, instance)
 	if f.events != nil {
 		*f.events = append(*f.events, "terminate")
@@ -116,16 +146,47 @@ func (f *fakeASGAPI) Terminate(_ context.Context, _ awsasg.Config, instance stri
 }
 
 func (f *fakeASGAPI) RecordTerminationHeartbeat(_ context.Context, _ awsasg.Config, instance string) error {
+	f.beginMutation()
+	defer f.endMutation()
+	f.mu.Lock()
 	f.heartbeats = append(f.heartbeats, instance)
+	f.mu.Unlock()
 	return nil
 }
 func (f *fakeASGAPI) CompleteTermination(_ context.Context, _ awsasg.Config, instance string, result awsasg.LifecycleResult) error {
+	f.beginMutation()
+	defer f.endMutation()
+	f.mu.Lock()
 	f.completions = append(f.completions, instance+":"+string(result))
+	f.mu.Unlock()
 	return nil
 }
 func (f *fakeASGAPI) TerminateRetained(_ context.Context, _ awsasg.Config, instance string) error {
+	f.beginMutation()
+	defer f.endMutation()
+	f.mu.Lock()
 	f.retainedTerminations = append(f.retainedTerminations, instance)
+	f.mu.Unlock()
 	return nil
+}
+
+func (f *fakeASGAPI) beginMutation() {
+	f.mu.Lock()
+	f.activeMutations++
+	if f.activeMutations > f.maxActiveMutations {
+		f.maxActiveMutations = f.activeMutations
+	}
+	delay := f.mutationDelay
+	f.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+}
+
+func (f *fakeASGAPI) endMutation() {
+	f.mu.Lock()
+	f.activeMutations--
+	f.mu.Unlock()
 }
 
 func TestExternalTerminationPersistsFenceBeforeExactNodeMutation(t *testing.T) {
@@ -403,16 +464,17 @@ func TestAllConcurrentOfflineLifecycleTargetsAreRequestedAndCleanedUp(t *testing
 	if len(cap.targets) != 1 || !reflect.DeepEqual(cap.targets[0], wantTargets) {
 		t.Fatalf("concurrent recovery targets = %+v, want %+v", cap.targets, wantTargets)
 	}
+	sort.Strings(asg.retainedTerminations)
 	if !reflect.DeepEqual(asg.retainedTerminations, []string{"i-00000000000000001", "i-00000000000000002"}) {
 		t.Fatalf("retained cleanup = %v", asg.retainedTerminations)
 	}
 }
 
-func TestReconcileHeartbeatsMoreThanFiveHundredLifecycleTargets(t *testing.T) {
+func TestReconcileHeartbeatsMaximumLifecycleEnvelopeConcurrently(t *testing.T) {
 	now := time.Now().UTC()
 	pool := awsPool("pool-a")
 	pool.Status.ObservedGeneration = pool.Metadata.Generation
-	const targetCount = 501
+	const targetCount = awsasg.MaxManagedInstances
 	instances := make([]awsasg.Instance, 0, targetCount)
 	items := make([]capacity.NodeInventoryItem, 0, targetCount)
 	for index := 0; index < targetCount; index++ {
@@ -431,7 +493,7 @@ func TestReconcileHeartbeatsMoreThanFiveHundredLifecycleTargets(t *testing.T) {
 	}
 	kube := &fakePoolStore{pools: []executionPool{pool}}
 	cap := &fakeCapacityAPI{snapshotValue: capacity.Snapshot{GeneratedAt: now}, inventory: capacity.NodeInventory{Items: items, Truncated: true}}
-	asg := &fakeASGAPI{group: awsasg.Group{DesiredCapacity: 0, MaxSize: 500, Instances: instances}}
+	asg := &fakeASGAPI{group: awsasg.Group{DesiredCapacity: 0, MaxSize: awsasg.MaxManagedCapacity, Instances: instances}, mutationDelay: 5 * time.Millisecond}
 	if err := testOperator(kube, cap, asg).reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -440,6 +502,9 @@ func TestReconcileHeartbeatsMoreThanFiveHundredLifecycleTargets(t *testing.T) {
 	}
 	if len(asg.heartbeats) != targetCount {
 		t.Fatalf("heartbeats = %d, want %d", len(asg.heartbeats), targetCount)
+	}
+	if asg.maxActiveMutations != maxConcurrentTerminationActions {
+		t.Fatalf("maximum concurrent heartbeats = %d, want %d", asg.maxActiveMutations, maxConcurrentTerminationActions)
 	}
 	if len(kube.patches) != 2 || len(kube.patches[1].TerminationLifecycleOperations) != targetCount {
 		t.Fatalf("durable lifecycle operations were truncated: patches=%d operations=%d", len(kube.patches), len(kube.patches[len(kube.patches)-1].TerminationLifecycleOperations))

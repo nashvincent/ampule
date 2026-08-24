@@ -67,12 +67,12 @@ spec:
                     minNodes:
                       type: integer
                       minimum: 0
-                      maximum: 500
+                      maximum: 32
                       default: 0
                     maxNodes:
                       type: integer
                       minimum: 0
-                      maximum: 500
+                      maximum: 32
                     maxMicroVMsPerNode:
                       type: integer
                       minimum: 1
@@ -207,6 +207,7 @@ spec:
                     deadlineAt: { type: string, format: date-time }
                 terminationLifecycleOperations:
                   type: array
+                  maxItems: 64
                   x-kubernetes-list-type: map
                   x-kubernetes-list-map-keys: [instanceID]
                   items:

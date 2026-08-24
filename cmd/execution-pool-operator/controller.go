@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ampule-project/ampule/internal/awsasg"
@@ -98,6 +99,10 @@ func (o *operator) reconcileAWS(ctx context.Context, pool executionPool, snapsho
 	if pool.Spec.AWS == nil {
 		return o.patchFailure(ctx, pool, "InvalidConfiguration", "AWS configuration is required")
 	}
+	if pool.Spec.Limits.MinNodes < 0 || pool.Spec.Limits.MaxNodes < pool.Spec.Limits.MinNodes ||
+		pool.Spec.Limits.MaxNodes > awsasg.MaxManagedCapacity {
+		return o.patchFailure(ctx, pool, "InvalidConfiguration", "AWS v1 execution pools support at most 32 capacity-bearing nodes")
+	}
 	if (pool.Status.ScaleInOperation != nil || pool.Status.UnregisteredReplacementOperation != nil || len(pool.Status.TerminationLifecycleOperations) != 0) && pool.Status.ObservedGeneration != pool.Metadata.Generation {
 		return o.patchOperationSpecChanged(ctx, pool)
 	}
@@ -171,13 +176,13 @@ func (o *operator) reconcileAWS(ctx context.Context, pool executionPool, snapsho
 	if len(terminationPlan.Actions) != 0 {
 		operations := terminationPlan.Operations
 		var actionFailures []error
-		for _, action := range terminationPlan.Actions {
-			if err := o.executeTerminationAction(ctx, config, action); err != nil {
-				actionFailures = append(actionFailures, fmt.Errorf("apply %T: %w", action, err))
+		for _, result := range o.executeTerminationActions(ctx, config, terminationPlan.Actions) {
+			if result.err != nil {
+				actionFailures = append(actionFailures, fmt.Errorf("apply %T: %w", result.action, result.err))
 				continue
 			}
-			operations = executionpool.TerminationActionSucceeded(operations, action)
-			o.logger.Info("applied termination lifecycle action", "pool", pool.Metadata.Name, "action", fmt.Sprintf("%T", action))
+			operations = executionpool.TerminationActionSucceeded(operations, result.action)
+			o.logger.Info("applied termination lifecycle action", "pool", pool.Metadata.Name, "action", fmt.Sprintf("%T", result.action))
 		}
 		status.TerminationLifecycleOperations = statusTerminationOperations(operations)
 		status.LastReconciledAt = ptrTimeUTC(time.Now())
@@ -204,6 +209,36 @@ func (o *operator) reconcileAWS(ctx context.Context, pool executionPool, snapsho
 	}
 	o.logger.Info("applied execution-pool action", "pool", pool.Metadata.Name, "action", fmt.Sprintf("%T", plan.Action))
 	return nil
+}
+
+const maxConcurrentTerminationActions = 8
+
+type terminationActionResult struct {
+	action executionpool.TerminationAction
+	err    error
+}
+
+func (o *operator) executeTerminationActions(ctx context.Context, config awsasg.Config, actions []executionpool.TerminationAction) []terminationActionResult {
+	results := make([]terminationActionResult, len(actions))
+	semaphore := make(chan struct{}, maxConcurrentTerminationActions)
+	var wait sync.WaitGroup
+	for index, action := range actions {
+		results[index].action = action
+		wait.Add(1)
+		go func(index int, action executionpool.TerminationAction) {
+			defer wait.Done()
+			select {
+			case semaphore <- struct{}{}:
+				defer func() { <-semaphore }()
+			case <-ctx.Done():
+				results[index].err = ctx.Err()
+				return
+			}
+			results[index].err = o.executeTerminationAction(ctx, config, action)
+		}(index, action)
+	}
+	wait.Wait()
+	return results
 }
 
 func uniqueInventoryTargets(targets []capacity.NodeInventoryTarget) []capacity.NodeInventoryTarget {

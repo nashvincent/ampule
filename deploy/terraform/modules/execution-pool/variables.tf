@@ -113,8 +113,8 @@ variable "max_nodes" {
   default     = 10
 
   validation {
-    condition     = var.max_nodes >= 1 && var.max_nodes <= 500 && floor(var.max_nodes) == var.max_nodes
-    error_message = "max_nodes must be an integer from 1 through 500."
+    condition     = var.max_nodes >= 1 && var.max_nodes <= 32 && floor(var.max_nodes) == var.max_nodes
+    error_message = "max_nodes must be an integer from 1 through 32 for the bounded AWS v1 lifecycle envelope."
   }
 }
 

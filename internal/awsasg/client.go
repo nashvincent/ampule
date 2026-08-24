@@ -21,8 +21,13 @@ const (
 	// to one Ampule execution pool.
 	OwnershipTagKey = "ampule.io/execution-pool"
 
-	maxGroupInstances = 10_000
-	ec2DescribeBatch  = 1_000
+	// MaxManagedCapacity is the explicit AWS v1 desired-capacity envelope.
+	// MaxManagedInstances permits one full retained generation alongside its
+	// replacements while keeping the Kubernetes WAL and heartbeat budget
+	// bounded.
+	MaxManagedCapacity  = 32
+	MaxManagedInstances = 64
+	ec2DescribeBatch    = 1_000
 )
 
 var (
@@ -348,7 +353,7 @@ func exactGroup(output *autoscaling.DescribeAutoScalingGroupsOutput, config Conf
 	if evidence.DesiredCapacity == nil || evidence.MinSize == nil || evidence.MaxSize == nil ||
 		*evidence.MinSize < 0 || *evidence.MaxSize <= 0 ||
 		*evidence.MinSize > *evidence.DesiredCapacity || *evidence.DesiredCapacity > *evidence.MaxSize ||
-		len(evidence.Instances) > maxGroupInstances {
+		*evidence.MaxSize > MaxManagedCapacity || len(evidence.Instances) > MaxManagedInstances {
 		return Group{}, ErrUnexpectedGroup
 	}
 

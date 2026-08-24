@@ -127,6 +127,11 @@ variable "max_nodes" {
   description = "Maximum execution-host count. Initial and minimum capacity are zero."
   type        = number
   default     = 10
+
+  validation {
+    condition     = var.max_nodes >= 1 && var.max_nodes <= 32 && floor(var.max_nodes) == var.max_nodes
+    error_message = "max_nodes must be an integer from 1 through 32 for the bounded AWS v1 lifecycle envelope."
+  }
 }
 
 variable "instance_type" {

@@ -305,8 +305,9 @@ func TestDescribeRejectsInvalidCapacity(t *testing.T) {
 		{name: "zero maximum", mutate: func(g *autotypes.AutoScalingGroup) { g.MaxSize = aws.Int32(0) }},
 		{name: "minimum above desired", mutate: func(g *autotypes.AutoScalingGroup) { g.MinSize = aws.Int32(3) }},
 		{name: "desired above maximum", mutate: func(g *autotypes.AutoScalingGroup) { g.DesiredCapacity = aws.Int32(11) }},
+		{name: "maximum above managed capacity", mutate: func(g *autotypes.AutoScalingGroup) { g.MaxSize = aws.Int32(MaxManagedCapacity + 1) }},
 		{name: "unbounded instances", mutate: func(g *autotypes.AutoScalingGroup) {
-			g.Instances = make([]autotypes.Instance, maxGroupInstances+1)
+			g.Instances = make([]autotypes.Instance, MaxManagedInstances+1)
 		}},
 	}
 	for _, tt := range tests {
