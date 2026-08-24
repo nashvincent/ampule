@@ -1,0 +1,23 @@
+[Unit]
+Description=Configure Ampule host-only Firecracker network
+After=network-online.target
+Wants=network-online.target
+Before=ampule-model-relay.service ampule-node-agent.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/ampule-network-setup
+RemainAfterExit=true
+User=root
+Group=root
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadWritePaths=/proc/sys/net /run
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

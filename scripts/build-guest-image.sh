@@ -4,32 +4,64 @@ set -euo pipefail
 # Run inside the outer Lima Linux VM. The immutable base image is never mounted
 # writable; Ampule always builds a versioned copy.
 lab_root="${MICROVM_LAB_ROOT:-$HOME/microvm-lab}"
-source_image="$lab_root/artifacts/ubuntu-24.04.ext4"
-target_image="$lab_root/images/execution-plane-ubuntu-v0.7.2.ext4"
+host_arch=$(uname -m)
+case "${AMPULE_GUEST_ARCHITECTURE:-$host_arch}" in
+	aarch64|arm64)
+		guest_architecture=arm64
+		node_architecture=arm64
+		claude_platform=linux-arm64
+		source_image="${AMPULE_GUEST_BASE_IMAGE:-$lab_root/artifacts/ubuntu-24.04.ext4}"
+		expected_base_sha256=45d1f6563924279cd2b074c0e0a7b3134d11800c24e72a92c8d40b4c3c142c41
+		base_format=ext4
+		default_target="$lab_root/images/execution-plane-ubuntu-v0.7.2.ext4"
+		manifest_name=image-manifest.json
+		;;
+	x86_64|amd64)
+		guest_architecture=amd64
+		node_architecture=x64
+		claude_platform=linux-x64
+		source_image="${AMPULE_GUEST_BASE_IMAGE:-$lab_root/artifacts/ubuntu-24.04-x86_64.squashfs}"
+		expected_base_sha256=2ee9cfdea73468b2fa9cd772cc3a70e89beeb78195ab3f0bad225a2368ef6b08
+		base_format=squashfs
+		default_target="$lab_root/images/execution-plane-ubuntu-v0.7.2-amd64.ext4"
+		manifest_name=image-manifest-amd64.json
+		;;
+	*)
+		echo "unsupported guest architecture: ${AMPULE_GUEST_ARCHITECTURE:-$host_arch}" >&2
+		exit 1
+		;;
+esac
+target_image="${AMPULE_GUEST_IMAGE_OUTPUT:-$default_target}"
 target_manifest="${AMPULE_GUEST_IMAGE_MANIFEST_PATH:-${target_image}.manifest.json}"
+expected_guest_image_sha256="${AMPULE_EXPECTED_GUEST_IMAGE_SHA256:-}"
 guest_source="${AMPULE_GUEST_SOURCE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/guest/v0.7.2}"
+guest_manifest="$guest_source/$manifest_name"
 download_dir="$lab_root/downloads"
 mount_dir=/mnt/ampule-guest-v0.7.2-build
-expected_base_sha256=45d1f6563924279cd2b074c0e0a7b3134d11800c24e72a92c8d40b4c3c142c41
 target_image_size=2G
 node_version=22.23.2
-node_archive="node-v${node_version}-linux-arm64.tar.xz"
+node_archive="node-v${node_version}-linux-${node_architecture}.tar.xz"
 node_url="https://nodejs.org/dist/v${node_version}/${node_archive}"
-node_sha256=fff4078c5def658577f92c88db7db3bc0072924bfb93fe52c1e744a54e94abb8
+case "$guest_architecture" in
+	arm64) node_sha256=fff4078c5def658577f92c88db7db3bc0072924bfb93fe52c1e744a54e94abb8 ;;
+	amd64) node_sha256=d60acfe00a2932254bb0ad20e01b0d74397a0875595de719654b214f4b03f307 ;;
+esac
 pi_version=0.84.1
 pi_package=@earendil-works/pi-coding-agent
 pi_archive="pi-coding-agent-${pi_version}.tgz"
 pi_url="https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/${pi_archive}"
 pi_sha512=9dc02a16b1be8b26ee3c63a1322668107904cd3a49833de0b980f7da90fe33bb9c73459e1e66ae3fac1aeeac0ff15fca5afb190d535ae571ac759edf902ef0ec
 claude_version=2.1.227
-claude_platform=linux-arm64
 claude_release_root="https://downloads.claude.ai/claude-code-releases/${claude_version}"
 claude_manifest="claude-code-${claude_version}-manifest.json"
 claude_manifest_url="${claude_release_root}/manifest.json"
 claude_manifest_sha256=c2dd1acacfebef127fb433117aa9b6a52fbe7e378ac494740a3c274eb35f8132
 claude_binary="claude-code-${claude_version}-${claude_platform}"
 claude_binary_url="${claude_release_root}/${claude_platform}/claude"
-claude_binary_sha256=db47335532cbcab67a4b3ab16d8f3f77976bf85d53c7d79f8296538aa22bfce6
+case "$guest_architecture" in
+	arm64) claude_binary_sha256=db47335532cbcab67a4b3ab16d8f3f77976bf85d53c7d79f8296538aa22bfce6 ;;
+	amd64) claude_binary_sha256=6832dc3f1797b890b71116e5f2dbbf9a83fd3d0498c235b4b0f9cd0e6e499ad6 ;;
+esac
 ampule_uid=10001
 ampule_gid=10001
 mounted=false
@@ -50,8 +82,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-[ -f "$guest_source/image-manifest.json" ] || {
-	echo "missing required file: $guest_source/image-manifest.json" >&2
+[ -f "$guest_manifest" ] || {
+	echo "missing required file: $guest_manifest" >&2
 	exit 1
 }
 mkdir -p "$(dirname "$target_image")" "$(dirname "$target_manifest")" "$download_dir"
@@ -60,9 +92,14 @@ mkdir -p "$(dirname "$target_image")" "$(dirname "$target_manifest")" "$download
 # immutable image is already present, without requiring the original base or
 # package downloads to remain on the node.
 if [ -e "$target_image" ]; then
-	install -m 0644 "$guest_source/image-manifest.json" "$target_manifest"
+	actual_existing_sha256=$(sha256sum "$target_image" | awk '{print $1}')
+	if [ -n "$expected_guest_image_sha256" ] && [ "$actual_existing_sha256" != "$expected_guest_image_sha256" ]; then
+		echo "existing guest image checksum mismatch: $actual_existing_sha256" >&2
+		exit 1
+	fi
+	install -m 0644 "$guest_manifest" "$target_manifest"
 	printf 'guest image already exists\npath=%s\nmanifest=%s\nsha256=%s\n' \
-		"$target_image" "$target_manifest" "$(sha256sum "$target_image" | awk '{print $1}')"
+		"$target_image" "$target_manifest" "$actual_existing_sha256"
 	exit 0
 fi
 
@@ -131,19 +168,36 @@ actual_claude_version=$("$claude_version_probe" --version)
 rm -f "$claude_version_probe"
 claude_version_probe=
 
-cp --reflink=auto --sparse=always "$source_image" "$target_image"
-created=true
-truncate --size "$target_image_size" "$target_image"
-set +e
-sudo e2fsck -f -y "$target_image"
-fsck_exit=$?
-set -e
-[ "$fsck_exit" -le 1 ] || exit "$fsck_exit"
-sudo resize2fs "$target_image"
-sudo tune2fs -U random -L ampule-v0.7.2 "$target_image"
+case "$base_format" in
+	ext4)
+	cp --reflink=auto --sparse=always "$source_image" "$target_image"
+	created=true
+	truncate --size "$target_image_size" "$target_image"
+	set +e
+	sudo e2fsck -f -y "$target_image"
+	fsck_exit=$?
+	set -e
+	[ "$fsck_exit" -le 1 ] || exit "$fsck_exit"
+	sudo resize2fs "$target_image"
+	sudo tune2fs -U random -L ampule-v0.7.2 "$target_image"
+	;;
+	squashfs)
+	truncate --size "$target_image_size" "$target_image"
+	created=true
+	sudo mkfs.ext4 -F -L ampule-v0.7.2 "$target_image"
+	;;
+esac
 sudo mkdir -p "$mount_dir"
 sudo mount -t ext4 -o loop,rw "$target_image" "$mount_dir"
 mounted=true
+
+if [ "$base_format" = squashfs ]; then
+	command -v unsquashfs >/dev/null || {
+		echo "unsquashfs is required to build the amd64 guest image" >&2
+		exit 1
+	}
+	sudo unsquashfs -f -d "$mount_dir" "$source_image"
+fi
 
 sudo install -d -m 0755 "$mount_dir/etc/ampule" "$mount_dir/usr/local" "$mount_dir/workspace"
 sudo tar -xJf "$download_dir/$node_archive" --strip-components=1 -C "$mount_dir/usr/local"
@@ -168,7 +222,7 @@ sudo env \
 	--ignore-scripts --omit=dev --no-audit --no-fund \
 	"$download_dir/$pi_archive"
 
-sudo install -m 0644 "$guest_source/image-manifest.json" "$mount_dir/etc/ampule/image-manifest.json"
+sudo install -m 0644 "$guest_manifest" "$mount_dir/etc/ampule/image-manifest.json"
 sudo install -m 0755 "$guest_source/execution-plane-supervisor" "$mount_dir/usr/local/bin/execution-plane-supervisor"
 sudo install -m 0644 "$guest_source/execution-plane-supervisor.service" "$mount_dir/etc/systemd/system/execution-plane-supervisor.service"
 sudo install -m 0755 "$guest_source/ampule-network-setup" "$mount_dir/usr/local/bin/ampule-network-setup"
@@ -205,6 +259,12 @@ sync
 sudo umount "$mount_dir"
 mounted=false
 sudo e2fsck -f -n "$target_image"
-install -m 0644 "$guest_source/image-manifest.json" "$target_manifest"
+install -m 0644 "$guest_manifest" "$target_manifest"
 
-printf 'path=%s\nmanifest=%s\nsha256=%s\n' "$target_image" "$target_manifest" "$(sha256sum "$target_image" | awk '{print $1}')"
+actual_guest_image_sha256=$(sha256sum "$target_image" | awk '{print $1}')
+if [ -n "$expected_guest_image_sha256" ] && [ "$actual_guest_image_sha256" != "$expected_guest_image_sha256" ]; then
+	echo "built guest image checksum mismatch: $actual_guest_image_sha256" >&2
+	exit 1
+fi
+
+printf 'path=%s\nmanifest=%s\nsha256=%s\n' "$target_image" "$target_manifest" "$actual_guest_image_sha256"

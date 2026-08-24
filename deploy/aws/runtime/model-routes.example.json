@@ -1,0 +1,37 @@
+{
+  "defaultRoutes": {
+    "pi": "organization-openai",
+    "claude-code": "organization-anthropic"
+  },
+  "routes": [
+    {
+      "id": "organization-openai",
+      "protocol": "openai-chat-completions",
+      "localPath": "/openai",
+      "upstreamURL": "https://llm-gateway.example.internal/openai",
+      "authentication": {
+        "type": "static-header",
+        "header": "Authorization",
+        "scheme": "Bearer",
+        "credentialRef": "organization-openai-key"
+      },
+      "compatibleHarnesses": ["pi"],
+      "defaultModel": "organization-coding-model",
+      "allowedModels": ["organization-coding-model"]
+    },
+    {
+      "id": "organization-anthropic",
+      "protocol": "anthropic-messages",
+      "localPath": "/anthropic",
+      "upstreamURL": "https://llm-gateway.example.internal/anthropic",
+      "authentication": {
+        "type": "static-header",
+        "header": "x-api-key",
+        "credentialRef": "organization-anthropic-key"
+      },
+      "compatibleHarnesses": ["claude-code"],
+      "defaultModel": "organization-claude-model",
+      "allowedModels": ["organization-claude-model"]
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "providers": {
+    "ampule-relay": {
+      "baseUrl": "http://172.16.0.1:18083/openai/v1",
+      "api": "openai-completions",
+      "apiKey": "ampule-relay-placeholder",
+      "authHeader": true,
+      "models": [
+        {
+          "id": "organization-coding-model",
+          "name": "Organization coding model",
+          "reasoning": false,
+          "input": ["text"],
+          "contextWindow": 32768,
+          "maxTokens": 4096,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          }
+        }
+      ]
+    }
+  }
+}

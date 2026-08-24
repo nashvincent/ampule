@@ -1,0 +1,39 @@
+{
+  "image_version": "0.7.2",
+  "architecture": "amd64",
+  "guest_protocol": "vsock-jsonl-demo-v1",
+  "supervisor_version": "prototype-v0.7.2",
+  "workspace_format": "ext4-v1",
+  "root_filesystem_size_bytes": 2147483648,
+  "execution_user": {
+    "name": "ampule",
+    "uid": 10001,
+    "gid": 10001
+  },
+  "workspace": {
+    "mountpoint": "/workspace",
+    "filesystem_label": "exec-workspace"
+  },
+  "runtimes": {
+    "node": "22.23.2",
+    "pi": {
+      "package": "@earendil-works/pi-coding-agent",
+      "version": "0.84.1"
+    },
+    "claude_code": {
+      "version": "2.1.227",
+      "platform": "linux-x64",
+      "release_manifest_sha256": "c2dd1acacfebef127fb433117aa9b6a52fbe7e378ac494740a3c274eb35f8132",
+      "binary_sha256": "6832dc3f1797b890b71116e5f2dbbf9a83fd3d0498c235b4b0f9cd0e6e499ad6"
+    }
+  },
+  "native_events": [
+    "run.accepted",
+    "run.started",
+    "harness.native",
+    "harness.protocol_error",
+    "process.output",
+    "run.exited",
+    "run.rejected"
+  ]
+}

@@ -1,0 +1,42 @@
+#cloud-config
+# This template is intentionally secretless. It installs only non-secret
+# policy, a private CA, and exact Secrets Manager ARNs. The instance role is
+# the sole authority used to retrieve credential values at boot.
+write_files:
+  - path: /etc/ampule/node.env
+    owner: root:root
+    permissions: "0644"
+    content: |
+      AMPULE_POOL=${pool}
+      AMPULE_CONTROL_PLANE_URL=${control_plane_url}
+      AMPULE_NODE_API_CA_PATH=/etc/ampule/node-api-ca.pem
+      AMPULE_CHECKPOINT_BUCKET=${checkpoint_bucket}
+      AMPULE_CHECKPOINT_REGION=${region}
+  - path: /etc/ampule/node-api-ca.pem
+    owner: root:root
+    permissions: "0644"
+    encoding: b64
+    content: ${node_api_ca_pem_base64}
+  - path: /etc/ampule/model-routes.json
+    owner: root:root
+    permissions: "0644"
+    encoding: b64
+    content: ${model_routes_json_base64}
+  - path: /etc/ampule/pi-models.json
+    owner: root:root
+    permissions: "0644"
+    encoding: b64
+    content: ${pi_models_json_base64}
+  - path: /etc/ampule/model-credential-secrets.json
+    owner: root:root
+    permissions: "0644"
+    encoding: b64
+    content: ${model_credential_secret_arns_json_base64}
+runcmd:
+  - [systemctl, daemon-reload]
+  - [systemctl, restart, ampule-aws-bootstrap.service]
+  - [systemctl, restart, ampule-network.service]
+  - [systemctl, restart, ampule-model-credentials.service]
+  - [systemctl, restart, ampule-preflight.service]
+  - [systemctl, restart, ampule-model-relay.service]
+  - [systemctl, restart, ampule-node-agent.service]

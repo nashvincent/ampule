@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "architecture": "x86_64",
+  "firecracker": {
+    "version": "1.16.1",
+    "url": "https://github.com/firecracker-microvm/firecracker/releases/download/v1.16.1/firecracker-v1.16.1-x86_64.tgz",
+    "sha256": "382a02a869e4d6d5cb14c40577f9545e8458021ea8b0b2d3fc10ec14d9c242e6"
+  },
+  "guestKernel": {
+    "version": "6.1.177",
+    "sourceBuild": "firecracker-ci/20260819-0a745def42dd-0",
+    "url": "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260819-0a745def42dd-0/x86_64/vmlinux-6.1.177",
+    "sizeBytes": 44764728,
+    "sha256": "18beee8e4b355140e637f5d2360cdf23b11a8979edbefacb3941b1ad28158f34"
+  },
+  "guestBase": {
+    "distribution": "ubuntu-24.04",
+    "sourceBuild": "firecracker-ci/20260819-0a745def42dd-0",
+    "url": "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260819-0a745def42dd-0/x86_64/ubuntu-24.04.squashfs",
+    "sizeBytes": 106799104,
+    "sha256": "2ee9cfdea73468b2fa9cd772cc3a70e89beeb78195ab3f0bad225a2368ef6b08"
+  },
+  "guestImage": {
+    "version": "0.7.2",
+    "architecture": "amd64",
+    "manifest": "guest/v0.7.2/image-manifest-amd64.json",
+    "buildScript": "scripts/build-guest-image.sh"
+  }
+}

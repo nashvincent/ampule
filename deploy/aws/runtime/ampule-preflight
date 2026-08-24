@@ -1,0 +1,47 @@
+#!/bin/sh
+set -eu
+
+fail() { echo "Ampule execution-host preflight: $*" >&2; exit 1; }
+
+[ "$(uname -m)" = x86_64 ] || fail "host architecture must be x86_64"
+[ -c /dev/kvm ] || fail "/dev/kvm is unavailable; nested virtualization is not enabled"
+runuser -u ampule-node -- test -r /dev/kvm || fail "ampule-node cannot read /dev/kvm"
+runuser -u ampule-node -- test -w /dev/kvm || fail "ampule-node cannot write /dev/kvm"
+runuser -u ampule-node -- python3 -c 'import fcntl, os; fd=os.open("/dev/kvm", os.O_RDWR | os.O_CLOEXEC); version=fcntl.ioctl(fd, 0xAE00, 0); os.close(fd); raise SystemExit(0 if version == 12 else 1)' || fail "KVM_GET_API_VERSION did not return 12"
+grep -qw vmx /proc/cpuinfo || fail "Intel virtualization extensions are unavailable"
+
+/usr/local/bin/firecracker --version | grep -Fq 'Firecracker v1.16.1' || fail "Firecracker version mismatch"
+/usr/local/bin/jailer --version | grep -Fq 'Jailer v1.16.1' || fail "jailer version mismatch"
+(cd / && sha256sum -c /opt/ampule/artifacts/installed.sha256 >/dev/null) || fail "installed artifact checksum mismatch"
+
+[ -f /etc/ampule/node.env ] || fail "missing /etc/ampule/node.env"
+[ -f /run/ampule/node.env ] || fail "canonical AWS node identity was not derived"
+set -a
+. /etc/ampule/node.env
+. /run/ampule/node.env
+set +a
+case "${AMPULE_CONTROL_PLANE_URL:-}" in https://*) ;; *) fail "node control plane must use HTTPS" ;; esac
+[ -n "${AMPULE_POOL:-}" ] || fail "AMPULE_POOL is required"
+[ -n "${AMPULE_CHECKPOINT_BUCKET:-}" ] || fail "remote checkpoint bucket is required"
+[ "${AMPULE_CHECKPOINT_REGION:-}" = "${AMPULE_AWS_REGION:-}" ] || fail "checkpoint and instance regions differ"
+[ -r "${AMPULE_NODE_API_CA_PATH:-}" ] || fail "private node API CA is unreadable"
+
+for file in /etc/ampule/model-routes.json /etc/ampule/model-credential-secrets.json /etc/ampule/pi-models.json; do
+	[ -f "$file" ] && [ ! -L "$file" ] || fail "missing regular configuration file: $file"
+	python3 -m json.tool "$file" >/dev/null || fail "invalid JSON: $file"
+done
+
+[ "$(swapon --noheadings | wc -l)" -eq 0 ] || fail "swap must be disabled"
+[ -f /sys/fs/cgroup/cgroup.controllers ] || fail "unified cgroup v2 is required"
+grep -qw memory /sys/fs/cgroup/cgroup.controllers || fail "cgroup v2 memory controller is unavailable"
+grep -qw pids /sys/fs/cgroup/cgroup.controllers || fail "cgroup v2 pids controller is unavailable"
+install -d -o root -g root -m 0755 /sys/fs/cgroup/ampule
+for controller in memory pids; do
+	if ! grep -qw "$controller" /sys/fs/cgroup/ampule/cgroup.controllers; then
+		printf '+%s\n' "$controller" > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true
+	fi
+done
+for controller in memory pids; do
+	grep -qw "$controller" /sys/fs/cgroup/ampule/cgroup.controllers || fail "cgroup controller $controller is not delegated"
+	done
+printf '+memory +pids\n' > /sys/fs/cgroup/ampule/cgroup.subtree_control

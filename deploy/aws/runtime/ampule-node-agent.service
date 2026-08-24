@@ -1,0 +1,57 @@
+[Unit]
+Description=Ampule jailed Firecracker execution node
+After=ampule-preflight.service ampule-model-relay.service
+Requires=ampule-preflight.service ampule-model-relay.service
+
+[Service]
+Type=simple
+User=ampule-node
+Group=ampule-vm
+SupplementaryGroups=kvm ampule-relay-control
+UMask=0007
+EnvironmentFile=/etc/ampule/node.env
+EnvironmentFile=/run/ampule/node.env
+Environment=AMPULE_DATA_DIR=/var/lib/ampule
+Environment=AMPULE_LAB_ROOT=/opt/ampule
+Environment=AMPULE_FIRECRACKER_PATH=/usr/local/bin/firecracker
+Environment=AMPULE_FIRECRACKER_LAUNCHER=jailer
+Environment=AMPULE_JAILER_HELPER_PATH=/usr/local/libexec/ampule-jailer-helper
+Environment=AMPULE_JAILER_CHROOT_BASE=/srv/ampule/jailer
+Environment=AMPULE_KERNEL_PATH=/opt/ampule/artifacts/vmlinux-6.1.177
+Environment=AMPULE_GUEST_IMAGE_PATH=/opt/ampule/artifacts/execution-plane-ubuntu-v0.7.2-amd64.ext4
+Environment=AMPULE_GUEST_IMAGE_MANIFEST_PATH=/opt/ampule/artifacts/execution-plane-ubuntu-v0.7.2-amd64.ext4.manifest.json
+Environment=AMPULE_NETWORK_TAP=ampule-tap0
+Environment=AMPULE_GUEST_SOURCE_IP=172.16.0.2
+Environment=AMPULE_PI_MODELS_PATH=/etc/ampule/pi-models.json
+Environment=AMPULE_MODEL_RELAY_CONTROL_SOCKET=/run/ampule/model-relay.sock
+Environment=AMPULE_NODE_METRICS_ADDRESS=127.0.0.1:9091
+Environment=AMPULE_REQUIRE_REMOTE_CHECKPOINTS=true
+Environment=AMPULE_CHECKPOINT_PATH_STYLE=false
+Environment=AMPULE_CHECKPOINT_CREATE_BUCKET=false
+Environment=AMPULE_CHECKPOINT_CACHE_GC_HIGH_PERCENT=85
+Environment=AMPULE_CHECKPOINT_CACHE_GC_LOW_PERCENT=75
+Environment=AMPULE_CHECKPOINT_CACHE_GC_MAX_BYTES=21474836480
+Environment=AMPULE_CHECKPOINT_CACHE_GC_MIN_AGE=10m
+Environment=AMPULE_CHECKPOINT_CACHE_GC_INTERVAL=5m
+Environment=AMPULE_RETAIN_ATTEMPT_LOGS=false
+ExecStart=/usr/local/bin/ampule-node-agent
+Restart=on-failure
+RestartSec=3
+StateDirectory=ampule
+StateDirectoryMode=0770
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=false
+ReadWritePaths=/var/lib/ampule /srv/ampule/jailer /sys/fs/cgroup/ampule /run/ampule
+# NoNewPrivileges is intentionally omitted: the unprivileged node may elevate
+# only through the ID-validating ampule-jailer-helper sudoers rule.
+RestrictSUIDSGID=true
+LockPersonality=true
+LimitNOFILE=65536
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,46 @@
+#!/bin/sh
+set -eu
+
+config=/etc/ampule/node.env
+[ -f "$config" ] || { echo "missing launch configuration: $config" >&2; exit 1; }
+[ ! -L "$config" ] || { echo "launch configuration must not be a symlink" >&2; exit 1; }
+
+token=$(curl --fail --silent --show-error --max-time 3 \
+	--request PUT --header 'X-aws-ec2-metadata-token-ttl-seconds: 21600' \
+	http://169.254.169.254/latest/api/token)
+[ -n "$token" ] || { echo "IMDSv2 returned an empty token" >&2; exit 1; }
+document=$(curl --fail --silent --show-error --max-time 3 \
+	--header "X-aws-ec2-metadata-token: $token" \
+	http://169.254.169.254/latest/dynamic/instance-identity/document)
+
+identity=$(printf '%s' "$document" | python3 -c '
+import json, re, sys
+value = json.load(sys.stdin)
+account = value.get("accountId", "")
+region = value.get("region", "")
+instance = value.get("instanceId", "")
+if not re.fullmatch(r"[0-9]{12}", account): raise SystemExit("invalid account ID in instance identity document")
+if not re.fullmatch(r"[a-z]{2}(?:-gov)?-[a-z]+-[0-9]+", region): raise SystemExit("invalid region in instance identity document")
+if not re.fullmatch(r"i-[a-f0-9]+", instance): raise SystemExit("invalid instance ID in instance identity document")
+print(account, region, instance)
+')
+set -- $identity
+[ "$#" -eq 3 ] || { echo "invalid instance identity document" >&2; exit 1; }
+account_id=$1
+region=$2
+instance_id=$3
+
+install -d -o root -g ampule-relay-control -m 0750 /run/ampule
+temporary=$(mktemp /run/ampule/.node.env.XXXXXX)
+trap 'rm -f "$temporary"' EXIT HUP INT TERM
+{
+	printf 'AMPULE_NODE_ID=aws/aws/%s/%s/%s\n' "$account_id" "$region" "$instance_id"
+	printf 'AMPULE_ARCHITECTURE=amd64\n'
+	printf 'AMPULE_NODE_ENROLLMENT_MODE=aws-sts-sigv4\n'
+	printf 'AMPULE_AWS_REGION=%s\n' "$region"
+	printf 'AMPULE_AWS_STS_ENDPOINT=https://sts.%s.amazonaws.com\n' "$region"
+} >"$temporary"
+chown root:ampule-vm "$temporary"
+chmod 0640 "$temporary"
+mv -f "$temporary" /run/ampule/node.env
+trap - EXIT HUP INT TERM

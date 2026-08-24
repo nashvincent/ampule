@@ -1,0 +1,23 @@
+[Unit]
+Description=Validate Ampule execution-host production invariants
+After=ampule-aws-bootstrap.service ampule-network.service ampule-model-credentials.service
+Requires=ampule-aws-bootstrap.service ampule-network.service ampule-model-credentials.service
+Before=ampule-model-relay.service ampule-node-agent.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/ampule-preflight
+RemainAfterExit=true
+User=root
+Group=root
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelModules=true
+ProtectControlGroups=false
+ReadWritePaths=/sys/fs/cgroup/ampule
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

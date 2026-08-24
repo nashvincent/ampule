@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+
+tap=ampule-tap0
+host_ip=172.16.0.1
+guest_ip=172.16.0.2
+chain=AMPULE_GUEST_INPUT
+
+if ! ip link show "$tap" >/dev/null 2>&1; then
+	ip tuntap add dev "$tap" mode tap user ampule-node group ampule-vm
+fi
+ip address replace "$host_ip/30" dev "$tap"
+ip link set "$tap" up
+sysctl -q -w "net.ipv6.conf.${tap}.disable_ipv6=1"
+
+iptables -N "$chain" 2>/dev/null || true
+iptables -F "$chain"
+iptables -A "$chain" -s "$guest_ip" -d "$host_ip" -p tcp --dport 18083 -j ACCEPT
+iptables -A "$chain" -j DROP
+iptables -C INPUT -i "$tap" -j "$chain" 2>/dev/null || iptables -I INPUT 1 -i "$tap" -j "$chain"
+iptables -C FORWARD -i "$tap" -j DROP 2>/dev/null || iptables -I FORWARD 1 -i "$tap" -j DROP
+sysctl -q -w net.ipv4.ip_forward=0
