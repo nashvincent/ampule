@@ -30,7 +30,9 @@ make aws-package-check
 
 This runs the full project gates, fail-closed Helm rendering, AMI/package
 checks, lifecycle and jailer race tests, and Terraform format, validation, and
-mock-provider tests. `scripts/verify-terraform.sh` uses Terraform 1.13.5 from
+mock-provider tests. It also runs `scripts/verify-aws-proof-contract.sh`, which
+fails if the destructive proof loses its explicit identity, retention, KMS,
+image-digest, or diagnostics guards. `scripts/verify-terraform.sh` uses Terraform 1.13.5 from
 `PATH`, or the `hashicorp/terraform:1.13.5` Docker image without mounting AWS
 credentials.
 
@@ -60,8 +62,11 @@ AMPULE_AWS_PROOF_CONFIRM=terminate-ephemeral-ampule-instances \
 - Lifecycle race tests prove durable exact-instance fences, all-operation
   heartbeats, retention, concurrent recovery, and inventory-overflow behavior.
 - The real proof boots a jailed microVM on nested KVM, checkpoints to SSE-KMS
-  S3, drains to zero, cold-restores on a different EC2 host, and holds a busy
-  externally terminated instance beyond the 300-second hook timeout.
+  S3 under the exact configured key, drains to zero, cold-restores on a
+  different EC2 host with request-scoped output evidence, and holds a busy
+  externally terminated instance beyond the 300-second hook timeout. It must
+  then observe `Terminating:Retained` before the operator performs safe exact
+  cleanup.
 
 Report static, Packer, AMI build, and real AWS proof as four separate layers.
 If the real proof has not run, production support remains unverified.

@@ -44,7 +44,8 @@ untracked secure location and provide:
 
 - the exact EKS cluster, VPC private subnets, region, AMI, and execution
   profile revision;
-- the private TLS node-API origin and CA;
+- a stable organization-owned private DNS name for the TLS node API and its
+  CA;
 - exact model-route and credential-secret maps;
 - explicit TCP/443 destinations for private endpoints and model egress.
 
@@ -59,6 +60,19 @@ terraform -chdir=deploy/terraform/examples/existing-eks apply ampule.tfplan
 Confirm that the ASG has minimum and desired capacity zero before installing
 the operator. Do not manually remove scale-in protection or change its fixed
 termination hook.
+
+### Stable private node API DNS
+
+`control_plane_url` is persisted in EC2 launch-template user data. Do not set
+it to the generated NLB hostname: that identity can change when the Service is
+recreated. Create an organization-owned private Route 53 record, such as
+`node-api.ampule.internal`, as an alias to the chart's internal NLB. Issue the
+node API certificate with that DNS name in its SAN, set
+`control_plane_url = "https://node-api.ampule.internal"`, and put the issuing
+CA in both `node_api_ca_pem_path` and `ampule-node-api-tls`'s certificate
+chain. Resolve and connect to this name from every execution subnet before
+building the launch template. The NLB must remain internal and expose only
+TCP/443 to the node API target port.
 
 ## 5. Materialize Kubernetes configuration
 
@@ -111,7 +125,8 @@ terraform -chdir=deploy/terraform/examples/existing-eks \
   kubectl --context "$KUBE_CONTEXT" apply -f -
 ```
 
-Set the same namespace in the command and Terraform input. Confirm
+Set the same explicit namespace in the command, Terraform `namespace` input,
+and the proof's `NAMESPACE` variable. Confirm
 the session API has two ready replicas, the operator has one ready replica,
 the node NLB is private and TLS-only, and the execution fleet still has zero
 instances.
@@ -119,9 +134,41 @@ instances.
 ## 7. Run the destructive ephemeral proof
 
 Use a dedicated AWS account or an explicitly isolated disposable stack. Read
-`scripts/verify-aws-production.sh` before running it. Export every identity it
-requires, including the exact account, region, ASG, pool, AMI, launch template
-ID/version, checkpoint bucket, and Kubernetes context.
+`scripts/verify-aws-production.sh` before running it. Export every identity
+explicitly; the proof intentionally infers none of these values:
+
+```sh
+export KUBE_CONTEXT='...'
+export NAMESPACE='ampule'
+export AMPULE_AWS_ACCOUNT_ID='123456789012'
+export AMPULE_AWS_REGION='us-east-1'
+export AMPULE_AWS_ASG='...'
+export AMPULE_AWS_POOL='default'
+export AMPULE_AWS_AMI_ID='ami-...'
+export AMPULE_AWS_LAUNCH_TEMPLATE_ID='lt-...'
+export AMPULE_AWS_LAUNCH_TEMPLATE_VERSION='1'
+export AMPULE_AWS_TERMINATION_HOOK='...'
+export AMPULE_AWS_ADMISSION_POLICY_REVISION='sha256:...'
+export AMPULE_AWS_CHECKPOINT_BUCKET='...'
+export AMPULE_AWS_CHECKPOINT_KMS_KEY_ARN='arn:aws:kms:us-east-1:123456789012:key/...'
+export AMPULE_AWS_DRAIN_DEADLINE_SECONDS='600'
+export AMPULE_EXECUTION_PROFILE_REVISION='sha256:...'
+export AMPULE_GUEST_KERNEL_DIGEST='sha256:...'
+export AMPULE_GUEST_IMAGE_DIGEST='sha256:...'
+export AMPULE_SESSION_API_IMAGE='registry.example/ampule/session-api@sha256:...'
+export AMPULE_SESSION_API_REPLICAS='2'
+export AMPULE_OPERATOR_IMAGE='registry.example/ampule/execution-pool-operator@sha256:...'
+export AMPULE_OPERATOR_REPLICAS='1'
+export AMPULE_NODE_API_ORIGIN='https://node-api.ampule.internal'
+```
+
+Use the exact Terraform outputs, AMI release manifest, and live Deployment
+images to populate the values. Do not transcribe shortened digests. The drain
+deadline must exceed the fixed 300-second hook timeout, and the proof's forced
+request (720 seconds by default) must outlive the drain deadline by at least
+120 seconds. This lets the
+gate observe both operator heartbeats and the fail-safe
+`Terminating:Retained` state before safe cleanup.
 
 Then run:
 
@@ -130,10 +177,25 @@ AMPULE_AWS_PROOF_CONFIRM=terminate-ephemeral-ampule-instances \
   ./scripts/verify-aws-production.sh
 ```
 
-The proof must show zero-to-one scheduling, a real jailed microVM, an S3/KMS
-checkpoint, drain to zero, cold restore on a different EC2 instance, and a
-busy externally terminated host held in `Terminating:Wait` beyond 300 seconds
-before safe checkpoint and replacement restore.
+The proof must show zero-to-one scheduling in the exact pool, a real jailed
+microVM with the expected guest/kernel digests, newly written S3 objects using
+the exact KMS key, drain to zero, request-scoped cold-restore output on a
+different EC2 instance, and a busy externally terminated host held in
+`Terminating:Wait` beyond 300 seconds before it enters
+`Terminating:Retained`. The operator must then terminate that retained host
+only after the request and checkpoint finish, and restore the checkpoint on a
+replacement.
+
+On failure, the script pauses the proof session when possible, restores the
+single operator replica, and gives the operator a bounded chance to reconcile
+through its exact-instance fences. It never issues a generic desired-capacity
+decrease, because that could select another busy host. The script preserves
+non-secret diagnostics in a mode-0700 directory and prints exact inspection
+and emergency termination commands. Scale-in protection and retained instances
+can prevent automatic cleanup. Inspect the saved ASG, lifecycle-hook,
+ExecutionPool, and pod evidence before running any printed termination command.
+Do not delete the diagnostics until the incident and billable capacity are
+resolved.
 
 Record the session, attempt, checkpoint, instance, AMI, launch-template, chart
 and source revisions printed or inspected during the run. Only then update

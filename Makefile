@@ -37,6 +37,7 @@ shell-check:
 	sh -n scripts/verify-capacity-observability.sh scripts/verify-node-security.sh
 	sh -n scripts/verify-helm.sh
 	sh -n scripts/verify-terraform.sh scripts/verify-aws-production.sh
+	sh scripts/verify-aws-proof-contract.sh
 	bash -n deploy/aws/ami/install-execution-host.sh deploy/aws/ami/verify-package.sh
 	sh -n deploy/lima/setup-host-only-network.sh deploy/lima/install-mock-llm.sh
 	bash -n scripts/build-guest-image.sh
