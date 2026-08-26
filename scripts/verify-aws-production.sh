@@ -3,6 +3,9 @@ set -eu
 
 # This is Ampule's destructive, billable release gate. It operates only on an
 # already-deployed ephemeral AWS stack and refuses to infer its target.
+script_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+. "$script_dir/lib/aws-proof.sh"
+
 confirmation=${AMPULE_AWS_PROOF_CONFIRM:-}
 [ "$confirmation" = "terminate-ephemeral-ampule-instances" ] || {
 	echo 'set AMPULE_AWS_PROOF_CONFIRM=terminate-ephemeral-ampule-instances' >&2
@@ -71,46 +74,7 @@ temporary_dir=$(mktemp -d "$diagnostics_root/ampule-aws-proof.XXXXXX")
 chmod 0700 "$temporary_dir"
 api_forward_pid=
 ops_forward_pid=
-cleanup() {
-	status=$?
-	trap - EXIT HUP INT TERM
-	if [ "$status" -ne 0 ]; then
-		if [ -n "${session:-}" ]; then
-			curl -fsS -X POST "$api_origin/v1/sessions/$session/pause" \
-				-H "Idempotency-Key: aws-proof-failure-$session" >"$temporary_dir/failure-session-pause.json" 2>"$temporary_dir/failure-session-pause.err" || true
-		fi
-		$kubectl_bin --context "$KUBE_CONTEXT" -n "$namespace" scale deployment/execution-pool-operator \
-			--replicas "$AMPULE_OPERATOR_REPLICAS" >"$temporary_dir/failure-operator-scale.log" 2>&1 || true
-		$kubectl_bin --context "$KUBE_CONTEXT" -n "$namespace" rollout status deployment/execution-pool-operator \
-			--timeout=60s >"$temporary_dir/failure-operator-rollout.log" 2>&1 || true
-		# Never issue a generic desired-capacity decrease from the failure trap:
-		# doing so could select another protected/busy instance. Give the
-		# reconciler a short chance to reach zero through exact fenced actions.
-		failure_wait_end=$(( $(date +%s) + 60 ))
-		while [ "$(date +%s)" -lt "$failure_wait_end" ]; do
-			asg_desired_is 0 && break
-			sleep 2
-		done
-		asg_json >"$temporary_dir/failure-asg.json" 2>&1 || true
-		$aws_bin autoscaling describe-lifecycle-hooks --region "$AMPULE_AWS_REGION" --auto-scaling-group-name "$AMPULE_AWS_ASG" --output json >"$temporary_dir/failure-hooks.json" 2>&1 || true
-		$kubectl_bin --context "$KUBE_CONTEXT" -n "$namespace" get executionpool "$AMPULE_AWS_POOL" -o yaml >"$temporary_dir/failure-execution-pool.yaml" 2>&1 || true
-		$kubectl_bin --context "$KUBE_CONTEXT" -n "$namespace" get pods -o wide >"$temporary_dir/failure-pods.txt" 2>&1 || true
-		chmod -R go-rwx "$temporary_dir"
-		echo "AWS proof stopped. The session was paused when possible; the operator was restored and given a bounded chance to reconcile. No generic scale-in was issued." >&2
-		echo "diagnostics preserved at: $temporary_dir" >&2
-		echo "inspect: $aws_bin autoscaling describe-auto-scaling-groups --region $AMPULE_AWS_REGION --auto-scaling-group-names $AMPULE_AWS_ASG" >&2
-		for instance in ${instance1:-} ${instance2:-} ${instance3:-}; do
-			[ -z "$instance" ] || echo "after inspection only: $aws_bin autoscaling terminate-instance-in-auto-scaling-group --region $AMPULE_AWS_REGION --instance-id $instance --no-should-decrement-desired-capacity" >&2
-		done
-	else
-		rm -rf -- "$temporary_dir"
-	fi
-	for pid in "$api_forward_pid" "$ops_forward_pid"; do
-		[ -z "$pid" ] || kill "$pid" >/dev/null 2>&1 || true
-		[ -z "$pid" ] || wait "$pid" 2>/dev/null || true
-	done
-	exit "$status"
-}
+proof_session_id=
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
@@ -131,11 +95,6 @@ operator_credential=$($kubectl_bin --context "$KUBE_CONTEXT" -n "$namespace" get
 [ -n "$operator_credential" ] || { echo 'operator credential is empty' >&2; exit 1; }
 operator_auth="Authorization: Ampule-Operator $operator_credential"
 
-asg_json() {
-	$aws_bin autoscaling describe-auto-scaling-groups --region "$AMPULE_AWS_REGION" \
-		--auto-scaling-group-names "$AMPULE_AWS_ASG" --output json
-}
-
 inventory() {
 	curl -fsS -X POST -H "$operator_auth" -H 'Content-Type: application/json' \
 		--data "$(jq -nc --arg pool "$AMPULE_AWS_POOL" '{execution_pool:$pool}')" \
@@ -150,10 +109,6 @@ wait_until() {
 		[ "$(date +%s)" -lt "$end" ] || { echo "timed out waiting for $label" >&2; return 1; }
 		sleep 2
 	done
-}
-
-asg_desired_is() {
-	asg_json | jq -e --argjson desired "$1" '(.AutoScalingGroups | length) == 1 and .AutoScalingGroups[0].DesiredCapacity == $desired' >/dev/null
 }
 
 instance_absent() {
@@ -173,18 +128,6 @@ fleet_is_empty() {
 	asg_json | jq -e '(.AutoScalingGroups | length) == 1 and ([.AutoScalingGroups[0].Instances[] | select(.LifecycleState != "Terminated")] | length) == 0' >/dev/null
 }
 
-wait_request() {
-	session=$1 request=$2 wanted=${3:-completed}
-	end=$(( $(date +%s) + proof_timeout ))
-	while :; do
-		state=$(curl -fsS "$api_origin/v1/sessions/$session/requests/$request" | jq -er .state)
-		[ "$state" = "$wanted" ] && return 0
-		case "$state" in failed|cancelled) echo "request $request reached $state" >&2; return 1 ;; esac
-		[ "$(date +%s)" -lt "$end" ] || { echo "request $request did not reach $wanted" >&2; return 1; }
-		sleep 2
-	done
-}
-
 request_attempt() {
 	curl -fsS "$api_origin/v1/sessions/$1/requests/$2" | jq -er .attempt_id
 }
@@ -198,20 +141,6 @@ active_node() {
 
 instance_from_node() {
 	printf '%s\n' "$1" | awk -F/ '{print $NF}' | grep -E '^i-[0-9a-f]{8,17}$'
-}
-
-assert_instance_identity() {
-	instance=$1
-	$aws_bin ec2 describe-instances --region "$AMPULE_AWS_REGION" --instance-ids "$instance" --output json | jq -e \
-		--arg ami "$AMPULE_AWS_AMI_ID" --arg lt "$AMPULE_AWS_LAUNCH_TEMPLATE_ID" --arg ltv "$AMPULE_AWS_LAUNCH_TEMPLATE_VERSION" '
-		(.Reservations | length) == 1 and
-		(.Reservations[0].Instances | length) == 1 and
-		.Reservations[0].Instances[0].ImageId == $ami and
-		.Reservations[0].Instances[0].LaunchTemplate.LaunchTemplateId == $lt and
-		(.Reservations[0].Instances[0].LaunchTemplate.Version | tostring) == $ltv and
-		.Reservations[0].Instances[0].CpuOptions.NestedVirtualization == "enabled" and
-		.Reservations[0].Instances[0].PublicIpAddress == null and
-		.Reservations[0].Instances[0].State.Name == "running"' >/dev/null
 }
 
 instance_ec2_state_is() {
@@ -258,27 +187,10 @@ create_request() {
 		-H 'Content-Type: application/json' -H "Idempotency-Key: $key" --data "$body" | jq -er .id
 }
 
-stream_snapshot() {
-	session=$1 cursor=$2 output=$3
-	set +e
-	curl -fsS --max-time 5 "$api_origin/v1/sessions/$session/stream?cursor=$cursor" >"$output"
-	status=$?
-	set -e
-	case "$status" in 0|28) ;; *) return "$status" ;; esac
-}
-
 current_stream_cursor() {
 	output=$temporary_dir/cursor-stream
 	stream_snapshot "$1" 0 "$output"
 	awk '/^id: [0-9]+$/ { value=$2 } END { print value+0 }' "$output"
-}
-
-stream_contains_request_output() {
-	session=$1 cursor=$2 attempt=$3 marker=$4 output=$temporary_dir/stream-$attempt
-	stream_snapshot "$session" "$cursor" "$output"
-	awk '/^data: / { print substr($0, 7) }' "$output" | jq -e \
-		--arg attempt "$attempt" --arg marker "$marker" \
-		'select(.event == "process.output" and .run_id == $attempt and (.data_utf8 | contains($marker)))' >/dev/null
 }
 
 list_checkpoint_keys() {
@@ -350,6 +262,7 @@ forced_marker="AMPULE_AWS_FORCED_$run_id"
 echo '[2/9] scaling zero to one and committing an S3/KMS workspace checkpoint'
 session=$(curl -fsS -X POST "$api_origin/v1/sessions" -H 'Content-Type: application/json' \
 	-H "Idempotency-Key: $run_id-session" --data '{"harness":"raw-process"}' | jq -er .id)
+proof_session_id=$session
 curl -fsS "$api_origin/v1/sessions/$session" | jq -e --arg pool "$AMPULE_AWS_POOL" '.execution_pool == $pool' >/dev/null
 body=$(jq -nc --arg marker "$marker" '{input:{argv:["/bin/sh","-lc",("printf %s " + ($marker|@sh) + " > /workspace/aws-marker; sleep 20")],cwd:"/workspace"}}')
 request1=$(create_request "$session" "$run_id-request-1" "$body")
@@ -380,7 +293,7 @@ wait_request "$session" "$request2"
 attempt2=$(request_attempt "$session" "$request2")
 checkpoint2=$(curl -fsS "$api_origin/v1/sessions/$session" | jq -er .latest_checkpoint_id)
 [ "$checkpoint2" != "$checkpoint1" ] || { echo 'checkpoint did not advance after cold restore' >&2; exit 1; }
-stream_contains_request_output "$session" "$cold_stream_cursor" "$attempt2" "$marker" || { echo 'cold-restored marker missing from the second request output' >&2; exit 1; }
+stream_contains_request_output "$session" "$cold_stream_cursor" "$request2" "$marker" || { echo 'cold-restored marker missing from the second request output' >&2; exit 1; }
 
 echo '[5/9] starting work that outlives the termination-hook timeout'
 body=$(jq -nc --arg marker "$forced_marker" --arg seconds "$forced_hold" \
@@ -412,7 +325,7 @@ wait_until 'safe cleanup of the retained instance' instance_ec2_state_is "$insta
 
 echo '[7/9] restoring the forced-drain checkpoint on its replacement'
 forced_stream_cursor=$(current_stream_cursor "$session")
-body='{"input":{"argv":["/bin/sh","-lc","cat /workspace/forced-marker"],"cwd":"/workspace"}}'
+body='{"input":{"argv":["/bin/sh","-lc","cat /workspace/forced-marker; sleep 20"],"cwd":"/workspace"}}'
 request4=$(create_request "$session" "$run_id-request-4" "$body")
 wait_request "$session" "$request4" running
 node3=$(active_node)
@@ -421,7 +334,7 @@ instance3=$(instance_from_node "$node3")
 assert_instance_identity "$instance3"
 wait_request "$session" "$request4"
 attempt4=$(request_attempt "$session" "$request4")
-stream_contains_request_output "$session" "$forced_stream_cursor" "$attempt4" "$forced_marker" || { echo 'forced-drain marker missing from the replacement request output' >&2; exit 1; }
+stream_contains_request_output "$session" "$forced_stream_cursor" "$request4" "$forced_marker" || { echo 'forced-drain marker missing from the replacement request output' >&2; exit 1; }
 
 echo '[8/9] verifying new checkpoint objects use the exact KMS key and final scale-to-zero'
 list_checkpoint_keys >"$temporary_dir/checkpoint-keys-after"

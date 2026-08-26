@@ -65,14 +65,16 @@ termination hook.
 
 `control_plane_url` is persisted in EC2 launch-template user data. Do not set
 it to the generated NLB hostname: that identity can change when the Service is
-recreated. Create an organization-owned private Route 53 record, such as
-`node-api.ampule.internal`, as an alias to the chart's internal NLB. Issue the
+recreated. Choose an organization-owned private DNS name, such as
+`node-api.ampule.internal`, before applying Terraform. Issue the
 node API certificate with that DNS name in its SAN, set
 `control_plane_url = "https://node-api.ampule.internal"`, and put the issuing
 CA in both `node_api_ca_pem_path` and `ampule-node-api-tls`'s certificate
-chain. Resolve and connect to this name from every execution subnet before
-building the launch template. The NLB must remain internal and expose only
-TCP/443 to the node API target port.
+chain. The launch template can reference this name before its DNS record
+exists: the ASG remains at zero capacity. After installing the chart in step 6,
+create a private Route 53 alias to the chart's internal NLB and verify DNS/TLS
+connectivity before enabling the execution pool. The NLB must remain internal
+and expose only TCP/443 to the node API target port.
 
 ## 5. Materialize Kubernetes configuration
 
@@ -119,7 +121,16 @@ helm --kube-context "$KUBE_CONTEXT" upgrade --install ampule deploy/helm/ampule 
   --set operator.repository="$OPERATOR_REPOSITORY" \
   --set operator.digest="$OPERATOR_DIGEST" \
   --wait --timeout 10m
+```
 
+The chart now creates the internal NLB. Create the private DNS alias described
+in step 4. Resolve the stable name and verify the certificate and HTTPS
+connection from every execution subnet using an approved in-VPC diagnostic
+path. Do not enable the pool or submit requests until this check passes.
+
+Then enable reconciliation for the execution pool:
+
+```sh
 terraform -chdir=deploy/terraform/examples/existing-eks \
   output -raw execution_pool_manifest_yaml | \
   kubectl --context "$KUBE_CONTEXT" apply -f -
@@ -186,11 +197,12 @@ different EC2 instance, and a busy externally terminated host held in
 only after the request and checkpoint finish, and restore the checkpoint on a
 replacement.
 
-On failure, the script pauses the proof session when possible, restores the
-single operator replica, and gives the operator a bounded chance to reconcile
-through its exact-instance fences. It never issues a generic desired-capacity
-decrease, because that could select another busy host. The script preserves
-non-secret diagnostics in a mode-0700 directory and prints exact inspection
+On failure after session creation, the script pauses only the session it
+created when possible, then gives the existing operator a bounded chance to
+reconcile through its exact-instance fences. A failed preflight does not change
+any session, operator replicas, or fleet capacity. Cleanup never issues a
+generic desired-capacity decrease, because that could select another busy host.
+The script preserves non-secret diagnostics in a mode-0700 directory and prints exact inspection
 and emergency termination commands. Scale-in protection and retained instances
 can prevent automatic cleanup. Inspect the saved ASG, lifecycle-hook,
 ExecutionPool, and pod evidence before running any printed termination command.

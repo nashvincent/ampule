@@ -2,7 +2,10 @@
 set -eu
 
 script=scripts/verify-aws-production.sh
+helpers=scripts/lib/aws-proof.sh
 sh -n "$script"
+sh -n "$helpers"
+python3 -m unittest -v scripts/test_aws_proof.py
 
 temporary_dir=$(mktemp -d)
 trap 'rm -rf -- "$temporary_dir"' EXIT HUP INT TERM
@@ -13,7 +16,7 @@ fi
 grep -F 'AMPULE_AWS_PROOF_CONFIRM=terminate-ephemeral-ampule-instances' "$temporary_dir/err" >/dev/null
 
 require_text() {
-	grep -F "$1" "$script" >/dev/null || {
+	grep -F "$1" "$script" "$helpers" >/dev/null || {
 		echo "AWS proof is missing fail-closed contract text: $1" >&2
 		exit 1
 	}
@@ -37,7 +40,9 @@ require_text '.CpuOptions.NestedVirtualization == "enabled"'
 require_text 'checkpoint-keys-new'
 require_text 'diagnostics preserved at:'
 require_text 'stream_contains_request_output'
-if grep -F 'autoscaling set-desired-capacity' "$script" >/dev/null; then
+require_text 'stream_contains_request_output "$session" "$cold_stream_cursor" "$request2"'
+require_text 'stream_contains_request_output "$session" "$forced_stream_cursor" "$request4"'
+if grep -F 'autoscaling set-desired-capacity' "$script" "$helpers" >/dev/null; then
 	echo 'AWS proof failure cleanup must not issue a generic desired-capacity decrease' >&2
 	exit 1
 fi
