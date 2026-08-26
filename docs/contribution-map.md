@@ -21,11 +21,14 @@ When work lands, clear the owner, update
 | --- | --- | --- | --- | --- | --- | --- |
 | Authenticated AWS node enrollment | LANDED | — | Verified private node-control foundation | AWS challenge verifier and fleet admission | Challenge-bound instance-role proof; pool derived from expected ASG; replay, stale, and forged callers rejected; real TLS node proof remains an AWS release gate | `.pi/skills/verify-node-security/SKILL.md`; fake AWS failure matrix; ephemeral EC2 enrollment proof |
 | AWS execution-pool operator foundation | LANDED | — | Metrics/demand API and authenticated nodes | execution-pool operator, CRD, operator API, exact ASG adapter | Zero-to-one planning; max cap; durable delayed retirement; targeted termination; failed-boot replacement; partial-failure and crash-recovery tests | `.pi/skills/verify-execution-pool-operator/SKILL.md`; fake AWS matrix; real PostgreSQL recovery suite; local Firecracker/security smokes |
-| Execution-host AMI | IN PROGRESS | Codex /root, `feat/aws-production-package`, 2026-08-23 | AWS operator and enrollment contracts | Packer, systemd, firewall, pinned assets | `/dev/kvm` probe; no inbound path; checksums and SBOM; exact execution profile | Packaging and execution-node skills; ephemeral EC2 boot test |
-| AWS infrastructure module | IN PROGRESS | Codex /root, `feat/aws-production-package`, 2026-08-23 | AWS operator and enrollment contracts | Terraform/OpenTofu and AWS Helm values | Existing EKS/VPC input; ASG, IAM, S3/KMS, RDS, endpoints; least-privilege policy tests | `terraform validate`; policy tests; Helm AWS render; ephemeral AWS proof |
-| AWS operator release gate | BLOCKED | Unclaimed | Execution-host AMI and AWS infrastructure module | ASG lifecycle hook, EKS workload identity, private TLS, ephemeral proof | Forced scale-in cannot bypass drain; zero-to-one and drain-to-zero on real EC2; cold restore on a different host | `.pi/skills/verify-execution-pool-operator/SKILL.md`; ephemeral AWS end-to-end proof |
+| Execution-host AMI package | LANDED | — | AWS operator and enrollment contracts | `deploy/aws/ami`, runtime units, jailer helper | Pinned assets; secretless boot; KVM preflight; jailed process cleanup; checksums/SBOM/provenance contract | `.pi/skills/verify-aws-production-package/SKILL.md`; `make aws-package-check`; actual AMI build remains a release gate |
+| AWS infrastructure and lifecycle package | LANDED | — | AWS operator and enrollment contracts | Terraform, AWS Helm, lifecycle reconciliation | Exact IAM/storage/fleet identities; private TLS; bounded durable lifecycle operations; retention and fenced cleanup | AWS-package and operator skills; Terraform mocks; Helm renders; lifecycle races |
+| Final package integration and context | LANDED | — | Package review fixes | README, context docs, final verification | Independent findings resolved; local regressions pass; unrun AWS gate explicit | `make aws-package-check`; local smokes; `make context-check` |
+| AWS runtime release gate | BLOCKED | Unclaimed; no authorized account available | Built AMI, package, disposable account | AMI build/release pipeline and `scripts/verify-aws-production.sh` | Real jailed KVM, enrollment/TLS/IAM, zero-to-one, drain-to-zero, retained forced termination, distinct-host checkpoint restore; record exact release identities | `.pi/skills/verify-aws-production-package/SKILL.md`; `docs/aws-production-runbook.md` |
 | Codex harness adapter | PLANNED | Unclaimed | Stable guest supervisor adapter seam | guest supervisor, guest packaging, harness contract tests | Headless native stream; durable native session state; second microVM resumes full history; no guest credential | New harness skill modeled on Pi and Claude; two-attempt real Firecracker smoke |
 | Real gateway compatibility | PLANNED | Unclaimed | Organization supplies test gateway | relay integration fixtures and deployment docs | Claude and Pi streams pass unchanged through a real gateway; credentials stay node-side | `.pi/skills/verify-model-relay/SKILL.md`; secret scan; opt-in integration test |
+| Tenant authentication/admission design | PLANNED | Unclaimed | Explicit identity-provider choice | public API auth, session ownership, admission ADR | Cross-tenant access rejected before mutation; bounded admission; no model-gateway expansion | Control-plane skill; auth failure matrix; real PostgreSQL isolation tests |
+| Remote checkpoint retention | PLANNED | Unclaimed | Approved retention/reference policy | checkpoint metadata, object-store GC | No live restore reference deleted; concurrent commit/GC safe; deletion recoverable and audited | Portable-checkpoint skill; race/failure tests; isolated object-store proof |
 
 ## File ownership boundaries
 
@@ -36,7 +39,7 @@ When work lands, clear the owner, update
   adapters.
 - Artifact storage: `internal/checkpointartifact` and checkpoint store config.
 - Model access: `internal/modelaccess`, `internal/modelrelay`, and relay config.
-- Infrastructure: operator, Helm, future AWS module, and future AMI pipeline.
+- Infrastructure: operator, Helm, Terraform modules, and AMI pipeline.
 - Project context: `CLAUDE.md`, `docs/*.md`, ADRs, and context verification.
 
 A change can cross boundaries when its acceptance proof requires it. Name one
@@ -50,6 +53,7 @@ coordinating owner and list all affected skills in the claim.
 | Firecracker node, VSOCK, fencing, drain | `.pi/skills/verify-execution-node/SKILL.md` |
 | Private node authentication and AWS enrollment | `.pi/skills/verify-node-security/SKILL.md` |
 | ExecutionPool planner, operator, retirement, and ASG boundary | `.pi/skills/verify-execution-pool-operator/SKILL.md` |
+| AWS Terraform, Helm profile, AMI, jailer, and release proof | `.pi/skills/verify-aws-production-package/SKILL.md` |
 | Guest image and pinned harness binaries | `.pi/skills/verify-packaging/SKILL.md` |
 | Pi | `.pi/skills/verify-pi-harness/SKILL.md` |
 | Claude Code | `.pi/skills/verify-claude-code-harness/SKILL.md` |

@@ -49,8 +49,10 @@ An executed request has two terminal phases:
 2. The node stops Firecracker, uploads the immutable blob and manifest, and
    atomically commits the checkpoint in PostgreSQL.
 
-The request becomes terminal only after phase 2. A failed or lost upload does
-not replace the prior committed checkpoint.
+Successful completion requires phase 2. Normal exited-process finalization
+also waits for that commit. Infrastructure loss or checkpoint failure can
+terminalize a request as failed without a new checkpoint; neither replaces
+the prior committed restore point.
 
 ## Control plane and data plane
 
@@ -70,21 +72,24 @@ normalization. No Kubernetes custom resource exists for a session or microVM.
 `ExecutionPool` is slow infrastructure configuration. For the AWS provider,
 the operator reads one fresh PostgreSQL demand snapshot, authenticated node
 inventory, server-owned fleet identity, and exact ASG observation per pass. A
-pure planner returns the next durable status and at most one external action.
-The operator writes that status with Kubernetes UID and resource-version
-preconditions before applying the action.
+pure capacity planner returns the next durable status and at most one ordinary
+scaling action. A separate lifecycle planner can return a bounded batch of
+exact-target operations. The operator writes status with Kubernetes UID and
+resource-version preconditions before applying either kind of action.
 
 Scale-out can only raise an absolute ASG desired capacity. Scale-in is a
 write-ahead operation bound to one node ID, incarnation, and EC2 instance. It
 retires the incarnation, waits for active work to finish, marks it offline,
 and then uses targeted instance termination. A permanent retirement tombstone
 fences replacement incarnations. Operational inventory includes live nodes
-and, when needed, the one exact offline recovery target; unrelated historical
-tombstones cannot crowd out current fleet evidence.
+and batched exact offline recovery targets; unrelated historical tombstones
+cannot crowd out lifecycle recovery evidence.
 
 The controller replaces an InService instance that fails to register after a
-bounded grace period without reducing desired capacity. It holds on stale,
-truncated, mismatched, or unverifiable evidence. A pool-specification change
+bounded grace period without reducing desired capacity. Ordinary scaling
+holds on stale, truncated, mismatched, or unverifiable evidence. Independently
+verified exact-target lifecycle recovery can continue when generic demand or
+inventory cannot support a capacity decision. A pool-specification change
 cannot resume an operation recorded under an older generation.
 
 The control-plane process has three non-overlapping handlers. The public
@@ -106,6 +111,29 @@ constrained request, then uses its own AWS identity to inspect EC2 and Auto
 Scaling. Account, region, instance, ASG, AMI, health, and optional immutable
 launch-template revision determine the canonical node ID and execution pool.
 Caller-supplied node and pool fields are only consistency checks.
+
+AWS termination hooks use a 300-second heartbeat timeout and `ABANDON` with
+retention enabled. The operator persists every exact lifecycle target before
+fencing it, heartbeats pending targets with bounded concurrency, and retains a
+host if graceful drain exceeds its deadline. A retained instance is not safe to
+terminate merely because the deadline expired: its durable registration fence,
+active work, and exact identity must still be resolved. The initial envelope is
+32 desired hosts and at most 64 observed instances/lifecycle records per pool.
+One host runs one active microVM.
+
+## AWS deployment package
+
+Terraform owns private RDS, SSE-KMS S3, Pod Identity roles, launch templates,
+and non-EKS Auto Scaling Groups. Helm owns the EKS control plane and its private
+TLS node listener. The server selects the session's default execution pool;
+public request fields cannot redirect placement to another fleet.
+
+The generic AMI contains pinned binaries and guest assets, not credentials.
+At boot, a small privileged helper prepares jailed Firecracker processes and
+proves their cgroups empty before cleanup. The node and relay run as separate
+unprivileged services; model credentials are delivered only to the relay.
+Startup rejects unresolved orphan processes before the node registers ready.
+See [ADR 0012](adr/0012-package-the-aws-execution-plane.md).
 
 ## Model access
 
@@ -183,6 +211,8 @@ uses an explicit plaintext exception. Static EC2 identity documents are not
 accepted because they are replayable. Challenge-bound AWS identity and
 server-derived fleet admission are implemented and covered by a fake-AWS
 failure matrix. AWS pool reconciliation is also fake-client and locally
-verified, but lifecycle-hook fallback and a real ASG proof remain release
-gates. The chart still fails closed outside the local profile until private TLS
-and the whole AWS package are implemented and proven on EC2.
+verified. The lifecycle-hook fallback, production Helm profile, Terraform
+modules, and AMI build are implemented with local contract tests. None has
+passed the real EC2 release proof. Static packaging checks are not proof of
+nested KVM, IAM, TLS reachability, or retention behavior on AWS. See
+[current state](current-state.md) for the acceptance boundary.

@@ -1,80 +1,67 @@
 # Roadmap
 
-This roadmap records dependency order. It does not claim implementation
-status. See [current-state.md](current-state.md) for status evidence.
+This file records dependency order, not proof of implementation. See
+[current-state.md](current-state.md) for evidence and release blockers.
 
-## Foundation dependency
+## Foundation
 
-The roadmap starts after the verified foundation recorded in
-[current-state.md](current-state.md), including the exact internal node protocol
-v1, database-backed capacity signals, bounded metrics, and checkpoint-cache
-GC. That foundation is a dependency for every milestone below.
+The dependency chain is:
 
-## Next: operational foundation
+1. Durable session/request lifecycle and raw-process microVM execution.
+2. Native Pi and Claude Code adapters.
+3. Simple credential-injecting node relay.
+4. Portable content-addressed workspace checkpoints.
+5. Exact execution profiles, incarnation fencing, and cross-node restore.
+6. Database-backed capacity signals, metrics, and bounded local caches.
+7. Authenticated private node control.
+8. Exact-target AWS pool reconciliation and termination retention.
+9. AWS AMI, Terraform, Helm, and guarded release-proof package.
 
-### 8. Authenticated node control plane
+The current implementation and verification boundary for each layer is in
+[current state](current-state.md). Do not rebuild these layers from this list.
 
-Dependencies: verified foundation.
+## Next release gate: real AWS acceptance
 
-- Separate the private node listener from the public session API.
-- Issue a short-lived, single-use enrollment challenge.
-- Verify a challenge-bound SigV4 STS proof from the EC2 instance identity role.
-- Derive node, account, region, Auto Scaling Group, AMI, and pool admission
-  from server-side AWS state; never trust the requested pool by itself.
-- Issue and rotate a credential bound to node, pool, and incarnation.
-- Require TLS plus the bound short-lived credential on every node call.
+Depends on the packaged foundation and an explicitly authorized disposable AWS
+account. This gate is deferred while no account is available.
 
-This is a production security gate.
+1. Build pinned x86_64 release assets and the execution-host AMI; publish signed
+   checksums, SBOM, and provenance.
+2. Provision the existing-EKS composition at zero execution capacity.
+3. Establish private TLS/DNS, Pod Identity, database credentials, and model
+   route credentials without secrets in guests or user data.
+4. Run the guarded proof: zero-to-one, jailed microVM execution, S3/KMS
+   checkpoint, drain-to-zero, different-host cold restore, forced termination
+   heartbeat/retention, safe retained cleanup, and replacement restore.
+5. Record exact release identities and evidence; only then change AWS support
+   from implemented to runtime-verified.
 
-### 9. AWS execution-pool operator
+Follow [the runbook](aws-production-runbook.md). Do not bypass this gate with
+mock-provider results or attempt to find ambient AWS credentials.
 
-Dependencies: milestones 7 and 8.
+## Independent work while AWS is deferred
 
-- Extend `ExecutionPool` for one externally provisioned EC2 Auto Scaling Group.
-- Scale from durable queued demand, including zero to one.
-- Match architecture and execution profile before placement.
-- Persist an exact node, incarnation, and instance operation before drain and
-  targeted termination.
-- Replace failed-to-register instances without reducing desired capacity.
-- Authenticate the operator and compare CR identity with the server-owned
-  fleet catalog before AWS access.
-- Use lifecycle hooks as a forced scale-in fallback.
-- Publish desired, registered, ready, busy, draining, and queued status.
-- Add leader election before allowing more than one operator replica.
+These are separate bounded workstreams; choose a contribution-map item.
 
-The operator must not provision VPCs, IAM, or AMIs. Infrastructure as code owns
-those resources.
-
-### 10. AWS production package
-
-Dependencies: milestone 9.
-
-- Build a pinned execution-host AMI with Firecracker, the node agent, relay,
-  guest assets, firewall, systemd units, checksums, and an SBOM.
-- Add Terraform or OpenTofu for ASG, launch template, IAM, S3/KMS, RDS, network
-  policy, and EKS integration.
-- Add a production Helm profile with external PostgreSQL and S3, private node
-  service, TLS, workload identity, image digests, and availability policy.
-- Run an ephemeral AWS proof: scale from zero, checkpoint, drain to zero, start
-  a different EC2 node, and restore.
-
-## Product expansion after the AWS proof
-
-- Codex harness adapter.
-- Real-gateway compatibility suites for supported native protocols.
-- Request-time approvals, PTY input, and binary WebSocket transport.
-- Tenant identity, admission limits, retention, quotas, and audit integration.
-- Session fork from a committed checkpoint with fresh identities and relay
-  bindings.
+1. Real-gateway compatibility for existing Claude/Pi protocols. Depends on an
+   organization-provided test endpoint and authorized credentials.
+2. Codex harness adapter. Depends on the versioned supervisor seam, durable
+   native state, and a two-attempt Firecracker proof.
+3. Tenant authentication and admission contract. Depends on a chosen identity
+   integration; keep model policy and broad usage accounting in the gateway.
+4. Remote checkpoint retention and garbage collection. Depends on a durable
+   reference policy that cannot delete a live restore point.
+5. Request-time approvals, PTY input, and binary transport. Depends on explicit
+   harness requirements, not a normalized event abstraction.
 
 ## Optimize only after measurement
 
-- Sparse-extent zstd workspace encoding.
-- Parallel guest preparation and workspace restore.
-- Cache-aware placement.
-- Sealed changed-block layers and incremental checkpoints.
-- Warm infrastructure pools.
-- RAM or CPU snapshots for mid-request resume.
+- Sparse-extent encoding and sealed changed-block checkpoint layers.
+- Parallel guest preparation/restore and cache-aware placement.
+- Multiple isolated slots per host and operator leader election.
+- Warm infrastructure plumbing and artifact distribution.
+- Session fork with fresh identity/relay bindings.
+- RAM/CPU snapshots only for a measured mid-request continuation use case.
 
-Do not implement RAM snapshots or a generic VM API to avoid measured work in
-the ordered milestones.
+Keep `AgentSession` as the public resource. Do not add an Ampule model gateway,
+generic VM API, or per-session CRD as an optimization shortcut.

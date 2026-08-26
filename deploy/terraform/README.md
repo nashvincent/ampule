@@ -6,7 +6,7 @@ separate, scale-to-zero Auto Scaling Group and never join Kubernetes.
 
 ```text
 existing EKS cluster                  private EC2 fleet
-  session-api  ── private TLS ──────> execution host
+  session-api  <── private TLS ───── execution host
   pool operator ── exact ASG API ───> C8i + nested KVM
        │                                      │
        └── private Multi-AZ RDS       SSE-KMS S3 checkpoints
@@ -60,7 +60,8 @@ Then:
    reads either password into state. The runtime login owns its schema because
    session-api applies versioned migrations at startup.
 2. Merge the `helm_values` output into Ampule's AWS Helm profile. It contains
-   only the exact Pod Identity service-account names consumed by the chart.
+   the exact Pod Identity service-account names and server-owned default pool
+   consumed by the chart.
 3. Create the configured fleet-catalog ConfigMap from `fleet_catalog_json`
    unchanged and mount it in `session-api`.
 4. Install or upgrade the chart CRD, then apply
@@ -91,13 +92,10 @@ and never enter Terraform configuration or state.
   checkpoint bucket, its KMS key, and explicitly supplied credential secrets.
   Lifecycle hook control stays in the central operator role.
 
-Run the module contracts without AWS credentials:
+From the repository root, run the module contracts without AWS credentials:
 
 ```sh
-terraform -chdir=modules/aws-foundation init -backend=false
-terraform -chdir=modules/aws-foundation test
-terraform -chdir=modules/execution-pool init -backend=false
-terraform -chdir=modules/execution-pool test
+./scripts/verify-terraform.sh
 ```
 
 Mock-provider tests prove plan-time invariants. They do not replace the

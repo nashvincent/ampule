@@ -54,9 +54,9 @@ bootstrap-credential delivery.
    tests must cover strict STS request parsing, redirects, caller ARN, EC2 and
    Auto Scaling mismatches, policy revision, and upstream failures.
 
-4. Run `make helm-check`. It must render the explicit local profile and prove
-   that disabling it fails closed until the complete AWS TLS deployment
-   profile exists.
+4. Run `make helm-check`. It must render the explicit local profile and the
+   complete AWS TLS profile, while rejecting incomplete production settings
+   and any production use of the local bootstrap/plaintext exception.
 
 5. Deploy the local chart and node, then run `make node-security-smoke`. The
    verifier deliberately restarts an idle Lima node, so do not run it while a

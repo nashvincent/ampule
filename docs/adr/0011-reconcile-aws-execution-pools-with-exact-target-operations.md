@@ -24,9 +24,10 @@ catalog before the operator reads or mutates AWS.
 
 Reconciliation uses a pure planner. Each pass receives one fresh PostgreSQL
 demand snapshot, authenticated operational node inventory, the current CR
-status, and freshly validated ASG and EC2 evidence. It returns updated status
-and at most one action. The controller writes status using the CR UID and
-resource version before any external mutation.
+status, and freshly validated ASG and EC2 evidence. The ordinary capacity
+planner returns updated status and at most one scaling action; the lifecycle
+planner can return a bounded batch of exact-target operations. The controller
+writes status using the CR UID and resource version before external mutation.
 
 Scale-out may only set an absolute desired capacity greater than or equal to
 the observed value. Scale-in records a write-ahead operation containing the
@@ -47,7 +48,7 @@ change permanently holds an operation created under an older CR generation.
 Retirement applies to the stable node identity, not only one process. A future
 incarnation of that node cannot register ready. Offline tombstones remain
 durable, but reconciliation inventory returns only live operational nodes plus
-the exact offline operation target requested by the controller. This retains
+batched exact offline operation targets requested by the controller. This retains
 crash recovery without allowing historical fleet churn to truncate current
 inventory.
 
@@ -62,15 +63,32 @@ Secret rotation does not require a coordinated restart. The deployment runs
 exactly one replica until leader election provides exclusive mutation
 authority.
 
+The termination hook uses a 300-second heartbeat timeout, default `ABANDON`,
+and an ASG retention policy. Every observed termination gets a durable exact
+operation. Up to eight validated lifecycle mutations run concurrently so one
+slow target does not consume the whole heartbeat window. The initial contract
+caps desired capacity at 32 and observed instances/lifecycle records at 64.
+The second generation allowance accounts for retained hosts and replacements;
+larger evidence sets fail closed instead of overflowing Kubernetes status.
+
+The graceful-drain deadline is not permission to kill a busy host. On expiry,
+the operator abandons the hook so AWS retains the instance. Retained recovery
+must successfully establish the idempotent registration/drain fence even if
+the original fence failed before the deadline. Only fresh exact evidence of
+safe completion permits cleanup. Lost acknowledgements are retryable, not
+proof that a fence or termination succeeded.
+
 ## Consequences
 
 - Controller restart and acknowledgement loss retry an exact operation rather
   than selecting a new victim.
-- Stale demand, incomplete inventory, fleet-policy mismatch, AWS evidence
-  mismatch, or Kubernetes status conflict holds capacity without mutation.
+- Stale demand or incomplete generic inventory holds ordinary capacity
+  decisions. Independently verified exact-target lifecycle recovery can still
+  proceed. Fleet-policy mismatch, invalid target evidence, or Kubernetes
+  status conflict prevents the affected mutation.
 - Scale-in can be slower than a generic ASG decrease because safe drain and
   durable fences take priority over utilization.
 - Infrastructure as code must enable new-instance scale-in protection and
   preserve the exact ownership and launch-template identities.
-- ASG lifecycle-hook fallback for forced external scale-in is not implemented.
-  It and a real ephemeral EC2 proof remain production release gates.
+- Lifecycle-hook fallback is implemented and covered by fake-client/race
+  tests. Its behavior on a real ASG remains an unrun production release gate.

@@ -31,8 +31,11 @@ make aws-package-check
 This runs the full project gates, fail-closed Helm rendering, AMI/package
 checks, lifecycle and jailer race tests, and Terraform format, validation, and
 mock-provider tests. It also runs `scripts/verify-aws-proof-contract.sh`, which
-fails if the destructive proof loses its explicit identity, retention, KMS,
-image-digest, or diagnostics guards. `scripts/verify-terraform.sh` uses Terraform 1.13.5 from
+checks explicit identity, retention, KMS, image-digest, and diagnostics guards,
+then runs offline behavioral fixtures for real EC2/ASG response shapes, native
+request IDs, terminal-state polling, and mutation-free preflight failures.
+These fixtures cannot invoke AWS, Kubernetes, or HTTP clients.
+`scripts/verify-terraform.sh` uses Terraform 1.13.5 from
 `PATH`, or the `hashicorp/terraform:1.13.5` Docker image without mounting AWS
 credentials.
 

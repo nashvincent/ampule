@@ -16,9 +16,11 @@ Outputs are deliberately coupled:
   `session-api`.
 - `execution_pool_manifest_yaml` contains the identical ASG, launch-template,
   and catalog revision for the operator.
-- `fleet_catalog_json` carries the exact catalog JSON; it does not contain
-  secrets. Create the chart's fleet-catalog ConfigMap from this output without
-  rewriting it.
+- `helm_values` selects the same server-owned default pool for new sessions.
+
+The fleet catalog contains no secrets. Create the chart's fleet-catalog
+ConfigMap from its output without rewriting it. The initial module envelope is
+32 desired hosts with up to 64 observed instances during retention/replacement.
 
 Do not edit or independently regenerate one of these artifacts. Their exact
 identity match is the guard against a CR redirecting the operator to an

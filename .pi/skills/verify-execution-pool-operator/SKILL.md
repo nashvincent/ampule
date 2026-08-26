@@ -62,8 +62,14 @@ files under `crds/` for an existing release.
 - Planner and controller tests cover status-before-action, crash/retry phases,
   spec-change holds, demand recovery, registration grace, and exact-target
   termination.
-- More than 500 unrelated historical tombstones cannot truncate operational
-  inventory; the current exact offline recovery target remains visible.
+- More than 500 unrelated historical tombstones cannot crowd out batched exact
+  offline recovery targets. Truncated generic inventory cannot authorize
+  ordinary scaling or prevent independently verified lifecycle recovery.
+- The first AWS envelope rejects more than 32 desired hosts or 64 observed
+  instances/lifecycle records. Concurrent heartbeats retain exact per-target
+  validation and durable write-ahead status.
+- Deadline expiry never substitutes for successful fencing. Retained cleanup
+  re-establishes the idempotent fence after failed or lost acknowledgements.
 - An already-offline target stays offline when its retirement tombstone is
   added.
 - Missing, stale, truncated, mismatched, or unverifiable evidence holds

@@ -4,8 +4,9 @@ Ampule is a self-hosted execution plane for durable agent sessions. It runs Pi,
 Claude Code, and custom Linux processes in disposable Firecracker microVMs
 inside infrastructure that you own.
 
-> **Project status:** early and local-development only. Ampule has a verified
-> multi-node prototype, but it is not ready for production or untrusted users.
+> **Project status:** early. The local multi-node prototype is verified. AWS
+> packaging is implemented and checked locally, but has not been deployed or
+> tested on AWS. Do not use it for production or untrusted users.
 
 ## Why Ampule
 
@@ -38,8 +39,9 @@ Attempt-bound relay -> organization LLM gateway or provider
 ```
 
 The public resource is an `AgentSession`. Each `Request` gets a fresh
-`ExecutionAttempt` microVM. A request becomes terminal only after Ampule has
-committed its workspace checkpoint.
+`ExecutionAttempt` microVM. Successful completion requires a committed workspace
+checkpoint. Infrastructure loss or checkpoint failure preserves the previous
+restore point.
 
 See [product](docs/product.md), [architecture](docs/architecture.md), and
 [current state](docs/current-state.md) for the maintained contract and
@@ -57,6 +59,10 @@ implementation status.
 - Bounded node-local checkpoint caches with repairable cold misses
 - Attempt-bound model access without upstream credentials in the guest
 - Local Kubernetes control plane with PostgreSQL and MinIO
+
+An AWS package adds an existing-EKS Helm profile, Terraform modules, a pinned
+execution-host AMI build, and a guarded EC2 release proof. Its runtime acceptance
+gate is still unrun; see the [AWS runbook](docs/aws-production-runbook.md).
 
 The [current-state document](docs/current-state.md) lists verification evidence
 and production blockers. The [roadmap](docs/roadmap.md) records dependency
@@ -101,9 +107,10 @@ also require an ADR under [`docs/adr`](docs/adr).
 
 ## Security
 
-Do not deploy the current build as a production security boundary. In
-particular, the internal node API does not yet have cryptographic enrollment or
-mTLS. See [production blockers](docs/current-state.md#production-blockers).
+Do not deploy the current build as a production security boundary. Node
+authentication and private TLS are implemented, but the AWS trust boundary has
+not been runtime-verified. Tenant authentication and admission policy are also
+unfinished. See [production blockers](docs/current-state.md#production-blockers).
 
 Please report security issues privately to the maintainer instead of opening a
 public issue.
