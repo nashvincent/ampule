@@ -1,6 +1,7 @@
 package executionpool
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -81,6 +82,9 @@ func TestTerminationDeadlineAbandonsThenCleansExactRetainedInstance(t *testing.T
 	retained := wait
 	retained.LifecycleState = "Terminating:Retained"
 	plan = BuildTerminationPlan(now.Add(time.Second), spec, []Node{node}, []ASGInstance{retained}, operations)
+	assertTerminationAction[FenceTermination](t, onlyTerminationAction(t, plan))
+	operations = TerminationActionSucceeded(plan.Operations, onlyTerminationAction(t, plan))
+	plan = BuildTerminationPlan(now.Add(2*time.Second), spec, []Node{node}, []ASGInstance{retained}, operations)
 	if len(plan.Actions) != 0 {
 		t.Fatalf("busy retained node was cleaned up: %T", plan.Actions[0])
 	}
@@ -97,6 +101,55 @@ func TestTerminationDeadlineAbandonsThenCleansExactRetainedInstance(t *testing.T
 	cleanup := assertTerminationAction[TerminateRetained](t, onlyTerminationAction(t, plan))
 	if cleanup.InstanceID != retained.InstanceID {
 		t.Fatalf("cleanup = %+v", cleanup)
+	}
+}
+
+func TestDeadlineBeforeSuccessfulFenceRequiresRetainedRefence(t *testing.T) {
+	for _, registered := range []bool{false, true} {
+		for _, acknowledged := range []bool{false, true} {
+			t.Run(fmt.Sprintf("registered=%t/abandon_acknowledged=%t", registered, acknowledged), func(t *testing.T) {
+				now := time.Now().UTC()
+				spec := baseInput().Spec
+				instance := ASGInstance{InstanceID: "i-0123456789abcdef0", LifecycleState: "Terminating:Wait"}
+				node := Node{ID: canonicalAWSNodeID(spec.AWSGroup, instance.InstanceID), Incarnation: "ninc-a", InstanceID: instance.InstanceID, State: NodeBusy, Active: 1}
+				var nodes []Node
+				if registered {
+					nodes = []Node{node}
+				}
+				plan := BuildTerminationPlan(now, spec, nodes, []ASGInstance{instance}, nil)
+				assertTerminationAction[FenceTermination](t, onlyTerminationAction(t, plan))
+				// The first fence fails. Its pending WAL, not an acknowledged fence,
+				// is what survives until the deadline.
+				deadline := plan.Operations[0].Deadline
+				plan = BuildTerminationPlan(deadline, spec, nodes, []ASGInstance{instance}, plan.Operations)
+				abandon := assertTerminationAction[CompleteTermination](t, onlyTerminationAction(t, plan))
+				if !abandon.Abandon {
+					t.Fatal("unfenced instance was continued instead of retained")
+				}
+				operations := plan.Operations
+				if acknowledged {
+					operations = TerminationActionSucceeded(operations, abandon)
+				}
+				instance.LifecycleState = "Terminating:Retained"
+				plan = BuildTerminationPlan(deadline.Add(time.Second), spec, nodes, []ASGInstance{instance}, operations)
+				fence := assertTerminationAction[FenceTermination](t, onlyTerminationAction(t, plan))
+				if fence.NodeID != node.ID || fence.InstanceID != instance.InstanceID || fence.Pool != spec.Name || plan.Operations[0].Phase != TerminationFencePending {
+					t.Fatalf("retained fence lost exact target or pending WAL: %+v", plan)
+				}
+				// Another failed fence cannot authorize retained cleanup.
+				plan = BuildTerminationPlan(deadline.Add(2*time.Second), spec, nodes, []ASGInstance{instance}, plan.Operations)
+				assertTerminationAction[FenceTermination](t, onlyTerminationAction(t, plan))
+				operations = TerminationActionSucceeded(plan.Operations, onlyTerminationAction(t, plan))
+				plan = BuildTerminationPlan(deadline.Add(3*time.Second), spec, nodes, []ASGInstance{instance}, operations)
+				if registered {
+					if len(plan.Actions) != 0 {
+						t.Fatalf("busy registered instance was terminated: %+v", plan.Actions)
+					}
+				} else {
+					assertTerminationAction[TerminateRetained](t, onlyTerminationAction(t, plan))
+				}
+			})
+		}
 	}
 }
 

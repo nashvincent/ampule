@@ -165,7 +165,12 @@ func planOneTermination(now time.Time, spec PoolSpec, nodes []Node, instance ASG
 }
 
 func planRetainedTermination(spec PoolSpec, nodes []Node, op TerminationLifecycleOperation) (TerminationLifecycleOperation, TerminationAction) {
-	if op.Phase == TerminationFencePending {
+	if op.Phase == TerminationFencePending || op.Phase == TerminationAbandonPending || op.Phase == TerminationAbandonIssued {
+		// The deadline can abandon a hook before the first successful fence, or
+		// before its acknowledgement was persisted. Abandonment therefore proves
+		// retention only, not that registration and placement are fenced. Repeat
+		// the exact idempotent fence and persist its success before cleanup.
+		op.Phase = TerminationFencePending
 		return op, FenceTermination{NodeID: op.NodeID, Incarnation: op.Incarnation, Pool: spec.Name, InstanceID: op.InstanceID}
 	}
 	if op.Phase == TerminationRetainedTerminateIssued {

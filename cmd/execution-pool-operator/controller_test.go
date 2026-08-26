@@ -77,6 +77,7 @@ type fakeCapacityAPI struct {
 	inventory     capacity.NodeInventory
 	policy        capacity.AWSFleetPolicyIdentity
 	policyErr     error
+	actionErr     error
 	actions       []capacity.NodeActionRequest
 	targets       [][]capacity.NodeInventoryTarget
 	events        *[]string
@@ -105,7 +106,7 @@ func (f *fakeCapacityAPI) nodeAction(_ context.Context, action capacity.NodeActi
 	if f.events != nil {
 		*f.events = append(*f.events, "node:"+string(action.Action))
 	}
-	return nil
+	return f.actionErr
 }
 
 type fakeASGAPI struct {
@@ -239,6 +240,78 @@ func TestTerminationStatusConflictPreventsFenceMutation(t *testing.T) {
 	}
 	if len(cap.actions) != 0 || len(asg.heartbeats) != 0 || len(asg.completions) != 0 || len(asg.retainedTerminations) != 0 {
 		t.Fatal("external mutation occurred before lifecycle status was durable")
+	}
+}
+
+func TestFailedFenceRecoversAfterDeadlineAndRetention(t *testing.T) {
+	for _, registered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("registered=%t", registered), func(t *testing.T) {
+			now := time.Now().UTC()
+			pool := awsPool("pool-a")
+			pool.Status.ObservedGeneration = pool.Metadata.Generation
+			instanceID := "i-0123456789abcdef0"
+			nodeID := "aws/aws/123456789012/us-east-1/" + instanceID
+			events := []string{}
+			kube := &fakePoolStore{events: &events}
+			cap := &fakeCapacityAPI{snapshotValue: capacity.Snapshot{GeneratedAt: now}, actionErr: errors.New("fence unavailable"), events: &events}
+			if registered {
+				cap.inventory.Items = []capacity.NodeInventoryItem{{
+					NodeID: nodeID, IncarnationID: "ninc-a", Pool: "pool-a", State: "busy", Active: true,
+					ProfileRevision: testProfile, RegisteredAt: now.Add(-time.Hour), LastHeartbeatAt: now,
+				}}
+			}
+			asg := &fakeASGAPI{group: awsGroup(1)}
+			asg.group.Instances[0].Lifecycle = "Terminating:Wait"
+			op := testOperator(kube, cap, asg)
+			reconcile := func(wantFailure bool) {
+				t.Helper()
+				err := op.reconcilePool(context.Background(), pool, cap.snapshotValue, nil)
+				if (err != nil) != wantFailure {
+					t.Fatalf("reconcile error = %v, wantFailure = %t", err, wantFailure)
+				}
+				pool.Status = kube.patches[len(kube.patches)-1]
+			}
+			reconcile(true)
+			if pool.Status.TerminationLifecycleOperations[0].Phase != string(executionpool.TerminationFencePending) {
+				t.Fatal("failed first fence was acknowledged")
+			}
+			pool.Status.TerminationLifecycleOperations[0].DeadlineAt = now.Add(-time.Second)
+			reconcile(false)
+			if pool.Status.TerminationLifecycleOperations[0].Phase != string(executionpool.TerminationAbandonIssued) ||
+				!reflect.DeepEqual(asg.completions, []string{instanceID + ":ABANDON"}) {
+				t.Fatalf("deadline did not retain unfenced instance: %+v", pool.Status)
+			}
+			asg.group.Instances[0].Lifecycle = "Terminating:Retained"
+			reconcile(true)
+			if pool.Status.TerminationLifecycleOperations[0].Phase != string(executionpool.TerminationFencePending) || len(asg.retainedTerminations) != 0 {
+				t.Fatal("retained cleanup proceeded without a successful fence")
+			}
+			cap.actionErr = nil
+			events = nil
+			reconcile(false)
+			if !reflect.DeepEqual(events, []string{"status:fence_pending", "node:fence-termination", "status:draining"}) || len(asg.retainedTerminations) != 0 {
+				t.Fatalf("recovered fence did not preserve write-ahead ordering: %v", events)
+			}
+			if registered {
+				// A successful fence starts draining; it is not proof that active
+				// work is finished. The exact node must still drain and go offline.
+				cap.inventory.Items[0].State = "draining"
+				reconcile(false)
+				if len(asg.retainedTerminations) != 0 {
+					t.Fatal("busy fenced instance was terminated")
+				}
+				cap.inventory.Items[0].Active = false
+				reconcile(false)
+				if cap.actions[len(cap.actions)-1].Action != capacity.NodeActionOffline {
+					t.Fatal("drained exact incarnation did not transition offline")
+				}
+				cap.inventory.Items[0].State = "offline"
+			}
+			reconcile(false)
+			if !reflect.DeepEqual(asg.retainedTerminations, []string{instanceID}) {
+				t.Fatalf("safe retained cleanup = %v", asg.retainedTerminations)
+			}
+		})
 	}
 }
 
@@ -463,6 +536,13 @@ func TestAllConcurrentOfflineLifecycleTargetsAreRequestedAndCleanedUp(t *testing
 	}
 	if len(cap.targets) != 1 || !reflect.DeepEqual(cap.targets[0], wantTargets) {
 		t.Fatalf("concurrent recovery targets = %+v, want %+v", cap.targets, wantTargets)
+	}
+	if len(cap.actions) != len(instances) || len(asg.retainedTerminations) != 0 {
+		t.Fatal("abandoned instances must be re-fenced before retained cleanup")
+	}
+	kube.pools[0].Status = kube.patches[len(kube.patches)-1]
+	if err := testOperator(kube, cap, asg).reconcile(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 	sort.Strings(asg.retainedTerminations)
 	if !reflect.DeepEqual(asg.retainedTerminations, []string{"i-00000000000000001", "i-00000000000000002"}) {
