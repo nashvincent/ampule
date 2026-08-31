@@ -16,6 +16,8 @@ The dependency chain is:
 7. Authenticated private node control.
 8. Exact-target AWS pool reconciliation and termination retention.
 9. AWS AMI, Terraform, Helm, and guarded release-proof package.
+10. Replay-safe commands, bounded traffic/runtime, compatible recovery, and
+    fail-closed AWS TLS/IAM hardening.
 
 The current implementation and verification boundary for each layer is in
 [current state](current-state.md). Do not rebuild these layers from this list.
@@ -28,8 +30,9 @@ account. This gate is deferred while no account is available.
 1. Build pinned x86_64 release assets and the execution-host AMI; publish signed
    checksums, SBOM, and provenance.
 2. Provision the existing-EKS composition at zero execution capacity.
-3. Establish private TLS/DNS, Pod Identity, database credentials, and model
-   route credentials without secrets in guests or user data.
+3. Establish private TLS/DNS, Pod Identity, and verified-full database
+   credentials. Use an organization gateway with `authentication.type: none`
+   until isolated model-credential delivery exists.
 4. Run the guarded proof: zero-to-one, jailed microVM execution, S3/KMS
    checkpoint, drain-to-zero, different-host cold restore, forced termination
    heartbeat/retention, safe retained cleanup, and replacement restore.
@@ -45,13 +48,16 @@ These are separate bounded workstreams; choose a contribution-map item.
 
 1. Real-gateway compatibility for existing Claude/Pi protocols. Depends on an
    organization-provided test endpoint and authorized credentials.
-2. Codex harness adapter. Depends on the versioned supervisor seam, durable
+2. Isolated AWS model-credential delivery. It must not grant the shared host
+   role model-secret authority, expose keys to the node or guest, or proxy
+   model traffic.
+3. Codex harness adapter. Depends on the versioned supervisor seam, durable
    native state, and a two-attempt Firecracker proof.
-3. Tenant authentication and admission contract. Depends on a chosen identity
+4. Tenant authentication and admission contract. Depends on a chosen identity
    integration; keep model policy and broad usage accounting in the gateway.
-4. Remote checkpoint retention and garbage collection. Depends on a durable
+5. Remote checkpoint retention and garbage collection. Depends on a durable
    reference policy that cannot delete a live restore point.
-5. Request-time approvals, PTY input, and binary transport. Depends on explicit
+6. Request-time approvals, PTY input, and binary transport. Depends on explicit
    harness requirements, not a normalized event abstraction.
 
 ## Optimize only after measurement

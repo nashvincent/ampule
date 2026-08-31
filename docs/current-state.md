@@ -1,163 +1,170 @@
 # Current state
 
-Last updated: 2026-08-26
-Source commit: `39b6157` (`fix: verify AWS proof against real response contracts`)
+Last updated: 2026-08-31
+Source commit: `0904656` (`fix: harden execution recovery boundaries`)
 
-This is the status source of truth. **The local prototype is verified; the AWS
-package is not runtime-verified.** No AWS account is available for this
-milestone. Static checks do not establish production readiness.
+This is the status source of truth. **The local execution plane is verified;
+the AWS package is statically verified but has not run on AWS.** No AWS
+account was used for this milestone.
 
 ## VERIFIED
 
 ### Local execution plane
 
-- Durable sessions, requests, attempts, leases, and checkpoint pointers in
-  PostgreSQL; no per-session Kubernetes resources.
-- One disposable Firecracker microVM per request, versioned VSOCK control,
-  native output replay, input, cancellation, and request-boundary pause/resume.
-- Raw process, Pi 0.84.1 JSON-mode, and Claude Code 2.1.227 headless adapters.
-  Resume proofs use deterministic model mocks, not a real provider.
-- Attempt-bound node relay with credential injection, native protocol
-  pass-through, model/path restrictions, and fail-closed guest networking.
-- Content-addressed full ext4 checkpoints. Successful request completion waits
-  for its immutable blob and manifest to commit. Infrastructure loss or
-  checkpoint failure preserves the previous restore point. Restore verifies
-  digests and the exact sealed execution profile.
-- Cross-node cold restore, incarnation fencing, drain/offline states, and
-  bounded disposable node-local checkpoint caches.
-- Separate public, private-node, and cluster-operations listeners; local
-  enrollment, short-lived node authorization, and signing-key rotation.
-- Database-backed demand, bounded metrics, and the local static pool operator.
+- Durable `AgentSession`, Request, ExecutionAttempt, checkpoint, lease, and
+  replay state lives in PostgreSQL. Kubernetes stores only slow pool intent.
+- Raw process, Pi 0.84.1, and Claude Code 2.1.227 run headlessly in one
+  disposable Firecracker microVM per request.
+- Native harness JSONL passes through unchanged. Platform lifecycle records
+  share one durable, ordered session replay stream with native records.
+- Input, cancellation, pause/resume, and native harness continuation work
+  across replacement microVMs.
+- Full ext4 workspaces use immutable, content-addressed object-store blobs and
+  manifests. Restore verifies all digests and the exact execution profile.
+- Incarnation fencing, drain/offline, bounded node-local caches, and true
+  cross-node cold restore are implemented.
+- The attempt-bound relay strips guest authentication, applies route/model
+  restrictions, and keeps relay credentials out of the guest, workspace,
+  checkpoint, event stream, and process environment.
+- Node enrollment, short-lived authorization, signing-key rotation, public /
+  private / operations listener separation, and the local static pool are
+  verified.
 
-The latest local regression passed `make smoke`, `make capacity-smoke`, and
-`make node-security-smoke` on 2026-08-26. It exercised real Firecracker workspace restore, stdin,
-cancellation, replay, and pause/resume:
-
-- Session: `ses_3e4b9f691bcb4c728e61896abf4e6ce6`
-- Attempts: `att_8a3e53d7901943c0987e8fe9e7a40046`,
-  `att_ec444589ddfa44f98fdc95d47d976bc3`
-
-The rebuilt node passed `make mvp-smoke` on 2026-08-26. Its relay phase proved
-native history on the second attempt, firewall restrictions, and
-credential-absence checks (`Ampule model relay verified`):
+`make mvp-smoke` passed on 2026-08-31 with guest/supervisor v0.7.3. It proved
+raw-process lifecycle, Pi and Claude Code native continuation, relay/firewall
+isolation, credential absence, object-store cache repair, lifecycle replay
+ordering, and forced checkpoint-cache GC.
 
 | Harness | Session | Distinct attempts |
 | --- | --- | --- |
-| Raw process | `ses_23f5b9d80d4743128cd5b281c2887881` | `att_58de293b99f542928d4656a757ba37fc`, `att_c0b1ee5e411f48e8be4a486856f6a1af` |
-| Pi | `ses_0aedb6e9fb5e40b0812fcaed4caf6b20` | `att_f215744df93a47ba93a1335eca242c75`, `att_aa196c597a6f4532bbe94a3df7f7869a` |
-| Claude Code | `ses_b1a5239bb00846e8b803b9651d57d3e6` | `att_8a75fb851bfc47a68ea119e2d28e7679`, `att_10ce80f5d8544a48ab0ac4f3ec5d42fd` |
+| Raw process | `ses_cf477de45e5f41e6bd86e408e4606d26` | `att_870a4635349945ff92d4788b0726f23c`, `att_f49664aad1264ac1903a5b854d297630` |
+| Pi | `ses_9d4f3821ef93473ca56aa8b267a606bd` | `att_6298e403e1424d2fad89d95e59ebfa9a`, `att_56287af06a6944d797d8a72a68043694` |
+| Claude Code | `ses_25345a65323c4266a861328b6a24c893` | `att_763fccd959404c829aa75d860ca9852b`, `att_a28fa8fcd9f549b7b96582576b1536c0` |
 
-The continuity tokens were `AMPULE_PI_pi-verify-1787729237-72681` and
-`AMPULE_CLAUDE_claude-verify-1787729324-73640`; each native resume acknowledgement
-contained `users=2`.
+The portable-checkpoint phase used session
+`ses_e231814ccddd4e92a98787facb524b86` and committed checkpoints
+`chk_b606a88cffc94acdba5e5bf64774d8e5` and
+`chk_ee8ff967a15c41cdaae896c59b3a20a6`.
 
-The checkpoint phase printed `Ampule portable checkpoints verified`, including
-corrupt-cache repair from object storage, lifecycle ordering, credential
-absence, and forced startup cache GC:
+`make two-node-smoke` then retired node A and restored its exact remote
+checkpoint on node B, which had neither the workspace nor cache object. It
+verified placement, profile, incarnation, restore identity, checkpoint
+advance, and process cleanup:
 
-- Session: `ses_a4cc9f5b6d2d4f6fbbfa3f8317ef97f8`
-- Attempts: `att_2d65bebf0da04430903c3c5f23933bd7`,
-  `att_661aca2032b64c43a7adb0fb11564dd5`
-- Checkpoints: `chk_f9dd83de9a844df98652f87d7a3a1efa`,
-  `chk_30bd58a579e24f23b1b24041b11b201d`
-
-After the final reviewed control-plane deployment, `make two-node-lab-setup`
-and `make two-node-smoke` passed on 2026-08-26. The proof retired node A,
-restored its exact checkpoint on node B without A's workspace/cache, advanced
-the checkpoint, and printed `Ampule two-node cross-node restore verified`:
-
-- Session: `ses_8b6eeb5d0d534edebab3e30dffd97dde`
+- Session: `ses_205a1ef092984c23bae8f1892f918f49`
 - Nodes: `local-lima`, `local-lima-b`
-- Attempts: `att_2100b009d21344feb92ff5bc99947f92`,
-  `att_083d1d981008411ea3197a57490d227e`
-- Checkpoints: `chk_c44ac7963cfe485e91a121056e5ec5df`,
-  `chk_7a8120d6480043efbf600412198d906d`
+- Attempts: `att_92ce2e7615f84fa28f8ff4ed96af18e7`,
+  `att_423f91abd7df40aca6b70217ff7053ee`
+- Checkpoints: `chk_869689b4b56d4f1284a71193b3d8878c`,
+  `chk_dec6d05e60fa42d4898c80607f654a70`
 
-These are local runtime proofs, not an AWS claim.
+`make node-security-smoke` also passed. These are local runtime proofs, not an
+AWS claim.
 
-### AWS contracts and local integration
+### Correctness and resource bounds
 
-`make aws-package-check` passed on 2026-08-26. It ran all Go tests and vet,
-guest/mock tests, shell/context checks, local and fail-closed AWS Helm renders,
-Terraform format/validation and nine mock-provider tests, AMI package checks,
-Linux/amd64 binary cross-builds, ten offline AWS-proof behavior fixtures, and
-the critical race suite. Independent cross-reviews found no remaining
-actionable issues after the retained-fence and proof-contract fixes.
+The adversarial remediation added and verified these contracts:
 
-Packer 1.14.3 with Amazon plugin 1.8.2 also passed full `packer validate`
-against synthetic inputs in a credential-free Docker container with networking
-disabled. This validates the builder configuration, not a real AMI build or
-the supplied AWS identities.
+- A delivered node command remains owned until its acknowledgement is
+  durable. Replayed start/control commands are idempotent by command ID and
+  payload digest.
+- Guest and node event frames are capped at 1,000,000 bytes. A request is
+  bounded by configurable native-output bytes, event count, and wall time;
+  exceeding a limit durably fails the attempt without unbounded persistence.
+- Enrollment challenges are one-per-claimed-identity, globally bounded,
+  expired in bounded batches, and consumed once.
+- A replacement incarnation may adopt a checkpointing attempt only when its
+  pool and complete execution profile match the session and attempt.
+- AWS termination-hook recovery continues for exact known targets when the
+  generic demand snapshot is unavailable; ordinary scaling remains blocked.
+- AWS session-api startup rejects database URLs that do not use exactly
+  `sslmode=verify-full` and the configured non-empty CA file.
+- The shared execution-host instance profile has checkpoint-only S3/KMS
+  authority. Terraform rejects model-secret ARNs because every host process
+  can obtain the same profile credentials through IMDS.
 
-The real local PostgreSQL suite also passed:
+The real local PostgreSQL suite passed 20 named tests on 2026-08-31:
 
 ```sh
 AMPULE_TEST_DATABASE_URL=... go test ./internal/store/postgres \
-  -run 'Postgres$|EnrollmentChallengePostgres$' -count=1 -v
+  -run 'Postgres$' -count=1 -v
 ```
 
-Its 17 named tests covered one-use challenge races, concurrent idempotency,
-pool authorization, retirement/registration serialization, exact recovery
-inventory under overflow, migration, compatible placement, drain fencing,
-and checkpoint failure/cold restore. The chart was deployed locally with
-`make deploy IMAGE_TAG=aws-package-final`.
+It covers enrollment races and cleanup, output/runtime limits, scheduling,
+node fencing, inventory overflow, migrations, profile-compatible restore, and
+ordered native/lifecycle replay.
 
-These checks prove the tested local contracts. They do not prove real AWS API
-behavior or that an AMI can boot and enroll on EC2.
+### AWS static contracts
+
+`make aws-package-check` passed on 2026-08-31. It ran all Go tests and vet,
+guest/mock tests, shell and context checks, fail-closed Helm rendering,
+Terraform format/validation and mock-provider tests, AMI package checks,
+Linux/amd64 cross-builds, offline AWS-proof fixtures, and race tests.
+
+The checks prove, among other things:
+
+- scale-to-zero ASG and exact-target lifecycle plans;
+- bounded heartbeat, retention, and fenced retained-instance cleanup;
+- immutable image/profile inputs and private node TLS configuration;
+- verified-full PostgreSQL configuration in the AWS Helm profile; and
+- no Secrets Manager action in the shared execution-host role.
+
+Packer validation from the prior 0.7.2 milestone is historical evidence only.
+Packer validation, an actual x86_64 AMI build, and the real AWS proof must be
+rerun for v0.7.3 before release.
 
 ## IMPLEMENTED
 
-The following code exists but its complete AWS acceptance proof has not run:
+The following exists but lacks its complete AWS acceptance proof:
 
 - Challenge-bound STS enrollment with server-derived account, region, ASG,
   AMI, launch-template, node, and pool admission.
-- Exact-target ASG reconciliation: durable write-ahead operations, scale-out
-  from zero, retirement/drain, failed-registration replacement, lifecycle
-  heartbeats, fail-safe retention, and retained-instance recovery.
-- A bounded first fleet contract: 32 desired hosts, up to 64 observed
-  instances/lifecycle records, eight concurrent lifecycle mutations, one
-  operator replica, and one microVM slot per host.
-- AWS Helm profile with external PostgreSQL/S3, private TLS node service,
-  immutable image references, Pod Identity service accounts, database CA, and
-  server-owned default pool routing.
-- Terraform modules for private Multi-AZ RDS, SSE-KMS S3, least-privilege IAM,
-  secretless launch templates, and protected non-EKS EC2 fleets.
-- Pinned Packer AMI build, checksum/SBOM/provenance generation, separated
-  node/relay credentials, KVM preflight, and jailed Firecracker helper.
-- A guarded destructive AWS proof and [deployment runbook](aws-production-runbook.md).
+- Exact-target ASG reconciliation: scale-out from zero, registration timeout
+  replacement, drain, lifecycle heartbeat, fail-safe retention, and recovery.
+- A bounded first fleet: at most 32 desired hosts, one microVM per host, eight
+  concurrent lifecycle mutations, and one operator replica.
+- AWS Helm with external PostgreSQL/S3, private TLS node service, immutable
+  images, Pod Identity, mounted database CA, and server-owned placement.
+- Terraform for private Multi-AZ RDS, SSE-KMS S3, checkpoint-only execution
+  IAM, Pod Identity, and protected non-EKS EC2 Auto Scaling Groups.
+- Pinned Packer inputs, checksum/SBOM/provenance generation, KVM preflight,
+  and a jailed Firecracker helper.
+- A guarded destructive AWS proof and
+  [deployment runbook](aws-production-runbook.md).
 
-AMI package checks, a Packer template, and generated metadata do **not** mean
-that an AMI was built. The x86_64 AMI build and real fleet proof remain unrun.
+AWS v1 can call a private organization LLM gateway configured with
+`authentication.type: none`. Static provider keys are supported by the relay
+contract and local runtime, but the AWS package intentionally does not fetch
+them through the shared host instance profile.
 
 ## IN PROGRESS
 
-No implementation work is currently claimed. The reviewed local milestone is
-ready for contributor handoff. AWS runtime acceptance is deferred, not running;
-no AWS deployment or billable resource creation was attempted.
+No work is currently claimed. The remediation milestone is ready to merge.
+The real AWS acceptance gate is deferred because no authorized disposable
+account is available.
 
 ## PLANNED
 
-- Build and verify the AWS release in an explicitly authorized disposable
-  account when one becomes available.
-- Codex adapter, real-gateway compatibility, tenant admission/auth, remote
-  retention, and richer interactive input.
-- Measured checkpoint/restore optimizations, not memory snapshots by default.
+- Isolated model-credential delivery for AWS, without adding an Ampule model
+  gateway or exposing provider keys through the shared host role.
+- Build the v0.7.3 x86_64 AMI and run the guarded AWS release proof in an
+  explicitly authorized disposable account.
+- Codex adapter, tenant authentication/admission, real-gateway compatibility,
+  remote checkpoint retention, and richer interactive input.
+- Incremental checkpoint layers only after measurement.
 
-See [roadmap.md](roadmap.md) for dependencies and
-[contribution-map.md](contribution-map.md) for bounded work items.
+See [roadmap.md](roadmap.md) and
+[contribution-map.md](contribution-map.md).
 
 ## Production blockers
 
-- No real EC2/ASG/EKS proof: nested KVM, workload identity, TLS, lifecycle
-  retention, scale-to-zero, and cross-host S3 restore are unverified on AWS.
-- No built and release-verified x86_64 execution-host AMI or signed release
-  artifact pipeline.
-- No tenant authentication, admission limits, or tenant isolation contract.
+- No real EC2/ASG/EKS proof: nested KVM, enrollment, TLS, scale-to-zero,
+  lifecycle retention, and cross-host S3 restore are unverified on AWS.
+- No v0.7.3 x86_64 AMI build or signed release artifacts.
+- AWS static-header/provider-key delivery has no isolated credential source;
+  the shared instance profile is deliberately forbidden from reading it.
+- No tenant authentication, ownership, or admission contract.
 - No real upstream gateway/provider acceptance run; harness proofs use mocks.
-- One active microVM per host and one operator replica. Multi-slot hosts and
-  leader election are not implemented.
-- Full ext4 checkpoints have no remote retention/garbage collection or
-  incremental layers. Recovery uses the latest committed request boundary,
-  not exact mid-request process state.
-- No PTY/binary transport or mid-request approval protocol. Internal protocol
-  upgrades require coordinated drain-and-replace (ADR 0008).
+- One active microVM per host and one operator replica.
+- Full ext4 checkpoints have no remote retention/GC or incremental layers.
+- No PTY/binary transport or mid-request approval protocol.

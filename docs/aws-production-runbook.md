@@ -46,8 +46,14 @@ untracked secure location and provide:
   profile revision;
 - a stable organization-owned private DNS name for the TLS node API and its
   CA;
-- exact model-route and credential-secret maps;
+- an exact model-route catalog and the required empty AWS v1 credential map;
 - explicit TCP/443 destinations for private endpoints and model egress.
+
+AWS v1 deliberately rejects model-secret ARNs on the shared execution-host
+instance profile. Configure the model routes for a private organization
+gateway with `authentication.type: none`, and keep
+`model-credential-secrets.example.json` empty. Direct/static provider keys
+require the future isolated credential-delivery design in ADR 0014.
 
 Use organization-owned encrypted Terraform state:
 

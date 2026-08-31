@@ -21,6 +21,8 @@ session that survives disposable compute:
 
 Ampule is not an LLM gateway. A small node-local relay gives the guest
 secretless access to an organization's existing gateway or provider endpoint.
+AWS v1 supports an already-authenticated private gateway; it intentionally
+does not put provider-secret access on the shared EC2 host role.
 
 ## Architecture
 

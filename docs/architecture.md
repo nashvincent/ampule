@@ -66,8 +66,16 @@ node states, and slots are grouped by execution pool and immutable profile.
 No process-local queue or Kubernetes object is allowed to override it.
 
 The node moves workspace artifacts directly to the object store. Harness
-output travels from the guest through VSOCK and is stored and replayed without
-normalization. No Kubernetes custom resource exists for a session or microVM.
+output travels from the guest through VSOCK and is stored without
+normalization. Native records and the platform's small lifecycle channel are
+transactionally mirrored into one ordered session replay stream. No
+Kubernetes custom resource exists for a session or microVM.
+
+A node keeps ownership of a delivered command until its acknowledgement is
+durable. Start and control side effects are idempotent by command ID and
+payload digest. Guest and node event frames share a 1,000,000-byte maximum;
+per-Request output bytes, event count, and runtime are also bounded. See
+[ADR 0013](adr/0013-bound-replayable-execution-traffic.md).
 
 `ExecutionPool` is slow infrastructure configuration. For the AWS provider,
 the operator reads one fresh PostgreSQL demand snapshot, authenticated node
@@ -131,9 +139,11 @@ public request fields cannot redirect placement to another fleet.
 The generic AMI contains pinned binaries and guest assets, not credentials.
 At boot, a small privileged helper prepares jailed Firecracker processes and
 proves their cgroups empty before cleanup. The node and relay run as separate
-unprivileged services; model credentials are delivered only to the relay.
-Startup rejects unresolved orphan processes before the node registers ready.
-See [ADR 0012](adr/0012-package-the-aws-execution-plane.md).
+unprivileged services. Startup rejects unresolved orphan processes before the
+node registers ready. The shared EC2 instance profile has checkpoint-only
+authority and cannot read model secrets. See
+[ADR 0012](adr/0012-package-the-aws-execution-plane.md) and
+[ADR 0014](adr/0014-keep-model-secrets-out-of-the-shared-host-role.md).
 
 ## Model access
 
@@ -148,6 +158,9 @@ The guest can reach only the node-local relay. The relay:
 The relay is not an Ampule model gateway. Tenant policy, broad quotas, and
 usage accounting belong in the organization's existing gateway. Real upstream
 secrets must not enter VSOCK, the guest, the workspace, or native event logs.
+AWS v1 can use a private gateway with `authentication.type: none`. It does not
+grant the shared host role permission to fetch static provider keys; isolated
+AWS credential delivery is future work.
 
 ## Important invariants
 
@@ -189,6 +202,15 @@ secrets must not enter VSOCK, the guest, the workspace, or native event logs.
 24. The CR's AWS identity must equal the server-owned fleet catalog before the
     operator obtains or mutates AWS state.
 25. One operator replica is the safe contract until leader election exists.
+26. A command is not released for another poll until its acknowledgement is
+    durable; repeated side effects are keyed by command ID and payload digest.
+27. Native event frames, per-Request output, and Request runtime are bounded.
+28. Native and lifecycle records share a committed replay order without
+    changing harness payloads.
+29. Generic demand failure blocks ordinary capacity changes but never blocks
+    recovery for an already-known termination lifecycle target.
+30. AWS database connections require verified-full TLS and the mounted CA.
+31. The shared execution-host role cannot read model credentials.
 
 The decisions behind these rules are in [adr/](adr/). Start with
 [ADR 0006](adr/0006-portable-content-addressed-workspace-checkpoints.md) and
@@ -202,6 +224,10 @@ node authentication, listener isolation, and the local transport exception.
 [ADR 0011](adr/0011-reconcile-aws-execution-pools-with-exact-target-operations.md)
 defines the autoscaling authority, write-ahead operation, and targeted
 termination rules.
+[ADR 0013](adr/0013-bound-replayable-execution-traffic.md) defines command
+replay and traffic bounds.
+[ADR 0014](adr/0014-keep-model-secrets-out-of-the-shared-host-role.md) defines
+the AWS model-credential boundary.
 
 ## Present trust boundary
 

@@ -19,16 +19,16 @@ capacity/lifecycle reconciliation against an exact server-approved fleet.
 
 Terraform provisions private Multi-AZ PostgreSQL, versioned SSE-KMS S3,
 Pod Identity roles, pinned launch templates, and protected scale-to-zero
-fleets. The organization supplies EKS/VPC connectivity, private DNS/TLS,
-secret materialization, and its model gateway/provider routes. New sessions
-use a server-selected pool, not a caller-supplied fleet identity.
+fleets. The organization supplies EKS/VPC connectivity, private DNS/TLS, and
+its model gateway/provider routes. New sessions use a server-selected pool,
+not a caller-supplied fleet identity.
 
 Packer builds a generic x86_64 AMI from pinned binaries and guest assets.
-User data carries coordinates and secret references, never credential values.
-Node and relay services have separate credential access. A narrow privileged
-helper launches jailed Firecracker processes, verifies cgroup death before
-cleanup, and fails startup closed on unresolved orphans. No tenant filesystem
-is mounted on the host.
+User data carries non-secret coordinates and policy. The shared host profile
+has checkpoint authority but no model-secret authority (ADR 0014). A narrow
+privileged helper launches jailed Firecracker processes, verifies cgroup death
+before cleanup, and fails startup closed on unresolved orphans. No tenant
+filesystem is mounted on the host.
 
 Release evidence has separate layers: local contracts, Packer validation,
 actual AMI build, and real AWS end-to-end proof. None substitutes for the next.

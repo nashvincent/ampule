@@ -8,8 +8,9 @@ execution_host_ami_id   = "ami-0123456789abcdef0"
 execution_profile_revision = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 # The example renders deploy/aws/runtime/cloud-init.yaml.tftpl itself. These
-# files must contain policy, a CA certificate, and exact secret ARNs only.
-# Never place an API key, private key, or other credential value in them.
+# files contain non-secret policy and the node API CA. AWS v1 requires the
+# model-credential JSON file to contain exactly {}. Never place an API key,
+# private key, secret ARN, or other credential in these inputs.
 control_plane_url                           = "https://node-api.ampule.internal"
 node_api_ca_pem_path                        = "/absolute/path/to/node-api-ca.pem"
 model_routes_json_path                      = "/absolute/path/to/model-routes.json"
