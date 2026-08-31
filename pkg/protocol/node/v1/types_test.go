@@ -62,7 +62,7 @@ func TestEnrollmentAttestationProofIsTypeDependent(t *testing.T) {
 func TestCommandKindsAreClosedWithinVersion(t *testing.T) {
 	for _, kind := range []CommandKind{
 		CommandAttemptStart, CommandRequestInput, CommandRequestInputEOF,
-		CommandAttemptStop, CommandCheckpointCreate,
+		CommandAttemptStop, CommandAttemptFail, CommandCheckpointCreate,
 	} {
 		if !kind.Known() {
 			t.Fatalf("known command %q was rejected", kind)

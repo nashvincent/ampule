@@ -39,8 +39,6 @@ run "production_guards" {
     user_data                  = "#cloud-config\nwrite_files: []\n"
     checkpoint_bucket_arn      = "arn:aws:s3:::ampule-test-checkpoints"
     checkpoint_kms_key_arn     = "arn:aws:kms:us-east-1:123456789012:key/01234567-89ab-cdef-0123-456789abcdef"
-    credential_secret_arns     = ["arn:aws:secretsmanager:us-east-1:123456789012:secret:ampule/model/claude-AbCdEf"]
-    credential_kms_key_arns    = ["arn:aws:kms:us-east-1:123456789012:key/fedcba98-7654-3210-fedc-ba9876543210"]
     operator_role_name         = "ampule-test-execution-pool-operator"
   }
 
@@ -94,11 +92,17 @@ run "production_guards" {
   assert {
     condition = (
       jsondecode(aws_iam_role_policy.execution_host.policy).Statement[1].Action == ["kms:Decrypt", "kms:GenerateDataKey"] &&
-      jsondecode(aws_iam_role_policy.execution_host.policy).Statement[1].Condition.StringEquals["kms:ViaService"] == "s3.us-east-1.amazonaws.com" &&
-      jsondecode(aws_iam_role_policy.execution_host.policy).Statement[3].Action == "kms:Decrypt" &&
-      jsondecode(aws_iam_role_policy.execution_host.policy).Statement[3].Condition.StringEquals["kms:ViaService"] == "secretsmanager.us-east-1.amazonaws.com"
+      jsondecode(aws_iam_role_policy.execution_host.policy).Statement[1].Condition.StringEquals["kms:ViaService"] == "s3.us-east-1.amazonaws.com"
     )
-    error_message = "execution-host KMS authority must be usable only through S3 and Secrets Manager"
+    error_message = "execution-host KMS authority must be usable only through S3"
+  }
+
+  assert {
+    condition = (
+      length(jsondecode(aws_iam_role_policy.execution_host.policy).Statement) == 2 &&
+      !strcontains(aws_iam_role_policy.execution_host.policy, "secretsmanager:")
+    )
+    error_message = "the shared execution-host profile must not be able to read model credentials"
   }
 
   assert {
@@ -145,6 +149,28 @@ run "reject_non_c8i_instance" {
   }
 
   expect_failures = [var.instance_type]
+}
+
+run "reject_model_secret_authority_on_shared_host_role" {
+  command = plan
+
+  variables {
+    name                       = "ampule-test"
+    pool_name                  = "default"
+    aws_region                 = "us-east-1"
+    vpc_id                     = "vpc-0123456789abcdef0"
+    private_subnet_ids         = ["subnet-0123456789abcdef0", "subnet-0fedcba9876543210"]
+    https_egress_cidrs         = ["10.0.0.0/8"]
+    ami_id                     = "ami-0123456789abcdef0"
+    execution_profile_revision = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    user_data                  = "#cloud-config\nwrite_files: []\n"
+    checkpoint_bucket_arn      = "arn:aws:s3:::ampule-test-checkpoints"
+    checkpoint_kms_key_arn     = "arn:aws:kms:us-east-1:123456789012:key/01234567-89ab-cdef-0123-456789abcdef"
+    credential_secret_arns     = ["arn:aws:secretsmanager:us-east-1:123456789012:secret:ampule/model/claude-AbCdEf"]
+    operator_role_name         = "ampule-test-execution-pool-operator"
+  }
+
+  expect_failures = [var.credential_secret_arns]
 }
 
 run "reject_fleet_above_lifecycle_envelope" {

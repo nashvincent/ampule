@@ -106,11 +106,14 @@ func (o *operator) reconcileAWS(ctx context.Context, pool executionPool, snapsho
 	if (pool.Status.ScaleInOperation != nil || pool.Status.UnregisteredReplacementOperation != nil || len(pool.Status.TerminationLifecycleOperations) != 0) && pool.Status.ObservedGeneration != pool.Metadata.Generation {
 		return o.patchOperationSpecChanged(ctx, pool)
 	}
-	if snapshotErr != nil {
-		if err := o.patchFailure(ctx, pool, "DemandUnavailable", "aggregate demand is unavailable; capacity is held"); err != nil {
-			return errors.Join(snapshotErr, err)
-		}
-		return snapshotErr
+	demandUnavailable := snapshotErr != nil
+	if demandUnavailable {
+		// Capacity demand controls ordinary scale-out and scale-in, but it must
+		// not gate exact-target recovery for instances already held by an AWS
+		// termination lifecycle hook. An empty snapshot makes the ordinary
+		// planner fail closed with StaleDemand while the independent termination
+		// planner can still fence, heartbeat, drain, and release known instances.
+		snapshot = capacity.Snapshot{}
 	}
 	policy, err := o.capacity.fleetPolicy(ctx, pool.Metadata.Name)
 	if err != nil {
@@ -163,9 +166,18 @@ func (o *operator) reconcileAWS(ctx context.Context, pool executionPool, snapsho
 	input := plannerInput(now, pool, policy, snapshot, inventory, group)
 	input.InventoryTruncated = inventory.Truncated
 	terminationPlan := executionpool.BuildTerminationPlan(now, input.Spec, input.Nodes, input.ASG.Instances, plannerTerminationOperations(pool.Status))
-	input.SuppressScaleIn = terminationPlan.Active
+	input.SuppressScaleIn = terminationPlan.Active || demandUnavailable
 	plan := executionpool.BuildPlan(input)
+	if demandUnavailable {
+		// This is deliberately defensive. Stale demand already prevents a
+		// planner action, but never allow a future planner change to turn a
+		// demand outage into an ordinary fleet mutation.
+		plan.Action = nil
+	}
 	status := statusFromPlan(now, pool, snapshot, inventory, group, plan)
+	if demandUnavailable {
+		status.Conditions = demandUnavailableConditions(pool.Status.Conditions, status.Conditions, now)
+	}
 	status.TerminationLifecycleOperations = statusTerminationOperations(terminationPlan.Operations)
 	// This write is the scale-in write-ahead log. No external mutation is
 	// allowed until the exact node/incarnation/instance operation is durable.
@@ -189,10 +201,10 @@ func (o *operator) reconcileAWS(ctx context.Context, pool executionPool, snapsho
 		if _, err := o.kube.patchStatus(ctx, persistedPool.Metadata, status); err != nil {
 			actionFailures = append(actionFailures, fmt.Errorf("persist successful termination lifecycle actions: %w", err))
 		}
-		return errors.Join(actionFailures...)
+		return errors.Join(snapshotErr, errors.Join(actionFailures...))
 	}
 	if plan.Action == nil {
-		return nil
+		return snapshotErr
 	}
 	if err := o.executeAction(ctx, config, plan.Action); err != nil {
 		return fmt.Errorf("apply %T: %w", plan.Action, err)
@@ -209,6 +221,23 @@ func (o *operator) reconcileAWS(ctx context.Context, pool executionPool, snapsho
 	}
 	o.logger.Info("applied execution-pool action", "pool", pool.Metadata.Name, "action", fmt.Sprintf("%T", plan.Action))
 	return nil
+}
+
+func demandUnavailableConditions(previous, planned []condition, now time.Time) []condition {
+	const message = "aggregate demand is unavailable; ordinary capacity is held while termination recovery continues"
+	result := append([]condition(nil), planned...)
+	for index := range result {
+		if result[index].Type != "Ready" && result[index].Type != string(executionpool.ConditionDemandUnknown) {
+			continue
+		}
+		result[index].Status = "Unknown"
+		if result[index].Type == string(executionpool.ConditionDemandUnknown) {
+			result[index].Status = "True"
+		}
+		result[index].Reason = "DemandUnavailable"
+		result[index].Message = message
+	}
+	return mergeConditions(previous, result, now)
 }
 
 const maxConcurrentTerminationActions = 8

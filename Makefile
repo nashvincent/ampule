@@ -24,7 +24,7 @@ vet:
 	go vet ./...
 
 guest-test:
-	python3 -m unittest discover -s guest/v0.7.2 -p 'test_*.py'
+	python3 -m unittest discover -s guest/v0.7.3 -p 'test_*.py'
 
 mock-test:
 	python3 -m unittest -v deploy/lima/test_anthropic_mock.py
@@ -74,15 +74,15 @@ model-relay-build:
 
 guest-build:
 	limactl start "$(LIMA_INSTANCE)"
-	limactl shell "$(LIMA_INSTANCE)" -- mkdir -p /tmp/ampule-guest-v0.7.2
-	limactl copy guest/v0.7.2/execution-plane-supervisor "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.2/execution-plane-supervisor"
-	limactl copy guest/v0.7.2/execution-plane-supervisor.service "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.2/execution-plane-supervisor.service"
-	limactl copy guest/v0.7.2/ampule-network-setup "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.2/ampule-network-setup"
-	limactl copy guest/v0.7.2/ampule-network.service "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.2/ampule-network.service"
-	limactl copy guest/v0.7.2/workspace.mount "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.2/workspace.mount"
-	limactl copy guest/v0.7.2/image-manifest.json "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.2/image-manifest.json"
+	limactl shell "$(LIMA_INSTANCE)" -- mkdir -p /tmp/ampule-guest-v0.7.3
+	limactl copy guest/v0.7.3/execution-plane-supervisor "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.3/execution-plane-supervisor"
+	limactl copy guest/v0.7.3/execution-plane-supervisor.service "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.3/execution-plane-supervisor.service"
+	limactl copy guest/v0.7.3/ampule-network-setup "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.3/ampule-network-setup"
+	limactl copy guest/v0.7.3/ampule-network.service "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.3/ampule-network.service"
+	limactl copy guest/v0.7.3/workspace.mount "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.3/workspace.mount"
+	limactl copy guest/v0.7.3/image-manifest.json "$(LIMA_INSTANCE):/tmp/ampule-guest-v0.7.3/image-manifest.json"
 	limactl copy scripts/build-guest-image.sh "$(LIMA_INSTANCE):/tmp/ampule-build-guest-image.sh"
-	limactl shell "$(LIMA_INSTANCE)" -- env AMPULE_GUEST_SOURCE=/tmp/ampule-guest-v0.7.2 bash /tmp/ampule-build-guest-image.sh
+	limactl shell "$(LIMA_INSTANCE)" -- env AMPULE_GUEST_SOURCE=/tmp/ampule-guest-v0.7.3 bash /tmp/ampule-build-guest-image.sh
 
 pi-lab-setup: model-relay-build
 	limactl start "$(LIMA_INSTANCE)"
@@ -143,11 +143,11 @@ node-deploy: node-build model-relay-build
 	limactl shell "$(LIMA_INSTANCE)" -- sudo test -s /etc/ampule/credentials/node-bootstrap
 	limactl copy bin/node-agent-linux-arm64 "$(LIMA_INSTANCE):/tmp/ampule-node-agent"
 	limactl copy deploy/lima/ampule-node-agent.service "$(LIMA_INSTANCE):/tmp/ampule-node-agent.service"
-	limactl copy guest/v0.7.2/image-manifest.json "$(LIMA_INSTANCE):/tmp/ampule-guest-image-manifest.json"
+	limactl copy guest/v0.7.3/image-manifest.json "$(LIMA_INSTANCE):/tmp/ampule-guest-image-manifest.json"
 	limactl shell "$(LIMA_INSTANCE)" -- sudo install -m 0755 /tmp/ampule-node-agent /usr/local/bin/ampule-node-agent
 	limactl shell "$(LIMA_INSTANCE)" -- sudo install -m 0644 /tmp/ampule-node-agent.service /etc/systemd/system/ampule-node-agent.service
 	limactl shell "$(LIMA_INSTANCE)" -- sudo install -d -m 0755 /home/nashvincent.guest/microvm-lab/images
-	limactl shell "$(LIMA_INSTANCE)" -- sudo install -m 0644 /tmp/ampule-guest-image-manifest.json /home/nashvincent.guest/microvm-lab/images/execution-plane-ubuntu-v0.7.2.ext4.manifest.json
+	limactl shell "$(LIMA_INSTANCE)" -- sudo install -m 0644 /tmp/ampule-guest-image-manifest.json /home/nashvincent.guest/microvm-lab/images/execution-plane-ubuntu-v0.7.3.ext4.manifest.json
 	limactl shell "$(LIMA_INSTANCE)" -- sudo systemctl daemon-reload
 	limactl shell "$(LIMA_INSTANCE)" -- sudo systemctl enable ampule-node-agent.service
 	limactl shell "$(LIMA_INSTANCE)" -- sudo systemctl restart ampule-node-agent.service

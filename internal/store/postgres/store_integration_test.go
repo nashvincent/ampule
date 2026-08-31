@@ -90,6 +90,114 @@ func TestCapacitySnapshotPostgres(t *testing.T) {
 	}
 }
 
+func TestNativeOutputLimitStopsAttemptWithoutUnboundedPersistencePostgres(t *testing.T) {
+	store := openIntegrationStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := store.SetNativeOutputLimits(1<<20, 1); err != nil {
+		t.Fatal(err)
+	}
+	session, err := store.CreateSession(ctx, "ses_output_limit", "output-limit-session", "raw-process", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateRequest(ctx, "req_output_limit", session.ID, "output-limit-request", []byte(`{"argv":["yes"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	registration := integrationRegistration(t, "node_output_limit")
+	if err := store.RegisterNode(ctx, registration); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ScheduleOne(ctx); err != nil {
+		t.Fatal(err)
+	}
+	attemptID := attemptForRequest(t, ctx, store, "req_output_limit")
+	if _, err := store.AppendNativeEvent(ctx, registration.ID, registration.IncarnationID, attemptID, []byte(`{"sequence":1,"event":"run.started"}`)); err != nil {
+		t.Fatal(err)
+	}
+	first := []byte(`{"sequence":2,"event":"process.output","stream":"stdout","data_utf8":"first"}`)
+	if _, err := store.AppendNativeEvent(ctx, registration.ID, registration.IncarnationID, attemptID, first); err != nil {
+		t.Fatal(err)
+	}
+	limited := []byte(`{"sequence":3,"event":"process.output","stream":"stdout","data_utf8":"second"}`)
+	limitedSequence, err := store.AppendNativeEvent(ctx, registration.ID, registration.IncarnationID, attemptID, limited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if duplicate, err := store.AppendNativeEvent(ctx, registration.ID, registration.IncarnationID, attemptID, limited); err != nil || duplicate != limitedSequence {
+		t.Fatalf("limited event replay = %d, %v; want %d", duplicate, err, limitedSequence)
+	}
+	if dropped, err := store.AppendNativeEvent(ctx, registration.ID, registration.IncarnationID, attemptID, []byte(`{"sequence":4,"event":"process.output","stream":"stdout","data_utf8":"third"}`)); err != nil || dropped != 0 {
+		t.Fatalf("post-limit event = %d, %v; want dropped", dropped, err)
+	}
+	var bytesStored, eventsStored, failCommands, nativeRows int64
+	var reached bool
+	if err := store.db.QueryRowContext(ctx, `
+		SELECT native_output_bytes, native_output_events, output_limit_reached
+		FROM requests WHERE id = 'req_output_limit'`).Scan(&bytesStored, &eventsStored, &reached); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT count(*) FROM node_commands WHERE attempt_id = $1 AND kind = 'attempt.fail'`, attemptID).Scan(&failCommands); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT count(*) FROM native_events WHERE attempt_id = $1`, attemptID).Scan(&nativeRows); err != nil {
+		t.Fatal(err)
+	}
+	if bytesStored != int64(len(first)) || eventsStored != 1 || !reached || failCommands != 1 || nativeRows != 3 {
+		t.Fatalf("output accounting bytes=%d events=%d reached=%v fail_commands=%d rows=%d", bytesStored, eventsStored, reached, failCommands, nativeRows)
+	}
+	var limitedEvent string
+	if err := store.db.QueryRowContext(ctx, `SELECT payload->>'event' FROM native_events WHERE attempt_id = $1 AND native_sequence = 3`, attemptID).Scan(&limitedEvent); err != nil {
+		t.Fatal(err)
+	}
+	if limitedEvent != "service.output_limit_exceeded" {
+		t.Fatalf("limit lifecycle event = %q", limitedEvent)
+	}
+}
+
+func TestExpiredRequestQueuesFailureCommandPostgres(t *testing.T) {
+	store := openIntegrationStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	session, err := store.CreateSession(ctx, "ses_runtime_limit", "runtime-limit-session", "raw-process", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateRequest(ctx, "req_runtime_limit", session.ID, "runtime-limit-request", []byte(`{"argv":["sleep","3600"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	registration := integrationRegistration(t, "node_runtime_limit")
+	if err := store.RegisterNode(ctx, registration); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ScheduleOne(ctx); err != nil {
+		t.Fatal(err)
+	}
+	attemptID := attemptForRequest(t, ctx, store, "req_runtime_limit")
+	if _, err := store.AppendNativeEvent(ctx, registration.ID, registration.IncarnationID, attemptID, []byte(`{"sequence":1,"event":"run.started"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE execution_attempts SET started_at = now() - interval '2 hours' WHERE id = $1`, attemptID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReconcileOneExpiredRequest(ctx, time.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReconcileOneExpiredRequest(ctx, time.Now().Add(-time.Hour)); !errors.Is(err, ErrNoWork) {
+		t.Fatalf("duplicate runtime reconciliation = %v, want no work", err)
+	}
+	var commands, lifecycle int
+	if err := store.db.QueryRowContext(ctx, `SELECT count(*) FROM node_commands WHERE attempt_id = $1 AND kind = 'attempt.fail'`, attemptID).Scan(&commands); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT count(*) FROM lifecycle_events WHERE attempt_id = $1 AND kind = 'request.limit_exceeded'`, attemptID).Scan(&lifecycle); err != nil {
+		t.Fatal(err)
+	}
+	if commands != 1 || lifecycle != 1 {
+		t.Fatalf("runtime enforcement commands=%d lifecycle=%d", commands, lifecycle)
+	}
+}
+
 func integrationProfile(t *testing.T, architecture string) domain.ExecutionProfile {
 	t.Helper()
 	profile, err := executionprofile.Seal(domain.ExecutionProfile{
@@ -969,6 +1077,28 @@ func TestPortableCheckpointLifecycleAndColdRestorePostgres(t *testing.T) {
 	if len(lifecycleKinds) < 2 || lifecycleKinds[len(lifecycleKinds)-2] != "checkpoint.committed" || lifecycleKinds[len(lifecycleKinds)-1] != "attempt.stopped" {
 		t.Fatalf("terminal lifecycle ordering = %v", lifecycleKinds)
 	}
+	stream, err := store.ListSessionStreamEvents(ctx, session.ID, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var streamKinds []string
+	for _, record := range stream {
+		var envelope struct {
+			Event string `json:"event"`
+		}
+		if json.Unmarshal(record.Payload, &envelope) == nil && envelope.Event != "" {
+			streamKinds = append(streamKinds, envelope.Event)
+		}
+	}
+	positions := map[string]int{"run.exited": -1, "checkpoint.committed": -1, "attempt.stopped": -1}
+	for index, kind := range streamKinds {
+		if _, tracked := positions[kind]; tracked {
+			positions[kind] = index
+		}
+	}
+	if positions["run.exited"] < 0 || positions["checkpoint.committed"] <= positions["run.exited"] || positions["attempt.stopped"] <= positions["checkpoint.committed"] {
+		t.Fatalf("public replay stream ordering = %v", streamKinds)
+	}
 
 	if _, err := store.CreateRequest(ctx, "req_checkpoint_2", session.ID, "checkpoint-request-2", []byte(`{"argv":["true"]}`)); err != nil {
 		t.Fatal(err)
@@ -1007,6 +1137,27 @@ func TestPortableCheckpointLifecycleAndColdRestorePostgres(t *testing.T) {
 	if err := store.db.QueryRowContext(ctx, `SELECT id FROM checkpoints WHERE attempt_id = $1`, attemptTwo).Scan(&failedCheckpointID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE execution_nodes SET last_heartbeat_at = now() - interval '1 minute' WHERE id = $1`, registration.ID); err != nil {
+		t.Fatal(err)
+	}
+	incompatible := registration
+	incompatible.IncarnationID = "ninc_node_checkpoint_incompatible"
+	incompatible.ExecutionProfile.HarnessVersions = map[string]string{
+		"raw-process": "builtin-v2", "pi": "test", "claude-code": "test",
+	}
+	incompatible.ExecutionProfile, err = executionprofile.Seal(incompatible.ExecutionProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RegisterNode(ctx, incompatible); !errors.Is(err, ErrConflict) {
+		t.Fatalf("incompatible checkpoint owner replacement = %v, want conflict", err)
+	}
+	restartedCheckpointOwner := registration
+	restartedCheckpointOwner.IncarnationID = "ninc_node_checkpoint_compatible"
+	if err := store.RegisterNode(ctx, restartedCheckpointOwner); err != nil {
+		t.Fatalf("compatible checkpoint owner replacement: %v", err)
+	}
+	registration = restartedCheckpointOwner
 	// A node-agent restart after the VM has stopped must keep the checkpoint
 	// fence so its durable upload command can be redelivered.
 	if err := store.RegisterNode(ctx, registration); err != nil {

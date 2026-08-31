@@ -16,7 +16,7 @@ Environment=AMPULE_NODE_ENROLLMENT_MODE=local-psk
 Environment=AMPULE_NODE_BOOTSTRAP_CREDENTIAL_PATH=%d/node-bootstrap
 Environment=AMPULE_LAB_ROOT=/home/nashvincent.guest/microvm-lab
 Environment=AMPULE_DATA_DIR=/var/lib/ampule
-Environment=AMPULE_GUEST_IMAGE_MANIFEST_PATH=/home/nashvincent.guest/microvm-lab/images/execution-plane-ubuntu-v0.7.2.ext4.manifest.json
+Environment=AMPULE_GUEST_IMAGE_MANIFEST_PATH=/home/nashvincent.guest/microvm-lab/images/execution-plane-ubuntu-v0.7.3.ext4.manifest.json
 Environment=AMPULE_NETWORK_TAP=ampule-tap0
 Environment=AMPULE_GUEST_SOURCE_IP=172.16.0.2
 Environment=AMPULE_PI_MODELS_PATH=/etc/ampule/pi-models.json

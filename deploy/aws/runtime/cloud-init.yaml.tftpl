@@ -1,7 +1,7 @@
 #cloud-config
 # This template is intentionally secretless. It installs only non-secret
-# policy, a private CA, and exact Secrets Manager ARNs. The instance role is
-# the sole authority used to retrieve credential values at boot.
+# policy and a private CA. AWS v1 requires the model-credential map to be empty
+# because its shared execution-host profile has no model-secret authority.
 write_files:
   - path: /etc/ampule/node.env
     owner: root:root

@@ -13,7 +13,7 @@ case "${AMPULE_GUEST_ARCHITECTURE:-$host_arch}" in
 		source_image="${AMPULE_GUEST_BASE_IMAGE:-$lab_root/artifacts/ubuntu-24.04.ext4}"
 		expected_base_sha256=45d1f6563924279cd2b074c0e0a7b3134d11800c24e72a92c8d40b4c3c142c41
 		base_format=ext4
-		default_target="$lab_root/images/execution-plane-ubuntu-v0.7.2.ext4"
+		default_target="$lab_root/images/execution-plane-ubuntu-v0.7.3.ext4"
 		manifest_name=image-manifest.json
 		;;
 	x86_64|amd64)
@@ -23,7 +23,7 @@ case "${AMPULE_GUEST_ARCHITECTURE:-$host_arch}" in
 		source_image="${AMPULE_GUEST_BASE_IMAGE:-$lab_root/artifacts/ubuntu-24.04-x86_64.squashfs}"
 		expected_base_sha256=2ee9cfdea73468b2fa9cd772cc3a70e89beeb78195ab3f0bad225a2368ef6b08
 		base_format=squashfs
-		default_target="$lab_root/images/execution-plane-ubuntu-v0.7.2-amd64.ext4"
+		default_target="$lab_root/images/execution-plane-ubuntu-v0.7.3-amd64.ext4"
 		manifest_name=image-manifest-amd64.json
 		;;
 	*)
@@ -34,10 +34,10 @@ esac
 target_image="${AMPULE_GUEST_IMAGE_OUTPUT:-$default_target}"
 target_manifest="${AMPULE_GUEST_IMAGE_MANIFEST_PATH:-${target_image}.manifest.json}"
 expected_guest_image_sha256="${AMPULE_EXPECTED_GUEST_IMAGE_SHA256:-}"
-guest_source="${AMPULE_GUEST_SOURCE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/guest/v0.7.2}"
+guest_source="${AMPULE_GUEST_SOURCE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/guest/v0.7.3}"
 guest_manifest="$guest_source/$manifest_name"
 download_dir="$lab_root/downloads"
-mount_dir=/mnt/ampule-guest-v0.7.2-build
+mount_dir=/mnt/ampule-guest-v0.7.3-build
 target_image_size=2G
 node_version=22.23.2
 node_archive="node-v${node_version}-linux-${node_architecture}.tar.xz"
@@ -179,12 +179,12 @@ case "$base_format" in
 	set -e
 	[ "$fsck_exit" -le 1 ] || exit "$fsck_exit"
 	sudo resize2fs "$target_image"
-	sudo tune2fs -U random -L ampule-v0.7.2 "$target_image"
+	sudo tune2fs -U random -L ampule-v0.7.3 "$target_image"
 	;;
 	squashfs)
 	truncate --size "$target_image_size" "$target_image"
 	created=true
-	sudo mkfs.ext4 -F -L ampule-v0.7.2 "$target_image"
+	sudo mkfs.ext4 -F -L ampule-v0.7.3 "$target_image"
 	;;
 esac
 sudo mkdir -p "$mount_dir"

@@ -30,8 +30,15 @@ var (
 	ErrInvalidCheckpoint  = errors.New("session latest checkpoint is not restorable")
 )
 
+const (
+	defaultMaxNativeOutputBytes  int64 = 64 << 20
+	defaultMaxNativeOutputEvents int64 = 100_000
+)
+
 type Store struct {
-	db *sql.DB
+	db                    *sql.DB
+	maxNativeOutputBytes  int64
+	maxNativeOutputEvents int64
 }
 
 type rowQueryer interface {
@@ -57,7 +64,7 @@ type NodeRegistration = nodev1.RegisterRequest
 
 type Command = nodev1.Command
 
-type NativeEvent struct {
+type SessionStreamEvent struct {
 	Sequence int64           `json:"sequence"`
 	Channel  string          `json:"channel"`
 	Payload  json.RawMessage `json:"payload"`
@@ -95,7 +102,19 @@ func Open(ctx context.Context, databaseURL string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("ping PostgreSQL: %w", err)
 	}
-	return &Store{db: db}, nil
+	return &Store{
+		db: db, maxNativeOutputBytes: defaultMaxNativeOutputBytes,
+		maxNativeOutputEvents: defaultMaxNativeOutputEvents,
+	}, nil
+}
+
+func (s *Store) SetNativeOutputLimits(maxBytes, maxEvents int64) error {
+	if maxBytes <= 0 || maxEvents <= 0 {
+		return errors.New("native output byte and event limits must be positive")
+	}
+	s.maxNativeOutputBytes = maxBytes
+	s.maxNativeOutputEvents = maxEvents
+	return nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -417,17 +436,33 @@ func (s *Store) RegisterNode(ctx context.Context, registration NodeRegistration)
 		return fmt.Errorf("%w: execution node %s already has a live incarnation", ErrConflict, registration.ID)
 	}
 	if incarnationChanged && activeAttemptID != "" {
-		var attemptState, sessionID, requestID string
+		var attemptState, sessionID, requestID, sessionPool string
+		var attemptProfileJSON, sessionProfileJSON []byte
 		err = tx.QueryRowContext(ctx, `
-			SELECT a.state, a.session_id, r.id
+			SELECT a.state, a.session_id, r.id, a.execution_profile, s.execution_profile, s.execution_pool
 			FROM execution_attempts a
 			JOIN requests r ON r.attempt_id = a.id
-			WHERE a.id = $1 FOR UPDATE OF a, r`, activeAttemptID).Scan(&attemptState, &sessionID, &requestID)
+			JOIN agent_sessions s ON s.id = a.session_id
+			WHERE a.id = $1 FOR UPDATE OF a, r, s`, activeAttemptID).Scan(
+			&attemptState, &sessionID, &requestID, &attemptProfileJSON, &sessionProfileJSON, &sessionPool,
+		)
 		if errors.Is(err, sql.ErrNoRows) {
 			activeAttemptID = ""
 		} else if err != nil {
 			return err
 		} else if attemptState == string(domain.AttemptCheckpointing) {
+			var attemptProfile, sessionProfile *domain.ExecutionProfile
+			if err := decodeExecutionProfile(attemptProfileJSON, &attemptProfile); err != nil {
+				return err
+			}
+			if err := decodeExecutionProfile(sessionProfileJSON, &sessionProfile); err != nil {
+				return err
+			}
+			if attemptProfile == nil || sessionProfile == nil || sessionPool != registration.Pool ||
+				!executionprofile.Equal(*attemptProfile, registration.ExecutionProfile) ||
+				!executionprofile.Equal(*sessionProfile, registration.ExecutionProfile) {
+				return fmt.Errorf("%w: replacement incarnation is incompatible with checkpointing attempt %s", ErrConflict, activeAttemptID)
+			}
 			if _, err := tx.ExecContext(ctx, `UPDATE execution_attempts SET node_incarnation_id = $2, updated_at = now() WHERE id = $1`, activeAttemptID, registration.IncarnationID); err != nil {
 				return err
 			}
@@ -953,11 +988,13 @@ func (s *Store) AppendNativeEvent(ctx context.Context, nodeID, incarnationID, at
 	defer tx.Rollback()
 	var sessionID, requestID, attemptState, sessionActiveAttemptID, nodeActiveAttemptID string
 	var generation int64
+	var nativeOutputBytes, nativeOutputEvents int64
+	var outputLimitReached bool
 	var existingTerminalEvent sql.NullString
 	if err := tx.QueryRowContext(ctx, `
 		SELECT a.session_id, r.id, a.generation, a.state,
 		       COALESCE(s.active_attempt_id, ''), COALESCE(n.active_attempt_id, ''),
-		       a.terminal_event
+		       a.terminal_event, r.native_output_bytes, r.native_output_events, r.output_limit_reached
 		FROM execution_attempts a
 		JOIN requests r ON r.attempt_id = a.id
 		JOIN agent_sessions s ON s.id = a.session_id
@@ -966,11 +1003,71 @@ func (s *Store) AppendNativeEvent(ctx context.Context, nodeID, incarnationID, at
 		FOR UPDATE OF a, r, s, n`, attemptID, nodeID, incarnationID).Scan(
 		&sessionID, &requestID, &generation, &attemptState,
 		&sessionActiveAttemptID, &nodeActiveAttemptID, &existingTerminalEvent,
+		&nativeOutputBytes, &nativeOutputEvents, &outputLimitReached,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, nodeFenceError(ctx, tx, nodeID, incarnationID)
 		}
 		return 0, err
+	}
+	outputEvent := event.Event == "harness.native" || event.Event == "process.output"
+	var duplicateSequence int64
+	var duplicateChannel string
+	var duplicatePayload []byte
+	duplicateErr := tx.QueryRowContext(ctx, `
+		SELECT sequence, channel, payload FROM native_events
+		WHERE attempt_id = $1 AND native_sequence = $2`, attemptID, event.Sequence).Scan(
+		&duplicateSequence, &duplicateChannel, &duplicatePayload,
+	)
+	if duplicateErr == nil {
+		if outputEvent && outputLimitReached {
+			var limited guestEvent
+			if json.Unmarshal(duplicatePayload, &limited) == nil && limited.Event == "service.output_limit_exceeded" {
+				return duplicateSequence, tx.Commit()
+			}
+		}
+		if duplicateChannel != channel || !sameJSON(duplicatePayload, storedPayload) {
+			return 0, fmt.Errorf("%w: native sequence %d was reused with another event", ErrConflict, event.Sequence)
+		}
+		return duplicateSequence, tx.Commit()
+	}
+	if !errors.Is(duplicateErr, sql.ErrNoRows) {
+		return 0, duplicateErr
+	}
+
+	limitedOutput := false
+	if outputEvent {
+		if outputLimitReached {
+			return 0, tx.Commit()
+		}
+		maxBytes := s.maxNativeOutputBytes
+		maxEvents := s.maxNativeOutputEvents
+		if maxBytes <= 0 {
+			maxBytes = defaultMaxNativeOutputBytes
+		}
+		if maxEvents <= 0 {
+			maxEvents = defaultMaxNativeOutputEvents
+		}
+		if nativeOutputBytes+int64(len(storedPayload)) > maxBytes || nativeOutputEvents+1 > maxEvents {
+			limitedOutput = true
+			channel = "lifecycle"
+			storedPayload, _ = json.Marshal(map[string]any{
+				"sequence": event.Sequence, "event": "service.output_limit_exceeded",
+				"max_bytes": maxBytes, "max_events": maxEvents,
+			})
+			if _, err := tx.ExecContext(ctx, `UPDATE requests SET output_limit_reached = true, updated_at = now() WHERE id = $1`, requestID); err != nil {
+				return 0, err
+			}
+			failurePayload, _ := json.Marshal(map[string]any{"reason": "native_output_limit_exceeded"})
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO node_commands(node_id, attempt_id, kind, payload)
+				SELECT $1, $2, 'attempt.fail', $3
+				WHERE NOT EXISTS (
+					SELECT 1 FROM node_commands WHERE attempt_id = $2 AND kind = 'attempt.fail'
+				)`, nodeID, attemptID, failurePayload); err != nil {
+				return 0, err
+			}
+		}
 	}
 	var sequence int64
 	err = tx.QueryRowContext(ctx, `
@@ -995,6 +1092,16 @@ func (s *Store) AppendNativeEvent(ctx context.Context, nodeID, incarnationID, at
 	}
 	if err != nil {
 		return 0, err
+	}
+	if outputEvent && !limitedOutput {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE requests SET
+				native_output_bytes = native_output_bytes + $2,
+				native_output_events = native_output_events + 1,
+				updated_at = now()
+			WHERE id = $1`, requestID, len(storedPayload)); err != nil {
+			return 0, err
+		}
 	}
 
 	switch event.Event {
@@ -1571,18 +1678,70 @@ func (s *Store) ReconcileOneStaleIdleNode(ctx context.Context, staleBefore time.
 	return nil
 }
 
-func (s *Store) ListNativeEvents(ctx context.Context, sessionID string, after int64, limit int) ([]NativeEvent, error) {
+// ReconcileOneExpiredRequest stops one active attempt that exceeded the
+// administrator-owned execution deadline. The distinct attempt.fail command
+// preserves failure semantics; a user-requested attempt.stop remains a
+// cancellation.
+func (s *Store) ReconcileOneExpiredRequest(ctx context.Context, startedBefore time.Time) error {
+	if startedBefore.IsZero() {
+		return errors.New("request execution deadline is required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var attemptID, sessionID, requestID, nodeID string
+	err = tx.QueryRowContext(ctx, `
+		SELECT a.id, a.session_id, r.id, a.node_id
+		FROM execution_attempts a
+		JOIN requests r ON r.attempt_id = a.id
+		JOIN agent_sessions s ON s.id = a.session_id
+		JOIN execution_nodes n ON n.id = a.node_id
+		WHERE a.state = 'running' AND a.started_at < $1
+		  AND s.active_attempt_id = a.id AND n.active_attempt_id = a.id
+		  AND NOT EXISTS (
+			SELECT 1 FROM node_commands c
+			WHERE c.attempt_id = a.id AND c.kind IN ('attempt.stop', 'attempt.fail')
+		  )
+		ORDER BY a.started_at, a.id
+		FOR UPDATE OF a, r, s, n SKIP LOCKED
+		LIMIT 1`, startedBefore).Scan(&attemptID, &sessionID, &requestID, &nodeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNoWork
+	}
+	if err != nil {
+		return err
+	}
+	payload, _ := json.Marshal(map[string]any{"reason": "maximum_request_runtime_exceeded"})
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO node_commands(node_id, attempt_id, kind, payload)
+		VALUES ($1, $2, 'attempt.fail', $3)`, nodeID, attemptID, payload); err != nil {
+		return err
+	}
+	lifecyclePayload, _ := json.Marshal(map[string]any{
+		"request_id": requestID, "reason": "maximum_request_runtime_exceeded",
+	})
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO lifecycle_events(session_id, attempt_id, kind, payload)
+		VALUES ($1, $2, 'request.limit_exceeded', $3)`, sessionID, attemptID, lifecyclePayload); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ListSessionStreamEvents(ctx context.Context, sessionID string, after int64, limit int) ([]SessionStreamEvent, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT sequence, channel, payload FROM native_events
+		SELECT sequence, channel, payload FROM session_stream_events
 		WHERE session_id = $1 AND sequence > $2
 		ORDER BY sequence LIMIT $3`, sessionID, after, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var events []NativeEvent
+	var events []SessionStreamEvent
 	for rows.Next() {
-		var event NativeEvent
+		var event SessionStreamEvent
 		if err := rows.Scan(&event.Sequence, &event.Channel, &event.Payload); err != nil {
 			return nil, err
 		}

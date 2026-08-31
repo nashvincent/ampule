@@ -140,12 +140,13 @@ const (
 	CommandRequestInput     CommandKind = "request.input"
 	CommandRequestInputEOF  CommandKind = "request.input_eof"
 	CommandAttemptStop      CommandKind = "attempt.stop"
+	CommandAttemptFail      CommandKind = "attempt.fail"
 	CommandCheckpointCreate CommandKind = "checkpoint.create"
 )
 
 func (k CommandKind) Known() bool {
 	switch k {
-	case CommandAttemptStart, CommandRequestInput, CommandRequestInputEOF, CommandAttemptStop, CommandCheckpointCreate:
+	case CommandAttemptStart, CommandRequestInput, CommandRequestInputEOF, CommandAttemptStop, CommandAttemptFail, CommandCheckpointCreate:
 		return true
 	default:
 		return false

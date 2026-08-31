@@ -61,8 +61,8 @@ install -m 0755 "$jailer_binary" /usr/local/bin/jailer
 install -d -m 0750 /opt/ampule/artifacts
 curl --fail --location --retry 3 --output "$download_dir/vmlinux-6.1.177" "$kernel_url"
 install_verified "$download_dir/vmlinux-6.1.177" "$kernel_sha256" /opt/ampule/artifacts/vmlinux-6.1.177 0640
-install_verified "$release_dir/execution-plane-ubuntu-v0.7.2-amd64.ext4" "$AMPULE_GUEST_IMAGE_SHA256" /opt/ampule/artifacts/execution-plane-ubuntu-v0.7.2-amd64.ext4 0640
-install -m 0640 /tmp/ampule-guest-image-manifest.json /opt/ampule/artifacts/execution-plane-ubuntu-v0.7.2-amd64.ext4.manifest.json
+install_verified "$release_dir/execution-plane-ubuntu-v0.7.3-amd64.ext4" "$AMPULE_GUEST_IMAGE_SHA256" /opt/ampule/artifacts/execution-plane-ubuntu-v0.7.3-amd64.ext4 0640
+install -m 0640 /tmp/ampule-guest-image-manifest.json /opt/ampule/artifacts/execution-plane-ubuntu-v0.7.3-amd64.ext4.manifest.json
 install -m 0644 "$lock_path" /opt/ampule/artifacts/artifacts.lock.json
 
 getent group ampule-vm >/dev/null || groupadd --gid 10003 ampule-vm
@@ -109,5 +109,5 @@ sed -i.bak '/[[:space:]]swap[[:space:]]/d' /etc/fstab
 /usr/local/bin/firecracker --version | grep -F 'Firecracker v1.16.1'
 /usr/local/bin/jailer --version | grep -F 'Jailer v1.16.1'
 sha256sum /usr/local/bin/ampule-node-agent /usr/local/bin/ampule-model-relay /usr/local/libexec/ampule-jailer-helper \
-	/opt/ampule/artifacts/vmlinux-6.1.177 /opt/ampule/artifacts/execution-plane-ubuntu-v0.7.2-amd64.ext4 \
+	/opt/ampule/artifacts/vmlinux-6.1.177 /opt/ampule/artifacts/execution-plane-ubuntu-v0.7.3-amd64.ext4 \
 	> /opt/ampule/artifacts/installed.sha256

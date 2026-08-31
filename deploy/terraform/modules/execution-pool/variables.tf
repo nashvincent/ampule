@@ -160,30 +160,24 @@ variable "checkpoint_kms_key_arn" {
 }
 
 variable "credential_secret_arns" {
-  description = "Exact Secrets Manager secret ARNs the AMI credential materializer may read."
+  description = "Reserved for a future isolated credential broker. AWS v1 rejects model-secret authority on the shared host profile."
   type        = set(string)
   default     = []
 
   validation {
-    condition = alltrue([
-      for arn in var.credential_secret_arns :
-      can(regex("^arn:aws:secretsmanager:[a-z]{2}-[a-z]+-[0-9]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$", arn))
-    ])
-    error_message = "credential_secret_arns must contain exact commercial-partition Secrets Manager ARNs."
+    condition     = length(var.credential_secret_arns) == 0
+    error_message = "AWS v1 forbids model Secrets Manager authority on the shared execution-host instance profile; use a private gateway with authentication type none"
   }
 }
 
 variable "credential_kms_key_arns" {
-  description = "Exact customer-managed KMS key ARNs used by credential secrets, if any."
+  description = "Reserved for a future isolated credential broker. AWS v1 requires this set to be empty."
   type        = set(string)
   default     = []
 
   validation {
-    condition = alltrue([
-      for arn in var.credential_kms_key_arns :
-      can(regex("^arn:aws:kms:[a-z]{2}-[a-z]+-[0-9]+:[0-9]{12}:key/[0-9a-f-]{36}$", arn))
-    ])
-    error_message = "credential_kms_key_arns must contain exact commercial-partition KMS key ARNs."
+    condition     = length(var.credential_kms_key_arns) == 0
+    error_message = "AWS v1 forbids model-secret KMS authority on the shared execution-host instance profile"
   }
 }
 

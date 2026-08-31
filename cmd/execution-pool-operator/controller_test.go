@@ -228,6 +228,49 @@ func TestExternalTerminationPersistsFenceBeforeExactNodeMutation(t *testing.T) {
 	}
 }
 
+func TestDemandFailureStillPersistsAndFencesExternalTermination(t *testing.T) {
+	now := time.Now().UTC()
+	pool := awsPool("pool-a")
+	events := []string{}
+	kube := &fakePoolStore{pools: []executionPool{pool}, events: &events}
+	nodeID := "aws/aws/123456789012/us-east-1/i-0123456789abcdef0"
+	demandErr := errors.New("demand database unavailable")
+	cap := &fakeCapacityAPI{
+		snapshotErr: demandErr,
+		inventory: capacity.NodeInventory{Items: []capacity.NodeInventoryItem{{
+			NodeID: nodeID, IncarnationID: "ninc-a", Pool: "pool-a", State: "busy", Active: true,
+			ProfileRevision: testProfile, RegisteredAt: now.Add(-time.Hour), LastHeartbeatAt: now,
+		}}},
+		events: &events,
+	}
+	asg := &fakeASGAPI{group: awsGroup(1)}
+	asg.group.Instances[0].Lifecycle = "Terminating:Wait"
+
+	err := testOperator(kube, cap, asg).reconcile(context.Background())
+	if !errors.Is(err, demandErr) {
+		t.Fatalf("reconcile error = %v, want demand failure", err)
+	}
+	if len(kube.patches) != 2 || len(kube.patches[0].TerminationLifecycleOperations) != 1 ||
+		kube.patches[0].TerminationLifecycleOperations[0].Phase != "fence_pending" ||
+		kube.patches[1].TerminationLifecycleOperations[0].Phase != "draining" {
+		t.Fatalf("status write-ahead sequence = %+v", kube.patches)
+	}
+	if len(cap.actions) != 1 || cap.actions[0].Action != capacity.NodeActionFenceTermination {
+		t.Fatalf("termination recovery action = %+v", cap.actions)
+	}
+	if len(asg.desired) != 0 || len(asg.terminations) != 0 {
+		t.Fatalf("ordinary capacity mutated during demand outage: desired=%v terminate=%v", asg.desired, asg.terminations)
+	}
+	for _, patch := range kube.patches {
+		if len(patch.Conditions) == 0 || patch.Conditions[0].Reason != "DemandUnavailable" {
+			t.Fatalf("demand outage condition missing from %+v", patch.Conditions)
+		}
+	}
+	if !reflect.DeepEqual(events, []string{"status:fence_pending", "node:fence-termination", "status:draining"}) {
+		t.Fatalf("write-ahead order = %v", events)
+	}
+}
+
 func TestTerminationStatusConflictPreventsFenceMutation(t *testing.T) {
 	now := time.Now().UTC()
 	pool := awsPool("pool-a")

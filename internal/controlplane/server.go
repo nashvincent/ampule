@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"time"
 
 	"github.com/ampule-project/ampule/internal/capacity"
 	"github.com/ampule-project/ampule/internal/modelaccess"
@@ -34,10 +35,14 @@ type Server struct {
 	nodeEnrollmentAuthorizer func(context.Context, string, string, string, string) error
 	operatorAWSFleetPolicy   func(string) (capacity.AWSFleetPolicyIdentity, bool)
 	defaultExecutionPool     string
+	maxRequestRuntime        time.Duration
 }
 
 func New(store *postgres.Store, logger *slog.Logger, modelRoutes *modelaccess.Catalog) *Server {
-	server := &Server{store: store, logger: logger, modelRoutes: modelRoutes, metrics: telemetry.NewControl(store), defaultExecutionPool: "local"}
+	server := &Server{
+		store: store, logger: logger, modelRoutes: modelRoutes, metrics: telemetry.NewControl(store),
+		defaultExecutionPool: "local", maxRequestRuntime: time.Hour,
+	}
 	if store != nil {
 		server.operatorNodeList = store.ListExecutionNodes
 		server.operatorNodeRetire = store.RetireExecutionNode
@@ -46,6 +51,17 @@ func New(store *postgres.Store, logger *slog.Logger, modelRoutes *modelaccess.Ca
 		server.nodeEnrollmentAuthorizer = store.AuthorizeNodeEnrollment
 	}
 	return server
+}
+
+func (s *Server) SetExecutionLimits(maxOutputBytes, maxOutputEvents int64, maxRuntime time.Duration) error {
+	if s == nil || s.store == nil || maxRuntime <= 0 {
+		return fmt.Errorf("execution limits require a store and a positive runtime")
+	}
+	if err := s.store.SetNativeOutputLimits(maxOutputBytes, maxOutputEvents); err != nil {
+		return err
+	}
+	s.maxRequestRuntime = maxRuntime
+	return nil
 }
 
 // SetDefaultExecutionPool configures the server-owned placement target used

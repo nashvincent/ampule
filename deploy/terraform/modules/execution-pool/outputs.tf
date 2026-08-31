@@ -68,11 +68,11 @@ output "launch_template" {
 output "execution_host" {
   description = "Execution-host identity and network metadata."
   value = {
-    role_arn               = aws_iam_role.execution_host.arn
-    instance_profile_arn   = aws_iam_instance_profile.execution_host.arn
-    security_group_id      = aws_security_group.execution_host.id
-    lifecycle_hook_name    = local.termination_hook_name
-    credential_secret_arns = sort(tolist(var.credential_secret_arns))
+    role_arn                       = aws_iam_role.execution_host.arn
+    instance_profile_arn           = aws_iam_instance_profile.execution_host.arn
+    security_group_id              = aws_security_group.execution_host.id
+    lifecycle_hook_name            = local.termination_hook_name
+    model_credential_secret_access = false
   }
 }
 

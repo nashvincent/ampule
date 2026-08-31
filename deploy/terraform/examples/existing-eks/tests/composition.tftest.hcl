@@ -89,8 +89,11 @@ run "existing_eks_composition" {
   }
 
   assert {
-    condition     = toset(module.default_pool.execution_host.credential_secret_arns) == toset(values(local.model_credential_secret_arns))
-    error_message = "the cloud-init credential map and exact Secrets Manager IAM allowlist must remain coupled"
+    condition = (
+      module.default_pool.execution_host.model_credential_secret_access == false &&
+      length(local.model_credential_secret_arns) == 0
+    )
+    error_message = "AWS v1 must keep model-secret authority out of the shared execution-host profile"
   }
 
   assert {

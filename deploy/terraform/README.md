@@ -69,10 +69,10 @@ Then:
 
 The existing-EKS example renders the shipped
 `deploy/aws/runtime/cloud-init.yaml.tftpl` contract. It puts only non-secret
-deployment coordinates, policy JSON, the private CA certificate, and exact
-secret ARNs in user data. The execution role's allowed secret ARNs are derived
-from that same JSON file. Runtime credential values remain in Secrets Manager
-and never enter Terraform configuration or state.
+deployment coordinates, policy JSON, and the private CA certificate in user
+data. Its model-credential map is intentionally empty. AWS v1 supports a
+private organization gateway with `authentication.type: none`; it does not
+grant the shared execution-host profile access to provider secrets.
 
 ## Safety properties
 
@@ -89,8 +89,8 @@ and never enter Terraform configuration or state.
   ARN created by a pool module.
 - Execution hosts may access only the content-addressed
   `workspace/blobs/sha256/*` and `workspace/manifests/sha256/*` prefixes in the
-  checkpoint bucket, its KMS key, and explicitly supplied credential secrets.
-  Lifecycle hook control stays in the central operator role.
+  checkpoint bucket and its KMS key. They cannot read model credentials from
+  Secrets Manager. Lifecycle hook control stays in the central operator role.
 
 From the repository root, run the module contracts without AWS credentials:
 

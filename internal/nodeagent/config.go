@@ -112,7 +112,7 @@ func LoadConfig() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	guestImagePath := envOr("AMPULE_GUEST_IMAGE_PATH", filepath.Join(labRoot, "images", "execution-plane-ubuntu-v0.7.2.ext4"))
+	guestImagePath := envOr("AMPULE_GUEST_IMAGE_PATH", filepath.Join(labRoot, "images", "execution-plane-ubuntu-v0.7.3.ext4"))
 	incarnationID := os.Getenv("AMPULE_NODE_INCARNATION_ID")
 	if incarnationID == "" {
 		incarnationID, err = identity.New("ninc")

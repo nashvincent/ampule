@@ -13,7 +13,12 @@ import (
 	nodev1 "github.com/ampule-project/ampule/pkg/protocol/node/v1"
 )
 
-var errRetryCommand = errors.New("retry node command")
+var (
+	errRetryCommand   = errors.New("retry node command")
+	errPermanentEvent = errors.New("native event was permanently rejected")
+)
+
+const maxNativeEventBytes = 1_000_000
 
 type Agent struct {
 	config    Config
@@ -22,13 +27,14 @@ type Agent struct {
 	artifacts *checkpointartifact.Manager
 	metrics   *telemetry.NodeMetrics
 	logger    *slog.Logger
+	fatal     chan error
 }
 
 func NewAgent(config Config, logger *slog.Logger) *Agent {
 	client := NewControlClient(config.ControlPlaneURL, config.NodeIncarnationID)
-	agent := &Agent{config: config, client: client, logger: logger}
+	agent := &Agent{config: config, client: client, logger: logger, fatal: make(chan error, 1)}
 	agent.metrics = telemetry.NewNode()
-	agent.manager = NewManager(config, logger, agent.reportEvent)
+	agent.manager = NewManager(config, logger, agent.reportEvent, agent.signalFatal)
 	return agent
 }
 
@@ -69,6 +75,11 @@ func (a *Agent) Run(ctx context.Context) error {
 	go a.cacheGCLoop(runCtx)
 
 	for {
+		select {
+		case fatalErr := <-a.fatal:
+			return fatalErr
+		default:
+		}
 		command, present, err := a.client.PollCommand(runCtx, a.config.NodeID)
 		if err != nil {
 			a.logger.Error("command poll failed", "error", err)
@@ -80,21 +91,55 @@ func (a *Agent) Run(ctx context.Context) error {
 		if !present {
 			continue
 		}
-		handleErr := a.handleCommand(ctx, command)
+		handleErr := a.handleCommand(runCtx, command)
 		if handleErr != nil {
 			a.logger.Error("command failed", "command_id", command.ID, "kind", command.Kind, "error", handleErr)
 			if command.Kind == nodev1.CommandAttemptStart {
 				payload, _ := json.Marshal(map[string]any{
 					"sequence": 1, "event": "service.transport_lost", "reason": handleErr.Error(),
 				})
-				_ = a.reportEvent(ctx, command.AttemptID, payload)
+				_ = a.reportEvent(runCtx, command.AttemptID, payload)
 			}
 		}
 		if !commandRequiresAck(command, handleErr) {
 			continue
 		}
-		if err := a.client.AckCommand(ctx, a.config.NodeID, command.ID, handleErr); err != nil {
-			a.logger.Error("command acknowledgement failed", "command_id", command.ID, "error", err)
+		if err := a.ackCommand(runCtx, command, handleErr); err != nil {
+			return err
+		}
+	}
+}
+
+func (a *Agent) signalFatal(err error) {
+	if err == nil || a.fatal == nil {
+		return
+	}
+	select {
+	case a.fatal <- err:
+	default:
+	}
+}
+
+// ackCommand keeps ownership of one delivered command until the control plane
+// has durably acknowledged its result. Polling again after an ambiguous ACK
+// response would allow the command lease to expire and replay side effects.
+func (a *Agent) ackCommand(ctx context.Context, command Command, commandErr error) error {
+	delay := 200 * time.Millisecond
+	for {
+		err := a.client.AckCommand(ctx, a.config.NodeID, command.ID, commandErr)
+		if err == nil {
+			return nil
+		}
+		var statusErr *HTTPStatusError
+		if errors.As(err, &statusErr) && statusErr.StatusCode >= 400 && statusErr.StatusCode < 500 {
+			return fmt.Errorf("command %d acknowledgement was permanently rejected: %w", command.ID, err)
+		}
+		a.logger.Error("command acknowledgement failed; retrying", "command_id", command.ID, "error", err)
+		if !wait(ctx, delay) {
+			return ctx.Err()
+		}
+		if delay < 5*time.Second {
+			delay *= 2
 		}
 	}
 }
@@ -135,8 +180,8 @@ func (a *Agent) handleCommand(ctx context.Context, command Command) error {
 			return fmt.Errorf("decode start command: %w", err)
 		}
 		return a.manager.Start(ctx, payload)
-	case nodev1.CommandRequestInput, nodev1.CommandRequestInputEOF, nodev1.CommandAttemptStop:
-		return a.manager.SendControl(command.AttemptID, string(command.Kind), command.Payload)
+	case nodev1.CommandRequestInput, nodev1.CommandRequestInputEOF, nodev1.CommandAttemptStop, nodev1.CommandAttemptFail:
+		return a.manager.SendControl(command.AttemptID, command.ID, string(command.Kind), command.Payload)
 	case nodev1.CommandCheckpointCreate:
 		return a.handleCheckpoint(ctx, command)
 	default:
@@ -182,11 +227,19 @@ func (a *Agent) heartbeatOnce(ctx context.Context) bool {
 }
 
 func (a *Agent) reportEvent(ctx context.Context, attemptID string, payload json.RawMessage) error {
+	if len(payload) > maxNativeEventBytes {
+		return fmt.Errorf("%w: event envelope is %d bytes; maximum is %d", errPermanentEvent, len(payload), maxNativeEventBytes)
+	}
 	delay := 200 * time.Millisecond
 	for {
 		err := a.client.PostEvent(ctx, a.config.NodeID, attemptID, payload)
 		if err == nil {
 			return nil
+		}
+		var statusErr *HTTPStatusError
+		var protocolErr *ProtocolVersionError
+		if (errors.As(err, &statusErr) && statusErr.StatusCode >= 400 && statusErr.StatusCode < 500) || errors.As(err, &protocolErr) {
+			return fmt.Errorf("%w: %v", errPermanentEvent, err)
 		}
 		a.logger.Error("event upload failed; retrying", "attempt_id", attemptID, "error", err)
 		if !wait(ctx, delay) {

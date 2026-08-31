@@ -25,6 +25,17 @@ func main() {
 	defer stop()
 
 	databaseURL := envOr("DATABASE_URL", "postgres://ampule:ampule@127.0.0.1:5432/ampule?sslmode=disable")
+	requireVerifyFullDatabaseTLS, err := strconv.ParseBool(envOr("AMPULE_DATABASE_REQUIRE_VERIFY_FULL", "false"))
+	if err != nil {
+		logger.Error("invalid database TLS requirement", "error", err)
+		os.Exit(1)
+	}
+	if requireVerifyFullDatabaseTLS {
+		if err := postgres.ValidateVerifyFullDatabaseURL(databaseURL, envOr("AMPULE_DATABASE_CA_PATH", "/etc/ampule/database-ca/ca.pem")); err != nil {
+			logger.Error("database TLS configuration rejected", "error", err)
+			os.Exit(1)
+		}
+	}
 	store, err := connectStore(ctx, databaseURL, logger)
 	if err != nil {
 		logger.Error("database unavailable", "error", err)
@@ -97,6 +108,25 @@ func main() {
 		}
 	}
 	control := controlplane.NewAuthenticated(store, logger, modelRoutes, nodeSecurity, operatorCredential)
+	maxOutputBytes, err := strconv.ParseInt(envOr("AMPULE_MAX_NATIVE_OUTPUT_BYTES_PER_REQUEST", "67108864"), 10, 64)
+	if err != nil {
+		logger.Error("invalid native output byte limit", "error", err)
+		os.Exit(1)
+	}
+	maxOutputEvents, err := strconv.ParseInt(envOr("AMPULE_MAX_NATIVE_OUTPUT_EVENTS_PER_REQUEST", "100000"), 10, 64)
+	if err != nil {
+		logger.Error("invalid native output event limit", "error", err)
+		os.Exit(1)
+	}
+	maxRequestRuntime, err := time.ParseDuration(envOr("AMPULE_MAX_REQUEST_RUNTIME", "1h"))
+	if err != nil {
+		logger.Error("invalid request runtime limit", "error", err)
+		os.Exit(1)
+	}
+	if err := control.SetExecutionLimits(maxOutputBytes, maxOutputEvents, maxRequestRuntime); err != nil {
+		logger.Error("invalid execution limits", "error", err)
+		os.Exit(1)
+	}
 	if err := control.SetDefaultExecutionPool(envOr("AMPULE_DEFAULT_EXECUTION_POOL", "local")); err != nil {
 		logger.Error("default execution pool unavailable", "error", err)
 		os.Exit(1)

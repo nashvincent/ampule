@@ -16,6 +16,7 @@ import (
 
 const maxEnrollmentChallengeTTL = 10 * time.Minute
 const minEnrollmentChallengeTTL = time.Second
+const maxOutstandingEnrollmentChallenges = 1024
 
 var ErrEnrollmentChallengeRejected = errors.New("node enrollment challenge rejected")
 
@@ -59,8 +60,34 @@ func (s *Store) CreateEnrollmentChallenge(ctx context.Context, request nodev1.Ch
 	digest := sha256.Sum256(challengeBytes[:])
 	challenge := base64.RawURLEncoding.EncodeToString(challengeBytes[:])
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nodev1.ChallengeResponse{}, err
+	}
+	defer tx.Rollback()
+	// Challenge issuance is unauthenticated by necessity. Serialize the small
+	// active set so arbitrary claimed identities cannot race past its cap.
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(788341625998542)`); err != nil {
+		return nodev1.ChallengeResponse{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM node_enrollment_challenges
+		WHERE node_id = $1 AND incarnation_id = $2 AND pool = $3
+		  AND attestation = $4 AND consumed_at IS NULL`,
+		request.NodeID, request.IncarnationID, request.Pool, request.Attestation); err != nil {
+		return nodev1.ChallengeResponse{}, err
+	}
+	var outstanding int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT count(*) FROM node_enrollment_challenges
+		WHERE consumed_at IS NULL AND expires_at > now()`).Scan(&outstanding); err != nil {
+		return nodev1.ChallengeResponse{}, err
+	}
+	if outstanding >= maxOutstandingEnrollmentChallenges {
+		return nodev1.ChallengeResponse{}, errors.New("enrollment challenge capacity is exhausted")
+	}
 	var expiresAt time.Time
-	err = s.db.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 		INSERT INTO node_enrollment_challenges(
 			id, challenge_digest, node_id, incarnation_id, pool, attestation,
 			protocol_version, policy_revision, expires_at
@@ -71,6 +98,9 @@ func (s *Store) CreateEnrollmentChallenge(ctx context.Context, request nodev1.Ch
 	).Scan(&expiresAt)
 	if err != nil {
 		return nodev1.ChallengeResponse{}, fmt.Errorf("persist enrollment challenge: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nodev1.ChallengeResponse{}, err
 	}
 	return nodev1.ChallengeResponse{
 		ChallengeID: challengeID, Challenge: challenge, ExpiresAt: expiresAt, ProtocolVersion: nodev1.Version,

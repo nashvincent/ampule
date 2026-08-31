@@ -80,7 +80,7 @@ variable "ami_name_prefix" {
 
 source "amazon-ebs" "execution_host" {
   ami_name             = "${var.ami_name_prefix}-{{timestamp}}"
-  ami_description      = "Ampule Firecracker execution host v0.7.2"
+  ami_description      = "Ampule Firecracker execution host v0.7.3"
   region               = var.region
   instance_type        = "c8i.large"
   ssh_username         = var.ssh_username
@@ -122,7 +122,7 @@ source "amazon-ebs" "execution_host" {
 
   tags = {
     Name                      = "Ampule execution host"
-    "ampule.io/image-version" = "0.7.2"
+    "ampule.io/image-version" = "0.7.3"
     "ampule.io/firecracker"   = "1.16.1"
     "ampule.io/guest-arch"    = "amd64"
     "ampule.io/guest-sha256"  = var.guest_image_sha256
@@ -150,7 +150,7 @@ build {
   }
 
   provisioner "file" {
-    source      = "${path.root}/../../../guest/v0.7.2/image-manifest-amd64.json"
+    source      = "${path.root}/../../../guest/v0.7.3/image-manifest-amd64.json"
     destination = "/tmp/ampule-guest-image-manifest.json"
   }
 
@@ -170,7 +170,7 @@ build {
     strip_path = true
     custom_data = {
       firecracker_version = "1.16.1"
-      guest_image_version = "0.7.2"
+      guest_image_version = "0.7.3"
       guest_image_sha256  = var.guest_image_sha256
       kernel_sha256       = "18beee8e4b355140e637f5d2360cdf23b11a8979edbefacb3941b1ad28158f34"
       source_ami          = var.source_ami

@@ -18,8 +18,8 @@ Environment=AMPULE_FIRECRACKER_LAUNCHER=jailer
 Environment=AMPULE_JAILER_HELPER_PATH=/usr/local/libexec/ampule-jailer-helper
 Environment=AMPULE_JAILER_CHROOT_BASE=/srv/ampule/jailer
 Environment=AMPULE_KERNEL_PATH=/opt/ampule/artifacts/vmlinux-6.1.177
-Environment=AMPULE_GUEST_IMAGE_PATH=/opt/ampule/artifacts/execution-plane-ubuntu-v0.7.2-amd64.ext4
-Environment=AMPULE_GUEST_IMAGE_MANIFEST_PATH=/opt/ampule/artifacts/execution-plane-ubuntu-v0.7.2-amd64.ext4.manifest.json
+Environment=AMPULE_GUEST_IMAGE_PATH=/opt/ampule/artifacts/execution-plane-ubuntu-v0.7.3-amd64.ext4
+Environment=AMPULE_GUEST_IMAGE_MANIFEST_PATH=/opt/ampule/artifacts/execution-plane-ubuntu-v0.7.3-amd64.ext4.manifest.json
 Environment=AMPULE_NETWORK_TAP=ampule-tap0
 Environment=AMPULE_GUEST_SOURCE_IP=172.16.0.2
 Environment=AMPULE_PI_MODELS_PATH=/etc/ampule/pi-models.json

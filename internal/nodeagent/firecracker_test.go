@@ -226,3 +226,43 @@ func TestTerminalEventReleasesAttemptBeforeReporting(t *testing.T) {
 		t.Fatal("attempt cleanup did not finish")
 	}
 }
+
+func TestStartReplayForActiveAttemptIsIdempotent(t *testing.T) {
+	config := validTestConfig(t)
+	manager := NewManager(config, slog.New(slog.NewTextHandler(io.Discard, nil)), func(context.Context, string, json.RawMessage) error { return nil })
+	manager.active = &microVMRun{attemptID: "att_test", done: make(chan struct{})}
+
+	err := manager.Start(context.Background(), StartPayload{
+		AttemptID: "att_test", SessionID: "ses_test", RequestID: "req_test", Generation: 1,
+		Harness: "raw-process", Input: json.RawMessage(`{"argv":["true"]}`), ExecutionProfile: &config.ExecutionProfile,
+	})
+	if err != nil {
+		t.Fatalf("replayed start = %v, want idempotent success", err)
+	}
+}
+
+func TestSendControlDeduplicatesByCommandID(t *testing.T) {
+	var output bytes.Buffer
+	run := &microVMRun{
+		attemptID: "att_test", requestID: "req_test", writer: bufio.NewWriter(&output),
+		controls: make(map[int64]controlResult), done: make(chan struct{}),
+	}
+	manager := &Manager{active: run}
+	payload := json.RawMessage(`{"data_utf8":"approve\n"}`)
+	if err := manager.SendControl("att_test", 41, "request.input", payload); err != nil {
+		t.Fatal(err)
+	}
+	first := output.String()
+	if err := manager.SendControl("att_test", 41, "request.input", payload); err != nil {
+		t.Fatal(err)
+	}
+	if output.String() != first {
+		t.Fatalf("replayed command wrote to the guest twice: %q", output.String())
+	}
+	if !strings.Contains(first, `"command_id":41`) {
+		t.Fatalf("guest control omitted durable command identity: %q", first)
+	}
+	if err := manager.SendControl("att_test", 41, "request.input", json.RawMessage(`{"data_utf8":"different"}`)); err == nil {
+		t.Fatal("same command ID with different contents was accepted")
+	}
+}

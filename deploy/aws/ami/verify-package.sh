@@ -14,7 +14,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o "$pa
 # Metadata generation cares about the exact guest bytes, not their size or
 # filesystem semantics. Reuse the pinned manifest as a small deterministic
 # fixture so this static gate does not manufacture a 1+ GiB guest image.
-cp guest/v0.7.2/image-manifest-amd64.json "$package_tmp/execution-plane-ubuntu-v0.7.2-amd64.ext4"
+cp guest/v0.7.3/image-manifest-amd64.json "$package_tmp/execution-plane-ubuntu-v0.7.3-amd64.ext4"
 SOURCE_DATE_EPOCH=0 python3 deploy/aws/ami/generate-release-metadata.py \
 	--artifact-dir "$package_tmp" \
 	--source-revision 0000000000000000000000000000000000000000
@@ -62,7 +62,7 @@ if lock["firecracker"]["version"] != "1.16.1":
 if lock["guestKernel"]["version"] != "6.1.177":
     raise SystemExit("kernel version drift")
 
-manifest = json.loads(pathlib.Path("guest/v0.7.2/image-manifest-amd64.json").read_text(encoding="utf-8"))
+manifest = json.loads(pathlib.Path("guest/v0.7.3/image-manifest-amd64.json").read_text(encoding="utf-8"))
 if manifest["architecture"] != "amd64" or manifest["runtimes"]["claude_code"]["platform"] != "linux-x64":
     raise SystemExit("amd64 guest manifest drift")
 
@@ -103,6 +103,11 @@ grep -Fq 'ampule-jailer-helper reconcile' deploy/aws/runtime/ampule-jailer-helpe
 grep -Fq 'reconcileJailerStartup(ctx, a.config, runJailerHelper)' internal/nodeagent/agent.go
 grep -Fq 'cgroup.kill' cmd/jailer-helper/helper_linux.go
 grep -Fq 'RESOLVE_BENEATH' cmd/jailer-helper/helper_linux.go
+if grep -Fq 'secretsmanager:GetSecretValue' deploy/terraform/modules/execution-pool/main.tf; then
+	echo 'shared execution-host profile can read model credentials' >&2
+	exit 1
+fi
+grep -Fq 'model_credential_secret_access = false' deploy/terraform/modules/execution-pool/outputs.tf
 
 grep -Eq 'ssh_interface[[:space:]]*=[[:space:]]*"session_manager"' deploy/aws/ami/execution-host.pkr.hcl
 grep -Eq 'iam_instance_profile[[:space:]]*=[[:space:]]*var.builder_iam_instance_profile' deploy/aws/ami/execution-host.pkr.hcl
@@ -111,7 +116,7 @@ grep -Eq 'associate_public_ip_address[[:space:]]*=[[:space:]]*false' deploy/aws/
 test_guest="$package_tmp/wrong-existing-guest"
 printf 'intentionally wrong guest bytes' >"$test_guest"
 if AMPULE_GUEST_ARCHITECTURE=arm64 \
-	AMPULE_GUEST_SOURCE="$repo_root/guest/v0.7.2" \
+	AMPULE_GUEST_SOURCE="$repo_root/guest/v0.7.3" \
 	AMPULE_GUEST_IMAGE_OUTPUT="$test_guest" \
 	AMPULE_EXPECTED_GUEST_IMAGE_SHA256=0000000000000000000000000000000000000000000000000000000000000000 \
 	bash scripts/build-guest-image.sh >/dev/null 2>&1; then

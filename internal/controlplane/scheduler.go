@@ -38,6 +38,19 @@ func (s *Server) RunScheduler(ctx context.Context) {
 			return
 		case <-ticker.C:
 		case <-reconciler.C:
+			if _, err := s.store.CleanupEnrollmentChallenges(ctx, time.Now().Add(-5*time.Minute), 1000); err != nil && !errors.Is(err, context.Canceled) {
+				s.logger.Error("enrollment challenge cleanup failed", "error", err)
+			}
+			for {
+				err := s.store.ReconcileOneExpiredRequest(ctx, time.Now().Add(-s.maxRequestRuntime))
+				if errors.Is(err, postgres.ErrNoWork) || errors.Is(err, context.Canceled) {
+					break
+				}
+				if err != nil {
+					s.logger.Error("expired request reconciliation failed", "error", err)
+					break
+				}
+			}
 			for {
 				err := s.store.ReconcileOneStaleNode(ctx, time.Now().Add(-45*time.Second))
 				if errors.Is(err, postgres.ErrNoWork) || errors.Is(err, context.Canceled) {

@@ -18,7 +18,7 @@ ARTIFACTS = (
     "node-agent-linux-amd64",
     "model-relay-linux-amd64",
     "jailer-helper-linux-amd64",
-    "execution-plane-ubuntu-v0.7.2-amd64.ext4",
+    "execution-plane-ubuntu-v0.7.3-amd64.ext4",
 )
 
 
@@ -86,7 +86,7 @@ def main() -> None:
                 "resolvedDependencies": [
                     {"uri": "git+https://github.com/nashvincent/ampule", "digest": {"gitCommit": arguments.source_revision}},
                     {"uri": "deploy/aws/ami/artifacts.lock.json"},
-                    {"uri": "guest/v0.7.2/image-manifest-amd64.json"},
+                    {"uri": "guest/v0.7.3/image-manifest-amd64.json"},
                 ],
             },
             "runDetails": {

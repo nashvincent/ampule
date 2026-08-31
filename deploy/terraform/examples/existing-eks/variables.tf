@@ -61,12 +61,12 @@ variable "pi_models_json_path" {
 }
 
 variable "model_credential_secret_arns_json_path" {
-  description = "Absolute path, or path relative to this example, to a JSON credentialRef-to-exact-Secret-ARN mapping."
+  description = "Reserved empty JSON object for the future isolated credential broker. AWS v1 rejects non-empty maps."
   type        = string
 }
 
 variable "credential_kms_key_arns" {
-  description = "Customer KMS keys used by credential secrets, if any."
+  description = "Reserved for the future isolated credential broker. AWS v1 requires an empty set."
   type        = set(string)
   default     = []
 }

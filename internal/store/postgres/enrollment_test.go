@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -93,6 +94,34 @@ func TestEnrollmentChallengeExpiresPostgres(t *testing.T) {
 	}
 }
 
+func TestEnrollmentChallengeReplacementBoundsOneClaimedIdentityPostgres(t *testing.T) {
+	store := openIntegrationStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	request := enrollmentChallengeRequest()
+	first, err := store.CreateEnrollmentChallenge(ctx, request, "r1", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.CreateEnrollmentChallenge(ctx, request, "r1", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.ChallengeID == second.ChallengeID {
+		t.Fatal("replacement reused challenge identity")
+	}
+	if _, err := store.ConsumeEnrollmentChallenge(ctx, request, "r1", first.ChallengeID, first.Challenge); !errors.Is(err, ErrEnrollmentChallengeRejected) {
+		t.Fatalf("replaced challenge remained usable: %v", err)
+	}
+	var rows int
+	if err := store.db.QueryRowContext(ctx, `SELECT count(*) FROM node_enrollment_challenges`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 {
+		t.Fatalf("outstanding rows = %d, want 1", rows)
+	}
+}
+
 func TestEnrollmentChallengeConcurrentConsumePostgres(t *testing.T) {
 	store := openIntegrationStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -142,7 +171,8 @@ func TestEnrollmentChallengeCleanupIsBoundedPostgres(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	request := enrollmentChallengeRequest()
-	for range 3 {
+	for index := range 3 {
+		request.IncarnationID = fmt.Sprintf("ninc_cleanup_%d", index)
 		created, err := store.CreateEnrollmentChallenge(ctx, request, "r1", time.Minute)
 		if err != nil {
 			t.Fatal(err)

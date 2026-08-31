@@ -35,49 +35,33 @@ locals {
     }]
   })
 
+  # The instance profile is visible to every host process through IMDS. Keep
+  # model-provider secrets out of it: the unprivileged node agent needs
+  # checkpoint objects, but must never inherit authority to fetch model keys.
   execution_host_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = concat(
-      [
-        {
-          Sid    = "PortableCheckpointObjects"
-          Effect = "Allow"
-          Action = ["s3:GetObject", "s3:PutObject"]
-          Resource = [
-            "${var.checkpoint_bucket_arn}/workspace/blobs/sha256/*",
-            "${var.checkpoint_bucket_arn}/workspace/manifests/sha256/*",
-          ]
-        },
-        {
-          Sid      = "CheckpointKey"
-          Effect   = "Allow"
-          Action   = ["kms:Decrypt", "kms:GenerateDataKey"]
-          Resource = var.checkpoint_kms_key_arn
-          Condition = {
-            StringEquals = {
-              "kms:ViaService" = "s3.${var.aws_region}.amazonaws.com"
-            }
-          }
-        },
-      ],
-      length(var.credential_secret_arns) == 0 ? [] : [{
-        Sid      = "MaterializeModelCredentials"
+    Statement = [
+      {
+        Sid    = "PortableCheckpointObjects"
+        Effect = "Allow"
+        Action = ["s3:GetObject", "s3:PutObject"]
+        Resource = [
+          "${var.checkpoint_bucket_arn}/workspace/blobs/sha256/*",
+          "${var.checkpoint_bucket_arn}/workspace/manifests/sha256/*",
+        ]
+      },
+      {
+        Sid      = "CheckpointKey"
         Effect   = "Allow"
-        Action   = "secretsmanager:GetSecretValue"
-        Resource = sort(tolist(var.credential_secret_arns))
-      }],
-      length(var.credential_kms_key_arns) == 0 ? [] : [{
-        Sid      = "DecryptModelCredentials"
-        Effect   = "Allow"
-        Action   = "kms:Decrypt"
-        Resource = sort(tolist(var.credential_kms_key_arns))
+        Action   = ["kms:Decrypt", "kms:GenerateDataKey"]
+        Resource = var.checkpoint_kms_key_arn
         Condition = {
           StringEquals = {
-            "kms:ViaService" = "secretsmanager.${var.aws_region}.amazonaws.com"
+            "kms:ViaService" = "s3.${var.aws_region}.amazonaws.com"
           }
         }
-      }],
-    )
+      },
+    ]
   })
 }
 
@@ -102,12 +86,8 @@ resource "aws_security_group" "execution_host" {
     }
 
     precondition {
-      condition = alltrue(concat(
-        [startswith(var.checkpoint_kms_key_arn, "arn:aws:kms:${var.aws_region}:${data.aws_caller_identity.current.account_id}:key/")],
-        [for arn in var.credential_secret_arns : startswith(arn, "arn:aws:secretsmanager:${var.aws_region}:${data.aws_caller_identity.current.account_id}:secret:")],
-        [for arn in var.credential_kms_key_arns : startswith(arn, "arn:aws:kms:${var.aws_region}:${data.aws_caller_identity.current.account_id}:key/")],
-      ))
-      error_message = "checkpoint and credential resources must belong to the configured region and provider account"
+      condition     = startswith(var.checkpoint_kms_key_arn, "arn:aws:kms:${var.aws_region}:${data.aws_caller_identity.current.account_id}:key/")
+      error_message = "the checkpoint KMS key must belong to the configured region and provider account"
     }
   }
 }
@@ -116,7 +96,7 @@ resource "aws_vpc_security_group_egress_rule" "https_ipv4" {
   for_each = var.https_egress_cidrs
 
   security_group_id = aws_security_group.execution_host.id
-  description       = "TLS to private control plane, S3, Secrets Manager, and approved model endpoints"
+  description       = "TLS to private control plane, S3, and approved model endpoints"
   cidr_ipv4         = each.value
   from_port         = 443
   to_port           = 443

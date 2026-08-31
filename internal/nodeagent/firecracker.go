@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -55,6 +56,7 @@ type Manager struct {
 	logger    *slog.Logger
 	reporter  EventReporter
 	artifacts *checkpointartifact.Manager
+	fatal     func(error)
 	mu        sync.Mutex
 	active    *microVMRun
 }
@@ -66,6 +68,7 @@ func (m *Manager) SetCheckpointManager(artifacts *checkpointartifact.Manager) {
 }
 
 type microVMRun struct {
+	ctx         context.Context
 	attemptID   string
 	sessionID   string
 	requestID   string
@@ -81,17 +84,29 @@ type microVMRun struct {
 	reader      *bufio.Reader
 	writer      *bufio.Writer
 	writeMu     sync.Mutex
+	controlMu   sync.Mutex
+	controls    map[int64]controlResult
 	cleanupOnce sync.Once
 	cleanupOK   bool
 	relayBound  bool
 	done        chan struct{}
 }
 
-func NewManager(config Config, logger *slog.Logger, reporter EventReporter) *Manager {
-	return &Manager{
+type controlResult struct {
+	kind   string
+	digest [32]byte
+	err    error
+}
+
+func NewManager(config Config, logger *slog.Logger, reporter EventReporter, fatalHandlers ...func(error)) *Manager {
+	manager := &Manager{
 		config: config, logger: logger, reporter: reporter,
 		relay: newModelRelayClient(config.ModelRelaySocket, config.GuestSourceIP),
 	}
+	if len(fatalHandlers) != 0 {
+		manager.fatal = fatalHandlers[0]
+	}
+	return manager
 }
 
 func (m *Manager) Close() {
@@ -120,10 +135,12 @@ func (m *Manager) Start(ctx context.Context, payload StartPayload) error {
 	}
 
 	run := &microVMRun{
+		ctx:       ctx,
 		attemptID: payload.AttemptID,
 		sessionID: payload.SessionID,
 		requestID: payload.RequestID,
 		directory: filepath.Join(m.config.DataDir, "attempts", payload.AttemptID),
+		controls:  make(map[int64]controlResult),
 		done:      make(chan struct{}),
 	}
 	run.rootfs = filepath.Join(run.directory, "rootfs.ext4")
@@ -139,6 +156,10 @@ func (m *Manager) Start(ctx context.Context, payload StartPayload) error {
 
 	m.mu.Lock()
 	if m.active != nil {
+		if m.active.attemptID == payload.AttemptID {
+			m.mu.Unlock()
+			return nil
+		}
 		m.mu.Unlock()
 		return fmt.Errorf("node already owns attempt %s", m.active.attemptID)
 	}
@@ -322,12 +343,28 @@ func validateClaudeCodeInput(raw json.RawMessage) error {
 	return nil
 }
 
-func (m *Manager) SendControl(attemptID, kind string, payload json.RawMessage) error {
+func (m *Manager) SendControl(attemptID string, commandID int64, kind string, payload json.RawMessage) error {
+	if commandID <= 0 {
+		return fmt.Errorf("control command ID must be positive")
+	}
 	m.mu.Lock()
 	run := m.active
 	m.mu.Unlock()
 	if run == nil || run.attemptID != attemptID {
 		return fmt.Errorf("attempt %s is not active on this node", attemptID)
+	}
+	digestInput := make([]byte, 0, len(kind)+1+len(payload))
+	digestInput = append(digestInput, kind...)
+	digestInput = append(digestInput, 0)
+	digestInput = append(digestInput, payload...)
+	digest := sha256.Sum256(digestInput)
+	run.controlMu.Lock()
+	defer run.controlMu.Unlock()
+	if previous, ok := run.controls[commandID]; ok {
+		if previous.kind != kind || previous.digest != digest {
+			return fmt.Errorf("control command %d was replayed with different contents", commandID)
+		}
+		return previous.err
 	}
 	message := map[string]any{"run_id": run.requestID}
 	switch kind {
@@ -342,12 +379,15 @@ func (m *Manager) SendControl(attemptID, kind string, payload json.RawMessage) e
 		message["data_utf8"] = input.Data
 	case "request.input_eof":
 		message["type"] = "run.input_eof"
-	case "attempt.stop":
+	case "attempt.stop", "attempt.fail":
 		message["type"] = "run.stop"
 	default:
 		return fmt.Errorf("unsupported control command %q", kind)
 	}
-	return run.send(message)
+	message["command_id"] = commandID
+	err := run.send(message)
+	run.controls[commandID] = controlResult{kind: kind, digest: digest, err: err}
+	return err
 }
 
 func (m *Manager) boot(ctx context.Context, run *microVMRun, restore *checkpointartifact.Restore) error {
@@ -513,7 +553,7 @@ func safePathComponent(value string) bool {
 func (m *Manager) readEvents(run *microVMRun) {
 	defer m.cleanup(run)
 	scanner := bufio.NewScanner(run.reader)
-	scanner.Buffer(make([]byte, 64*1024), 4<<20)
+	scanner.Buffer(make([]byte, 64*1024), maxNativeEventBytes)
 	var lastSequence int64
 	terminal := false
 	for scanner.Scan() {
@@ -537,8 +577,11 @@ func (m *Manager) readEvents(run *microVMRun) {
 				return
 			}
 		}
-		if err := m.reporter(context.Background(), run.attemptID, payload); err != nil {
+		if err := m.reporter(run.ctx, run.attemptID, payload); err != nil {
 			m.logger.Error("native event could not be persisted", "attempt_id", run.attemptID, "error", err)
+			if !errors.Is(err, context.Canceled) && m.fatal != nil {
+				m.fatal(fmt.Errorf("attempt %s event stream failed: %w", run.attemptID, err))
+			}
 			return
 		}
 		if terminalEvent {
@@ -551,7 +594,7 @@ func (m *Manager) readEvents(run *microVMRun) {
 			reason = err.Error()
 		}
 		payload, _ := json.Marshal(map[string]any{"sequence": lastSequence + 1, "event": "service.transport_lost", "reason": reason})
-		_ = m.reporter(context.Background(), run.attemptID, payload)
+		_ = m.reporter(run.ctx, run.attemptID, payload)
 	}
 }
 

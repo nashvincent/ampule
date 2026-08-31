@@ -13,7 +13,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o release/jailer-helpe
 
 Build the guest on an x86_64 Linux builder with `squashfs-tools`, setting
 `AMPULE_GUEST_ARCHITECTURE=amd64`. Record its SHA-256 and place it in the same
-release directory as `execution-plane-ubuntu-v0.7.2-amd64.ext4`.
+release directory as `execution-plane-ubuntu-v0.7.3-amd64.ext4`.
 
 Generate the release checksum inventory, SPDX 2.3 SBOM, and unsigned
 SLSA-provenance statement before the Packer build:
@@ -54,8 +54,11 @@ The build enforces IMDSv2 on the builder and output AMI and verifies every
 Ampule/Firecracker/kernel/guest input before installation.
 
 The launch template must enable EC2 nested virtualization, use an instance type
-supported by AWS (Ampule's default is C8i), attach the least-privilege S3 and
-Secrets Manager instance role, and render `../runtime/cloud-init.yaml.tftpl`.
+supported by AWS (Ampule's default is C8i), attach the least-privilege
+checkpoint-only instance role, and render `../runtime/cloud-init.yaml.tftpl`.
+AWS v1 intentionally gives that shared role no model-secret authority. Use a
+private organization gateway with `authentication.type: none`; static provider
+credentials require a future separately isolated credential provisioner.
 
 `manifest.json` and the installed checksum inventory are provenance inputs, not
 evidence that an AMI was built. An AWS release is verified only after the

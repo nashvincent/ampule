@@ -11,6 +11,10 @@ sessionApi:
   digest: ""
   replicas: 1
   defaultExecutionPool: local
+  executionLimits:
+    maxNativeOutputBytesPerRequest: "67108864"
+    maxNativeOutputEventsPerRequest: "100000"
+    maxRequestRuntime: "1h"
   service:
     type: LoadBalancer
     port: 18080

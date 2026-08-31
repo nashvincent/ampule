@@ -95,6 +95,12 @@ spec:
           env:
             - name: AMPULE_DEFAULT_EXECUTION_POOL
               value: {{ .Values.sessionApi.defaultExecutionPool | quote }}
+            - name: AMPULE_MAX_NATIVE_OUTPUT_BYTES_PER_REQUEST
+              value: {{ .Values.sessionApi.executionLimits.maxNativeOutputBytesPerRequest | quote }}
+            - name: AMPULE_MAX_NATIVE_OUTPUT_EVENTS_PER_REQUEST
+              value: {{ .Values.sessionApi.executionLimits.maxNativeOutputEventsPerRequest | quote }}
+            - name: AMPULE_MAX_REQUEST_RUNTIME
+              value: {{ .Values.sessionApi.executionLimits.maxRequestRuntime | quote }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -117,6 +123,10 @@ spec:
               value: /etc/ampule/node-auth/bootstrap-secret
             {{- end }}
             {{- if eq .Values.deploymentMode "aws" }}
+            - name: AMPULE_DATABASE_REQUIRE_VERIFY_FULL
+              value: "true"
+            - name: AMPULE_DATABASE_CA_PATH
+              value: /etc/ampule/database-ca/ca.pem
             - name: AMPULE_NODE_AWS_FLEET_CATALOG_PATH
               value: /etc/ampule/aws-fleets/{{ .Values.nodeApi.fleetCatalog.key }}
             - name: AMPULE_NODE_API_TLS_CERT_PATH

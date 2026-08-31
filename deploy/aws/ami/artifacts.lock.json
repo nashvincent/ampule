@@ -21,9 +21,9 @@
     "sha256": "2ee9cfdea73468b2fa9cd772cc3a70e89beeb78195ab3f0bad225a2368ef6b08"
   },
   "guestImage": {
-    "version": "0.7.2",
+    "version": "0.7.3",
     "architecture": "amd64",
-    "manifest": "guest/v0.7.2/image-manifest-amd64.json",
+    "manifest": "guest/v0.7.3/image-manifest-amd64.json",
     "buildScript": "scripts/build-guest-image.sh"
   }
 }

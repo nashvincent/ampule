@@ -323,7 +323,7 @@ func (s *Server) streamSession(w http.ResponseWriter, r *http.Request) {
 	defer keepalive.Stop()
 	defer poll.Stop()
 	for {
-		events, err := s.store.ListNativeEvents(r.Context(), r.PathValue("session_id"), after, 100)
+		events, err := s.store.ListSessionStreamEvents(r.Context(), r.PathValue("session_id"), after, 100)
 		if err != nil {
 			s.logger.Error("stream query failed", "error", err)
 			return

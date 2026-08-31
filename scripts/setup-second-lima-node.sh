@@ -12,6 +12,7 @@ kubectl_bin=${KUBECTL:-kubectl}
 unit=ampule-node-agent.service
 repo_root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 node_binary=$repo_root/bin/node-agent-linux-arm64
+guest_image=/home/nashvincent.guest/microvm-lab/images/execution-plane-ubuntu-v0.7.3.ext4
 source_needs_restore=false
 temporary_dropin=
 
@@ -107,14 +108,34 @@ fi
 limactl start "$second_instance" >/dev/null
 limactl shell "$second_instance" -- sudo systemctl disable --now "$unit" >/dev/null 2>&1 || true
 
+# An existing clone may predate the active immutable guest version. A manifest
+# without its exact image makes the node fail closed, but it also makes the
+# two-node lab silently stale. Keep both node services fenced, synchronize the
+# image atomically, and verify its digest before installing the new unit.
+limactl start "$source_instance" >/dev/null
+limactl shell "$source_instance" -- sudo test -s "$guest_image"
+source_guest_digest=$(limactl shell "$source_instance" -- sudo sha256sum "$guest_image" | awk '{print $1}')
+second_guest_digest=$(limactl shell "$second_instance" -- sudo sha256sum "$guest_image" 2>/dev/null | awk '{print $1}' || true)
+if [ "$source_guest_digest" != "$second_guest_digest" ]; then
+	echo "[2/4] synchronizing the immutable guest image to node B"
+	limactl shell "$second_instance" -- sudo install -d -m 0755 "$(dirname "$guest_image")"
+	limactl shell "$source_instance" -- sudo dd if="$guest_image" bs=4M status=none |
+		limactl shell "$second_instance" -- sudo sh -c "umask 022; dd of='$guest_image.tmp' bs=4M conv=sparse status=none; sync '$guest_image.tmp'; mv -f '$guest_image.tmp' '$guest_image'"
+	second_guest_digest=$(limactl shell "$second_instance" -- sudo sha256sum "$guest_image" | awk '{print $1}')
+	[ "$source_guest_digest" = "$second_guest_digest" ] || {
+		echo "node B guest image digest does not match node A" >&2
+		exit 1
+	}
+fi
+
 echo "[3/4] assigning an independent node identity and state directory"
 limactl copy "$node_binary" "$second_instance:/tmp/ampule-node-agent"
 limactl copy "$repo_root/deploy/lima/ampule-node-agent.service" "$second_instance:/tmp/ampule-node-agent.service"
-limactl copy "$repo_root/guest/v0.7.2/image-manifest.json" "$second_instance:/tmp/ampule-guest-image-manifest.json"
+limactl copy "$repo_root/guest/v0.7.3/image-manifest.json" "$second_instance:/tmp/ampule-guest-image-manifest.json"
 limactl shell "$second_instance" -- sudo install -m 0755 /tmp/ampule-node-agent /usr/local/bin/ampule-node-agent
 limactl shell "$second_instance" -- sudo install -m 0644 /tmp/ampule-node-agent.service /etc/systemd/system/ampule-node-agent.service
 limactl shell "$second_instance" -- sudo install -d -m 0755 /home/nashvincent.guest/microvm-lab/images
-limactl shell "$second_instance" -- sudo install -m 0644 /tmp/ampule-guest-image-manifest.json /home/nashvincent.guest/microvm-lab/images/execution-plane-ubuntu-v0.7.2.ext4.manifest.json
+limactl shell "$second_instance" -- sudo install -m 0644 /tmp/ampule-guest-image-manifest.json /home/nashvincent.guest/microvm-lab/images/execution-plane-ubuntu-v0.7.3.ext4.manifest.json
 	"$kubectl_bin" --context "$kube_context" -n "$namespace" get secret ampule-node-auth -o jsonpath='{.data.bootstrap-secret}' |
 	openssl base64 -d -A |
 	limactl shell "$second_instance" -- sudo sh -c 'install -d -m 0700 /etc/ampule/credentials; umask 077; cat > /etc/ampule/credentials/node-bootstrap; chown root:root /etc/ampule/credentials/node-bootstrap; chmod 0600 /etc/ampule/credentials/node-bootstrap'
