@@ -109,9 +109,10 @@ The checks prove, among other things:
 - verified-full PostgreSQL configuration in the AWS Helm profile; and
 - no Secrets Manager action in the shared execution-host role.
 
-Packer validation from the prior 0.7.2 milestone is historical evidence only.
-Packer validation, an actual x86_64 AMI build, and the real AWS proof must be
-rerun for v0.7.3 before release.
+Packer 1.14.3 with Amazon plugin 1.8.2 also passed full validation for the
+v0.7.3 template against synthetic inputs in a network-disabled container. This
+proves configuration preparation only. An actual x86_64 AMI build and the real
+AWS proof remain release gates.
 
 ## IMPLEMENTED
 
